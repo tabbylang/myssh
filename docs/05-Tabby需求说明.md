@@ -10,33 +10,52 @@
 >   并标注对应章节；P0 / P1 条目另附**「绕行验收」**段——给出该绕行在 M0–M7 里程碑中的
 >   可判定验收手段（绕行不等于免检）。
 >
+> **⚠ 状态更新（2026-10 skill 复核）**：对照更新后的 `.claude/skills/tabby/`（CHANGELOG 至 2026-10-23）与
+> Tabby 源码逐条复核，19 条中 **5 条已由官方内置能力解决**（第 2 / 3 / 9 / 10 / 14 条）、**3 条部分解决**
+> （第 4 / 5 / 15 条），其余 11 条现状未变。已解决 / 部分解决条目的绕行方案在
+> [00](00-总览与架构.md)–[04](04-插件规格.md) 已相应修订：`term_io.tb` 适配层**退役**改用内置 `term_*`
+> （第 9 条）、合并读泵改 `io_wait`（第 2 条）、速度显示改 `timestamp_ms()`（第 3 条）、`tcp_connect` 直接带
+> `timeout_ms`（第 14 条）、emit 线程预算按 1024 上限放宽（第 10 条）、crypto_shim 的 CSPRNG / ECDH-P256 / ECDSA-P256
+> 改走内置（第 5 / 15 条，函数面 17→12）。按 §20 维护纪律，已解决条目**保留原文与四段式**，仅在条目顶部
+> 标注「已解决 @ 日期」并说明替代能力，以下方汇总表的「状态」列为准。
+>
+> **⚠ 状态更新（2026-10-30 Tabby 侧源码复核）**：Tabby 维护方对照源码逐条复核本清单，结论：第 4 条残余面**关闭**
+> （emit 参数语义已完整定义，深拷贝不采纳）；第 8 条**前提修正**（内置 `zlib_*` 已有，但 SSH 压缩是跨包流式上下文，
+> 一次性 API 覆盖不了）；第 11 / 17 条**语义已文档化**（且 `mem_read_string` 读侧同样在首个 NUL 截止，比原文描述更严）；
+> 第 16 条佐证（`extern` 的 `list` 参数类型曾是永远传 NULL 的死分支，现为编译错误）；第 12 条缺口收窄（非 Windows 路径
+> 即 libffi、源码已有 `__APPLE__` 分支，缺的是构建脚本与实测）；第 7 条影响面上调（`hmac_sha1` 对 known_hosts 哈希行是
+> 主流客户端默认配置，非「老服务器」专属）。各条目顶部横幅已更新。
+>
+> **状态更新（2026-10-31）**：Tabby 侧三批落地后，19 条中 **16 条已解决**（1 / 2 / 3 / 5 / 8 / 9 / 10 / 11 / 14 / 15 / 16 / 17 / 18 / 19 与第 4 条关闭、第 7 条大部分），
+> **第 6 条（struct）由 Tabby 侧决定不做、直接用 dict**，第 12 / 13 条（macOS）是唯一仍待官方的事项。上报队列相应收口（见 §20）。
+>
 > 相关文档：[00](00-总览与架构.md) §3（可行性矩阵缺口行逐条指向本文）、§9（风险登记表——与本文条目互链，映射见第 20 节）；
 > [01](01-SSH协议层设计.md) §3.1（算法协商）、§14.4（线程预算与读泵轮询）；
 > [04](04-插件规格.md)（系统库适配层设计）§2.2（crypto_shim 函数表）、§2.8（测试向量与版本矩阵）、§4（M0 extern 验证点 V1–V11）、§5.3（已知限制）。
 
 ## 0. 汇总表与收录规则
 
-| # | 主题 | 优先级 | 类别 | v1 处置 |
-|---|---|---|---|---|
-| 1 | TCP_NODELAY / SO_KEEPALIVE socket 选项 | P0 | 内置库 | SSH 层 keepalive 绕行 |
-| 2 | sock_poll 就绪聚合 API | P0 | 内置库 | 10ms 短超时轮询绕行 |
-| 3 | 毫秒级时间戳 `timestamp_ms()` | P1 | 内置库 | 秒粒度差分绕行 |
-| 4 | emit 跨线程参数传递语义未定义 | P0 | 语言核心 | int id + 共享 dict 纪律 |
-| 5 | 加密原语（AES-GCM/CTR / ECDH / ECDSA / RSA-SHA2 / X25519 / Ed25519 / CSPRNG / SHA-512） | P0 | 内置库 | **extern 直调系统加密库（crypto_shim.tb）** |
-| 6 | 用户自定义类型（struct）缺失 | P2 | 语言核心 | dict 工厂函数模拟 |
-| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | v1 明确不做 |
-| 8 | zlib@openssh.com 压缩 | P2 | 内置库 | v1 明确不做（协商 `none`） |
-| 9 | 终端控制能力（raw mode/非阻塞按键/尺寸/原始输出） | P0 | 内置库 | **extern 直调系统终端 API（term_io.tb）** |
-| 10 | emit 并发线程上限 16（`MAX_ASYNC_THREADS`） | P1 | VM | 线程预算表绕行 |
-| 11 | mem_* 读写语义与大块上限行为未文档化（strlen 截断 / 65535 钳制） | P0 | 工具链 | V9 自测 + 分块协议绕行 |
-| 12 | extern 的 macOS 支持 | P0 | 工具链 | v1 平台收窄 Win+Linux；本条阻塞（后续）三平台目标 |
-| 13 | 工具链 `build_macos.sh` 与 macOS CI | P1 | 工具链 | 与第 12 条联动：VM 分发缺口跟踪 |
-| 14 | `tcp_connect` 阻塞无超时参数 | P1 | 内置库 | 后台 emit + 计时放弃 |
-| 15 | 系统加密库能力/版本差异兼容矩阵维护成本 | P1 | 生态 | 运行时能力上报 + 长期建议内置统一 crypto 面 |
-| 16 | extern 支持 byte/stream 参数直传 | P1 | 工具链 | base64 双向出入桥绕行 |
-| 17 | `mem_write_string` strlen 语义与 Tabby 字符串长度自携带语义矛盾 | P1 | 工具链 | base64 桥 + `mem_write_int32` 分块绕行 |
-| 18 | `bcrypt_pbkdf` / 有口令私钥解密 | P2 | 内置库 + extern | v1 拒绝加密私钥并输出转换指引 |
-| 19 | extern 库名别名 / SONAME 解析支持 | P1 | 工具链 | 三套重复声明 + 运行时探测绕行 |
+| # | 主题 | 优先级 | 类别 | 状态（2026-10 复核） | v1 处置 |
+|---|---|---|---|---|---|
+| 1 | TCP_NODELAY / SO_KEEPALIVE socket 选项 | P0 | 内置库 | ✅ 已解决（内置 `tcp_set_option`，2026-10-31） | 连接建好后 `nodelay`；SSH 层 keepalive 可保留为应用层兜底 |
+| 2 | sock_poll 就绪聚合 API | P0 | 内置库 | ✅ 已解决（内置 `io_wait`） | 改用 `io_wait`（10ms 轮询绕行废止） |
+| 3 | 毫秒级时间戳 `timestamp_ms()` | P1 | 内置库 | ✅ 已解决 | 直接用内置 `timestamp_ms()`（秒粒度差分废止） |
+| 4 | emit 跨线程参数传递语义未定义 | P0 | 语言核心 | ✅ 已解决（语义完整定义：标量/string 按值、集合共享引用；残余面关闭） | 共享 dict + mutex 纪律保留其并发安全部分 |
+| 5 | 加密原语（AES-GCM/CTR / ECDH / ECDSA / RSA-SHA2 / X25519 / Ed25519 / CSPRNG / SHA-512） | P0 | 内置库 | ✅ 已解决（2026-10-31：含 RSA-SHA2，`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`） | crypto_shim 整体退役，myssh 零 extern |
+| 6 | 用户自定义类型（struct）缺失 | P2 | 语言核心 | ⛔ 不做（Tabby 侧决定：直接用 dict） | dict 工厂函数即正式方案，不再是绕行 |
+| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | ⚠ 大部分解决（`hmac_sha1`、`ssh-rsa`/`rsa-sha2-*` 已内置；DH-group14、nistp384/521 仍无） | hashed known_hosts 行与 RSA 主机/用户密钥可用 |
+| 8 | zlib@openssh.com 压缩 | P2 | 内置库 | ✅ 已解决（流式 `deflate_stream_*` / `inflate_stream_*`，2026-10-31） | v1 可按需提议 `zlib@openssh.com` |
+| 9 | 终端控制能力（raw mode/非阻塞按键/尺寸/原始输出） | P0 | 内置库 | ✅ 已解决（9 个内置 `term_*`） | 改用内置 `term_*`（`term_io.tb` 退役） |
+| 10 | emit 并发线程上限 16（`MAX_ASYNC_THREADS`） | P1 | VM | ✅ 已解决（升至 1024，`--max-events` 可调） | 线程预算放宽 |
+| 11 | mem_* 读写语义与大块上限行为未文档化（strlen 截断 / 65535 钳制） | P0 | 工具链 | ✅ 已解决（语义已文档化 + 新增 `mem_write_bytes` / `mem_read_bytes`，2026-10-31） | base64 出入桥与 49151B 分块可退役 |
+| 12 | extern 的 macOS 支持 | P0 | 工具链 | ❌ 未解决（缺口收窄：代码路径已是 libffi，缺构建与实测） | v1 平台收窄 Win+Linux；本条阻塞（后续）三平台目标 |
+| 13 | 工具链 `build_macos.sh` 与 macOS CI | P1 | 工具链 | ❌ 未解决 | 与第 12 条联动：VM 分发缺口跟踪 |
+| 14 | `tcp_connect` 阻塞无超时参数 | P1 | 内置库 | ✅ 已解决（新增 `timeout_ms`，覆盖 DNS） | 直接带 `timeout_ms`（计时放弃绕行简化） |
+| 15 | 系统加密库能力/版本差异兼容矩阵维护成本 | P1 | 生态 | ✅ 已解决（SSH 全部算法含 RSA 已是纯 C 内置，矩阵消失） | `crypto_capabilities()` 探测退役 |
+| 16 | extern 支持 byte/stream 参数直传 | P1 | 工具链 | ✅ 已解决（extern `stream` 参数类型，2026-10-31；返回通道走 `mem_read_bytes`） | base64 进方向桥可退役 |
+| 17 | `mem_write_string` strlen 语义与 Tabby 字符串长度自携带语义矛盾 | P1 | 工具链 | ✅ 已解决（`mem_write_bytes` 二进制写入，2026-10-31；`mem_write_string` 保持 C 字符串语义并已文档化） | `mem_write_int32` 分块可退役 |
+| 18 | `bcrypt_pbkdf` / 有口令私钥解密 | P2 | 内置库 + extern | ✅ 已解决（内置 `bcrypt_pbkdf`，2026-10-31） | 加密私钥可直接加载 |
+| 19 | extern 库名别名 / SONAME 解析支持 | P1 | 工具链 | ✅ 已解决（库名 `a\|b\|c` 候选列表，2026-10-31） | 一条声明写三个 SONAME，探测逻辑退役 |
 
 **优先级定义**：
 
@@ -44,7 +63,13 @@
 - **P1**：影响 v1 非核心体验或开发 / 发布运维，v1 有绕行但代价可感知；
 - **P2**：v1 明确不做（范围裁剪），列为长期方向。
 
-**状态标注约定**：已由 extern 直调系统库绕行的条目（第 5、9 条）标注「短期 extern 适配、长期建议内置」——`crypto_shim.tb` / `term_io.tb` 的函数表即建议内置 API 的同构预演，官方收编时可直接平移（第 20 节的上报路径说明如何利用这一点）。
+**状态标注约定**（以汇总表「状态」列为准）：
+
+- **✅ 已解决**：官方内置能力已覆盖，绕行方案在 00–04 废止并改用内置（第 2 / 3 / 9 / 10 / 14 条）——条目保留原文与四段式作为决策历史，顶部标注替代能力；
+- **⚠ 部分解决**：官方新增能力覆盖条目的一部分，绕行方案相应收窄但仍需保留（第 4 / 5 / 15 条）；
+- **❌ 未解决**：现状未变，绕行方案照旧。
+
+历史上「短期 extern 适配、长期建议内置」的标注（第 5、9 条）已部分兑现：第 9 条（终端）官方内置 `term_*` 全面收编、`term_io.tb` 退役；第 5 条（加密）官方内置纯 C 的 CSPRNG / ECDH-P256 / ECDSA-P256，crypto_shim 相应收窄——印证「适配层函数表即建议内置 API 的同构预演，官方收编时可直接平移」（第 20 节上报路径）。
 
 **条目编号是跨文档锚点**：[00](00-总览与架构.md) §3 缺口矩阵、§9 风险表，[01](01-SSH协议层设计.md) §3.1/§8.3/§10/§14.4，[04](04-插件规格.md) §1.1/§5.3 均以「第 N 条」或条目主题（「macOS extern 支持条目」「extern 直传条目」）引用本文；调整条目主题时必须全库同步。
 
@@ -52,16 +77,16 @@
 
 | 出处 | 被引用条目 | 核验要点 |
 |---|---|---|
-| `.claude/skills/tabby/builtins/networking.md` | 1 / 2 / 14 | TCP API 表无选项接口；IOCP/epoll/kqueue 内部通知；`tcp_connect` 无 timeout |
-| `.claude/skills/tabby/builtins/time.md` | 3 | `timestamp()` 秒级、「不提供毫秒/微秒精度」原文 |
-| `.claude/skills/tabby/events/emit.md` | 4 | 32 参数上限（`MAX_ASYNC_ARGS`），无拷贝语义声明 |
-| `.claude/skills/tabby/builtins/threading.md` | 4 / 10 | GIL 模型；16 线程（`MAX_ASYNC_THREADS`）/ 64 mutex；`mutex_create` 等签名 |
-| `.claude/skills/tabby/builtins/crypto.md` | 5 / 7 | 内置仅 MD5/SHA-1/SHA-256/HMAC-SHA256/PBKDF2/Base64/Base32/SCRAM |
+| `.claude/skills/tabby/builtins/networking.md` | 1 / 2 / 14 | **第 1 条已解决（2026-10-31）**：新增 `tcp_set_option(id, name, value)`（nodelay / keepalive / keepidle / keepintvl / keepcnt，失败一律抛可捕获错误，TCP 与 SSL id 均适用）；**第 2 条已解决**：新增 `io_wait(watch, timeout_ms)` 聚合等待（就绪子集，2026-10-05）；**第 14 条已解决**：`tcp_connect(host, port [, timeout_ms])` 建连期限且覆盖 DNS 解析（2026-10-08） |
+| `.claude/skills/tabby/builtins/time.md` | 3 | **第 3 条已解决**：新增 `timestamp_ms()`（毫秒 Unix 时间戳，与 `timestamp()` 同一墙钟，`timestamp_ms()/1000 == timestamp()`；SKILL 约定 21） |
+| `.claude/skills/tabby/events/emit.md`、`builtins/collections.md` | 4 | **第 4 条部分解决**：仍 32 参数上限（`MAX_ASYNC_ARGS`）；集合实参语义已在 collections.md 文档化（共享同一集合、不复制、事件任务持有至结束），且 2026-10-08 修复了「集合实参被换成另一个集合」的损坏 |
+| `.claude/skills/tabby/builtins/threading.md` | 4 / 10 | GIL 模型；**第 10 条已解决**：emit 上限升至 **1024**（`MAX_ASYNC_THREADS` 默认值，`vm --max-events <n>` 1..65535 可调；池满排协作队列 + stderr 告警 + `--emit-wait`）/ 64 mutex；`mutex_create` 等签名 |
+| `.claude/skills/tabby/builtins/crypto.md` | 5 / 7 | **第 5 条部分解决**：内置新增 `crypto_random_bytes`（CSPRNG）、`ec_p256_keygen/ecdh/sign/verify`（ECDH-P256 + ECDSA-P256，纯 C）、`aes_128_gcm_*`、`hkdf_sha256`；**仍无** AES-256-GCM/CTR、SHA-512、X25519、Ed25519、RSA。**第 7 条仍未解决**：无 hmac_sha1、无 bigint/DH |
 | `.claude/skills/tabby/language/types.md`、`builtins/types.md` | 6 | 值类型清单，无 struct/class 语法 |
-| `.claude/skills/tabby/builtins/io.md` | 9 | `print` 强制换行、`input` 行式阻塞 |
-| `.claude/skills/tabby/builtins/memory.md` | 11 / 16 / 17 | mem_alloc / mem_write_string / mem_read_string / mem_free；文档未声明大块尺寸上限——VM 源码（`builtin_mem.c` L91–106）核实：`mem_write_string` 按 `strlen(str)+1` 写入（首个嵌入 NUL 即截断）、`mem_read_string` 将 max_len 钳制到 65535（`MARSHAL_BUF_SIZE-1`） |
+| `.claude/skills/tabby/builtins/io.md` | 9 | **第 9 条已解决**：新增 9 个原始终端 I/O 内置 `term_raw`/`term_read_key`/`term_read_bytes`/`term_size`/`term_write`/`term_write_bytes`/`term_write_err`/`term_flush`/`term_is_tty`（2026-09-18，SKILL 约定 44）——`term_read_key` 双平台统一返回 xterm 转义序列（Windows 内部将 INPUT_RECORD 转译），跨 Win/Linux/macOS |
+| `.claude/skills/tabby/builtins/memory.md` | 11 / 16 / 17 | **2026-10-30 已文档化**（「文本语义」节）：`mem_write_string` 按 `strlen(str)+1` 写入（首个嵌入 NUL 即截断）；`mem_read_string` 将 max_len 钳制到 65535（`MARSHAL_BUF_SIZE-1`）**且结果在首个 NUL 处截止**（读回缓冲后再 `strlen`，`builtin_mem.c` L186）——含 NUL 的二进制读写两个方向都不可用，无错误码 |
 | `.claude/skills/tabby/language/strings.md` | 11 | 堆分配无 64KB 上限；`throw` 消息缓冲 64KB 定长（先例） |
-| `.claude/skills/tabby/modules/extern.md` | 12 / 16 / 19 | 「仅 Windows x64 与 Linux x86-64」「其他平台不支持」原文；仅标量（int/real/string/byte）+ 指针 + callback、≤16 参数、无 struct 传值、字符串实参含 NUL 抛错；无库名候选列表 / SONAME 解析支持 |
+| `.claude/skills/tabby/modules/extern.md` | 12 / 16 / 19 | 「仅 Windows x64 与 Linux x86-64」「其他平台不支持」原文；仅标量（int/real/string/byte）+ 指针 + callback、≤16 参数、无 struct 传值、字符串实参含 NUL 抛错；无库名候选列表 / SONAME 解析支持。**2026-10-30**：参数/返回类型清单成为编译期强制（`list`/`stream` 等报 `'extern' parameter type 'list' is not supported`），此前 `list` 可编译通过但 VM 侧是永远传 NULL 的死分支 |
 | `D:\GitHub\Tabby\src\common\src\socketio.c` | 1 | 仅设 `SO_REUSEADDR` / `SO_RCVTIMEO` |
 | `D:\GitHub\Tabby\build_all.bat` / `build_linux.sh` | 13 | 无 macOS 对应物 |
 | 项目群实证（WebMaster `ws.tb`） | 4 | emit 传 dict 引用损坏 |
@@ -69,6 +94,8 @@
 ---
 
 ## 1. TCP_NODELAY / SO_KEEPALIVE socket 选项（P0 · 内置库）
+
+> **✅ 已解决 @ 2026-10-31**：Tabby 新增 `tcp_set_option(id, name, value) → bool`（`builtins/networking.md`），`name` 为 `nodelay` / `keepalive` / `keepidle` / `keepintvl` / `keepcnt`（后三者秒 / 次），即本条建议 API 的第一种形式。**所有失败都抛可捕获错误**（未知名、非 TCP socket、平台不支持、`setsockopt` 失败），不返回 false——没生效的 nodelay 从外面看不出来。Windows 10 1709+ / Linux / macOS 五个名字都可用（Windows 走 `TCP_KEEPIDLE/INTVL/CNT`，无需 `SIO_KEEPALIVE_VALS`），更老 Windows 对后三者抛 `not supported on this platform`，可捕获后退回 SSH 层 keepalive。SSL socket 的 id 同样适用。**绕行调整**：[01](01-SSH协议层设计.md) 连接建立后立即 `nodelay`；SSH 层 `keepalive@openssh.com` 仍建议保留（探测「TCP 通但 sshd 已死」的半开场景是 TCP keepalive 做不到的），TCP keepalive 作为第二层兜底。M1「快速输入回显延迟」实测项保留，用于确认 nodelay 生效。以下为原始记录。
 
 **现状与证据**：`builtins/networking.md` 的 TCP API 表（`tcp_connect` / `tcp_listen` / `tcp_accept` / `tcp_recv` / `tcp_send` / `tcp_close`）不含任何 socket 选项设置接口；`D:\GitHub\Tabby\src\common\src\socketio.c` 的 socket 初始化仅设置 `SO_REUSEADDR` 与 `SO_RCVTIMEO`（[00](00-总览与架构.md) §3 引用行），既未设置 `TCP_NODELAY`，也未暴露 `SO_KEEPALIVE` 族（keepidle / keepintvl / keepcnt）配置。
 
@@ -90,6 +117,8 @@
 **绕行验收**（P0 条目须有可判定的验收手段）：①keepalive 绕行——M1 用 `iptables`/防火墙规则静默丢弃测试连接的所有包，观测 myssh 在 90–120 秒内（30s × 3 次无响应）判死线并进入断线流程，UI 状态从「已连接」转「断开」；②Nagle 影响——M1 记录快速输入场景的回显延迟分布（对比 Windows `ssh.exe` 基线），若 P99 差异 >10ms 则升级本条目优先级并评估临时手段。
 
 ## 2. socket 就绪聚合 API `sock_poll`（P0 · 内置库）
+
+> **✅ 已解决 @ 2026-10-05**：Tabby 新增内置 `io_wait(watch, timeout_ms)`（`builtins/networking.md`），聚合等待一组 socket 返回就绪子集，支持 `{sock:[], ipc:[]}` dict 形式与 `timeout_ms=0` 非阻塞探测——与本条建议 API `sock_poll(ids_list, timeout_ms) → list` 语义基本同构。**绕行废止**：[01](01-SSH协议层设计.md) §14.4 合并读泵已从「10ms 短超时逐个轮询」改为单次 `io_wait` 就绪驱动；64 连接上限、每秒 ~6400 次探测的 CPU 代价测算、M5 轮询阈值随之作废。以下为原始记录，保留作决策历史。
 
 **现状与证据**：`builtins/networking.md` 网络模型节明示 VM 内部已由平台原生设施驱动就绪通知——「Windows 用 IOCP（zero-byte overlapped WSARecv），Linux 用 epoll（边缘触发），macOS 用 kqueue（EV_CLEAR）……客户端 socket 在创建时注册进监视器，数据到达时立即唤醒阻塞中的 `tcp_recv`」。**但就绪状态不暴露给 .tb 层**：不存在「等待一批 socket 中任意一个可读」的聚合 API，`tcp_recv` 只能逐个带超时探测。
 
@@ -118,6 +147,8 @@ while (running == 1) {
 
 ## 3. 毫秒级时间戳 `timestamp_ms()`（P1 · 内置库）
 
+> **✅ 已解决**：Tabby 新增内置 `timestamp_ms()`（`builtins/time.md`，SKILL 约定 21），毫秒 Unix 时间戳、与 `timestamp()` 同一墙钟（`timestamp_ms()/1000 == timestamp()`）——即本条建议 API。**绕行废止**：[02](02-终端交互层设计.md) §8 速度显示已从「秒粒度差分 + 块计数估算」升级为毫秒精度瞬时速度；M1 性能基准可用亚秒采样（不再局限于「总字节 / 总秒数」均值形态）。以下为原始记录。
+
 **现状与证据**：`builtins/time.md`：`timestamp()` 返回 Unix 时间戳**秒**，且明示「分辨率为秒，不提供毫秒/微秒精度；同一秒内多次调用会返回相同值」。整个 time 模块（`timestamp` / `timezone` / `time_format` / `sleep`）无任何亚秒精度读数。注意：事件系统的 `timeout(ms)` 块是毫秒语义，说明 VM 内部有毫秒时钟，只是未暴露为读数 API。
 
 **对 myssh 的影响**：
@@ -133,6 +164,10 @@ while (running == 1) {
 **绕行验收**：files tab 大文件传输（>100MB）全程速度显示连续无跳变（相邻秒差 <50%）、小文件（<1MB）不显示「∞」；M1 吞吐基准以总时长均值报告（不引入亚秒采样），结论与 `scp` 基线对比误差 <10%。
 
 ## 4. emit 跨线程参数传递语义未定义（P0 · 语言核心）
+
+> **✅ 残余面关闭 @ 2026-10-30**（Tabby 侧复核）：语义已**完整**定义，不存在「未定义」部分——标量与 string **按值拷贝**（`_async_task.args` 为 owned `TbStr`），集合（list/dict/stream）**共享引用**、事件任务从 emit 起持有到任务结束（`collections.md`）；`MAX_ASYNC_ARGS`=32 是实现上限而非缺口。「官方改为深拷贝」的建议**不采纳**：深拷贝让热路径每次复制整个 dict，且打破「共享 dict 当任务表」这一现行模式。本项目的 mutex 纪律就是共享引用语义下的正确模型，保留。§20 上报队列中本条残余已移除。以下横幅与原文保留作决策历史。
+>
+> **⚠ 部分解决 @ 2026-10-08**：①语义已文档化——`builtins/collections.md` 明确 emit/await 集合实参为**共享同一集合（不复制）、事件任务从 emit 起持有引用至任务结束**（本条建议 API 的「最低限度文档明确」路径已落地）；②WebMaster 观测到的「传 dict 引用后接收线程读到损坏数据」的真实成因（集合实参被提前释放、槽位被下一个新建集合复用）已于 2026-10-08 **修复**。**绕行放宽**：所有权 / 生命周期不再是猜测——[00](00-总览与架构.md) §4.2 铁律 2、[01](01-SSH协议层设计.md) §1.2 的「int id + 共享 dict + mutex」三件套中，「为规避引用损坏而强制间接层」的理由消失；但**共享引用（非深拷贝）下跨线程并发变异仍需 mutex**（GIL 不保证复合操作原子），故纪律保留其并发安全部分、去掉「防损坏」部分。以下为原始记录。
 
 **现状与证据**：`events/emit.md` 只定义「emit / await 调用最多传 32 个参数（`MAX_ASYNC_ARGS`）」——**未定义参数跨线程传递的所有权 / 拷贝语义**（深拷贝？引用共享？引用计数如何在 GIL 切换点同步？）。项目群实证（WebMaster 的 `ws.tb`）：emit 传递 `dict` 引用后，接收线程读到的数据损坏（推测为跨线程共享容器在 GIL 切换点上的变异竞态）。官方文档对「什么类型可以安全地作为 emit 参数」没有任何声明。
 
@@ -157,6 +192,12 @@ emit worker_step(id)                      // 3. 只传 int id
 **绕行验收**：M0 起全部模块遵守纪律（代码评审项：grep 检查 emit/await 调用点实参仅为 int / string 字面量或变量）；M2 压力测试（SFTP 满速传输 + 多任务并发）72 小时无共享状态损坏告警——若出现，第一排查方向即本纪律的违规点。
 
 ## 5. 加密原语：AES-GCM/CTR / ECDH / ECDSA / RSA-SHA2 / X25519 / Ed25519 / CSPRNG / SHA-512（P0 · 内置库 · 短期 extern 直调系统库、长期建议内置）
+
+> **✅ 已解决（含 RSA）@ 2026-10-31 晚**：`rsa_sign(key, msg, hash)` / `rsa_verify(key, msg, sig, hash)`（RSASSA-PKCS1-v1_5，`hash` 取 `sha256` / `sha512` / `sha1`，即 `rsa-sha2-256` / `rsa-sha2-512` / `ssh-rsa`）与 `rsa_import_pkcs8`（PEM/DER → `{n, e, d, p, q}`）已内置：32 位 limb Montgomery 大数，模数 512–8192 位，签名与 Python `cryptography` 逐字节相等。密钥是 `{n, e[, d]}` 的 dict，SSH wire 上的 mpint 直接可用（前导零可带）。至此第 5 条**全部**算法内置，crypto_shim 可整体退役。
+>
+> **✅ 基本解决 @ 2026-10-31**：Tabby 内置（纯 C，三平台一致）新增 `aes_256_gcm_encrypt/decrypt`、AES-CTR 双形态（`aes_ctr_crypt` 一次性；`aes_ctr_new` / `aes_ctr_update` / `aes_ctr_close` 流式，计数器与块内偏移跨包延续——正是 `aes256-ctr` 需要的）、`x25519_keygen` / `x25519_ecdh`、`ed25519_keygen` / `ed25519_sign` / `ed25519_verify`（接受 openssh-key-v1 的 64 字节私钥形态，拒绝 `S ≥ L`）、`sha512` / `hmac_sha512(_bytes)`、`hmac_sha1(_bytes)`。`crypto.md` 新增「SSH 2.0 传输层需要的算法与对应内置」对照表。**仍缺且短期不做的只有 RSA-SHA2**（需通用大数，Tabby 侧列为第三批）。**绕行退役**：crypto_shim 的 12 个 extern 函数中 11 个可删，只剩 RSA；若 v1 不提议 `rsa-sha2-*`（OpenSSH ≥ 6.5 的服务器都有 ed25519 或 ecdsa 主机密钥），crypto_shim 可整体退役、myssh 变成零 extern。Windows 上 X25519 / Ed25519 不再受 CNG 版本限制，[00](00-总览与架构.md) §6.2 的平台分列提议集可以合并。以下为原始记录。
+>
+> **⚠ 部分解决 @ 2026-09-19 / 2026-10-04**：内置新增纯 C（无 OpenSSL/CNG 依赖、跨平台一致、含未来 macOS）的 `crypto_random_bytes`（CSPRNG）、`ec_p256_keygen` / `ec_p256_ecdh`（ECDH-P256）、`ec_p256_sign` / `ec_p256_verify`（ECDSA-P256）、`aes_128_gcm_*`、`hkdf_sha256`。**crypto_shim 收窄**（[04](04-插件规格.md) §2.2，**17→12 函数**）：CSPRNG、ECDH-P256（keygen + shared）、**ECDSA-P256（sign + verify）** 改走内置——`ecdh-sha2-nistp256` 的 KEX 与 `ecdsa-sha2-nistp256` 主机密钥验签 / 用户密钥签名由此跨平台内置化。**ECDSA-P256 内置与 SSH 语义一致**（更正前版误判）：RFC 5656 §6.2.1 规定 P-256 的 ECDSA 消息哈希为 SHA-256、§4 对交换哈希 H 签名——即 `ECDSA(SHA-256(H))`；内置 `ec_p256_sign/verify` 正是 ES256（`SHA-256(data)` + ECDSA），对同一 H 产出同一签名；且二者均输出 raw 64B `r‖s`（crypto_shim 原契约亦为定长 64B，仅 Linux 分支内部做 DER↔r‖s），SSH wire 的 mpint r/s ↔ 64B 转换由 `wire_*_mpint32` 特化承担（[01](01-SSH协议层设计.md) §2.3）。**仍缺（crypto_shim extern 保留 12 函数）**：AES-256-GCM（内置仅 AES-**128**-GCM，密钥长度不符 ssh 的 aes256-gcm@openssh.com）、AES-256-CTR、SHA-512/HMAC-SHA-512、X25519、Ed25519、RSA-SHA2-256（另 `crypto_capabilities` 能力探测仍需）。以下为原始记录。
 
 **现状与证据**：`builtins/crypto.md` 内置仅有 MD5 / SHA-1 / SHA-256 / HMAC-SHA256 / PBKDF2 / Base64 / Base32 / SCRAM。对 Tabby 源码仓库做 AES、ChaCha20、X25519、Ed25519、RSA、ECDH、ECDSA、CSPRNG、SHA-512 关键字搜索为**源码级 0 命中**（[00](00-总览与架构.md) §3 可行性矩阵逐行结论）。SSH 2.0 传输层的硬需求与缺口对照：
 
@@ -190,6 +231,8 @@ emit worker_step(id)                      // 3. 只传 int id
 
 ## 6. 用户自定义类型（struct）缺失（P2 · 语言核心）
 
+> **⛔ 不做 @ 2026-10-31**（Tabby 侧决定）：不引入 struct / class 语法，**直接用 dict**。理由：① 本条列出的三个痛点里，「字段表靠注释维护」与「跨模块结构依赖隐式」靠工厂函数（`channel_new(id) → dict`，统一初始化全部键、零值显式填充）就已解决——工厂函数所在的模块就是字段表，所有键名拼写收敛在一处；② 「键名 typo 编译期不查」在 Tabby 的宽松错误模型下代价可控：读到 `notfound` 只能进 `var any`，赋给具体类型当场抛可捕获类型错误（约定 2），所以 typo 不会静默传播数层——它在第一次把值接进 `var int` / `var string` 时就炸；③ struct 要动词法、类型检查、`type_of`、集合存储与序列化五处核心，受众只有「大型协议实现」，而 Tabby 的定位是脚本与胶水语言。**建议写法**：每种记录一个工厂函数 + 若干读写函数放同一模块，外部只调函数不直接 `dict_get` 裸键；需要结构校验时在工厂里 `dict_has` 逐键断言。本项目 v1 的「短期绕行」即为正式方案，不再上报。以下为原始记录。
+
 **现状与证据**：`language/types.md` 与 `builtins/types.md`——Tabby 值类型为 int / string / list / dict / stream / any（及 notfound / timeout / expired 等特殊类型），**无 struct / class 定义语法**；复合状态建模只有 dict 一途（`type_of` 对 dict 不区分「结构」）。
 
 **对 myssh 的影响**：协议层 23 个模块中大量「记录型」状态全部用模块级 dict + 约定键名模拟：
@@ -206,6 +249,10 @@ emit worker_step(id)                      // 3. 只传 int id
 **短期绕行**（v1 已采用）：每个「类型」配一个集中式工厂函数（如 `channel_new(id) → dict` 统一初始化全部键名，零值显式填充——notfound 即未初始化的信号）；所有键名读写的拼写收敛在单一模块内（跨模块传递时字段表写入文档注释）；本文档集各模块状态小节（[01](01-SSH协议层设计.md) §3.5 等）即是字段表的替代物。
 
 ## 7. RSA / ECDSA / DH-group14 / hmac-sha1 老算法（P2 · 内置库 + bigint · v1 明确不做）
+
+> **⚠ 部分解决 @ 2026-10-31**：`hmac_sha1(key, msg) → hex` / `hmac_sha1_bytes(key, msg) → stream` 已内置（`builtins/crypto.md`，输入收 string / stream / byte list，RFC 2202 向量全过）。hashed known_hosts 行（`|1|salt|hash`）可以直接匹配：`base64_encode(hmac_sha1_bytes(base64_decode(salt), host)) == hash`，[01](01-SSH协议层设计.md) §8.3 的「跳过并警告」可改为正常解析。RSA / DH-group14 / 其它曲线仍无，v1 裁剪不变。
+>
+> **ℹ 影响面修正 @ 2026-10-30**（Tabby 侧复核）：`hmac_sha1` 子项不属于「老服务器」范畴——Debian / Ubuntu 发行的 `ssh_config` 默认 `HashKnownHosts yes`，这些系统上用户现有的 `~/.ssh/known_hosts` **多数是 `|1|` 哈希行**；myssh 读取用户 known_hosts 时「跳过并警告」会命中主流客户端环境。Tabby 侧 `sha1.c` 已在，加 HMAC 包装是小时级工作，建议该子项单独按 P1 上报；DH-group14 / RSA 需通用大数（`p256.c` 是定宽 8×32 limb，不可复用），维持 P2。原文保留。
 
 **现状与证据**：三重前置缺失——
 
@@ -233,6 +280,10 @@ SSH 老服务器常见配置恰好依赖这些算法：
 
 ## 8. zlib@openssh.com 压缩（P2 · 内置库 · v1 明确不做）
 
+> **✅ 已解决 @ 2026-10-31**：Tabby 新增流式句柄 `deflate_stream_new([level [, format]])` / `deflate_stream_push(h, data [, flush])` / `deflate_stream_close(h)` 与 `inflate_stream_new([format])` / `inflate_stream_push(h, data [, max_size])` / `inflate_stream_close(h)`（`builtins/compression.md`「流式」一节）：一个压缩器贯穿会话，每包 `partial` flush，对端此刻即可解完，后续包利用前面历史——即 RFC 4253 §6.2 的语义；与 Python zlib `Z_PARTIAL_FLUSH` 产物双向互通。`zlib@openssh.com` 的「认证成功后才启用」由协议层在 USERAUTH_SUCCESS 后再开句柄即可。v1 是否提议压缩由项目自行决定，缺口本身已关闭。
+>
+> **⚠ 部分解决 + 前提修正 @ 2026-10-30**：Tabby 已内置 `zlib_compress` / `zlib_uncompress` / `deflate_*` / `gzip_*` / `crc32`（`builtins/compression.md`，miniz，纯计算不受沙箱门控，输入 string/stream 输出 stream）。**但下方「建议 API」的前提「SSH 压缩按包独立、无跨包字典复用问题」是错的**：RFC 4253 §6.2 规定压缩上下文在密钥交换后初始化、**跨包延续**，每包末尾只做 partial flush（OpenSSH 用 `Z_PARTIAL_FLUSH`）——对端的解压状态依赖之前所有包。一次性的 `zlib_compress` 产出的是带独立头尾的完整流，无法互通。真正需要的是**带句柄的流式 deflate 接口**（如 `deflate_stream_new(level)` / `deflate_stream_push(h, data, flush_mode)` / `inflate_stream_push`），本条缺口以此形态保留，P2 与「v1 协商 `none`」的处置不变。原文保留。
+
 **现状与证据**：内置库（crypto / strings / collections / filesystem 等）无任何 DEFLATE / zlib / gzip 压缩函数；SSH 压缩算法 `zlib@openssh.com`（RFC 4253 §6.2 的延迟压缩语义：认证成功后才启用）无实现路径。
 
 **对 myssh 的影响**：带宽受限链路（调制解调器级 / 计量网络）下吞吐受限；若服务器**强制**要求压缩（`none` 不在其算法表）则握手失败——实际罕见：OpenSSH 客户端默认提议 `none`，服务端默认配置（`Compression delayed` / `yes`）均接受 `none`，强制压缩需管理员显式配置。
@@ -242,6 +293,8 @@ SSH 老服务器常见配置恰好依赖这些算法：
 **短期绕行**（v1 已采用）：compression 提议恒为 `none`（[01](01-SSH协议层设计.md) §3.1 协商表）；协商到非 none → 失败并明确报错（[01](01-SSH协议层设计.md) §4.6 协商失败报告）。SSH 加密前压缩对已加密流（SFTP 大块、代理流量）收益本就有限（高熵数据不可压缩），v1 裁剪合理。
 
 ## 9. 终端控制能力：raw mode / 非阻塞按键 / 尺寸查询 / 原始输出（P0 · 内置库 · 短期 extern 直调系统终端 API、长期建议内置）
+
+> **✅ 已解决 @ 2026-09-18**：Tabby 新增 9 个原始终端 I/O 内置（`builtins/io.md`，SKILL 约定 44）：`term_raw(enable [, capture_signals])` / `term_read_key([ms])` / `term_read_bytes(max [, ms])` / `term_size()` / `term_write(v)` / `term_write_bytes(bytes)` / `term_write_err(v)` / `term_flush()` / `term_is_tty([which])`——覆盖本条建议 API 的五函数契约，且是**原生内置、跨 Win/Linux/macOS 均可用**（不经 extern，故不受第 12 条 macOS extern 缺口阻塞）。**绕行废止**：`term_io.tb` 适配层**退役**（[04](04-插件规格.md) §3 整章废止），L2 改用内置 `term_*`（[02](02-终端交互层设计.md) §2）。函数映射：`term_raw()`→`term_raw(true)`；`term_restore()`→`term_raw(false)`（且正常退出 / `process_exit` / Ctrl+C·SIGTERM / 崩溃四条路径自动还原终端，忘写不留坏终端）；`term_key_poll(ms)`→`term_read_key(ms)`（双平台统一返回 xterm 转义序列，Windows 内部把 INPUT_RECORD 转译；超时 `""`、stdin 结束 `notfound`，须接 `var any`）；`term_size()`→内置 `term_size()`（**签名变化**：返回 dict `{cols, rows}` 而非 list `[cols, rows]`，无 tty 时 `notfound`，调用侧自挑 fallback）；`term_write(data)`→`term_write_bytes(data)`（字节精确、无换行转换，收 stream/string/byte list）。**残留差异**：Backspace 双平台不统一（Windows `\b`(8) / POSIX `\x7f`(127)），[02](02-终端交互层设计.md) §4.2 键表两个都判。以下为原始记录，保留作决策历史。
 
 **现状与证据**：`builtins/io.md`：`print(value)` 输出后**强制换行**（「输出值到 stdout 并换行」）、`input(prompt?)` 从 stdin 读**一行**（行式阻塞）——两者都不具备 TUI 能力。全内置库无：
 
@@ -264,6 +317,8 @@ TUI 的一切前提（即时按键、帧重绘、光标控制、ANSI 转义序�
 
 ## 10. emit 并发线程上限 16（`MAX_ASYNC_THREADS`）（P1 · VM）
 
+> **✅ 已解决**：`builtins/threading.md` 限制表——最大同时存活 emit 任务由 16 升至 **1024**（`MAX_ASYNC_THREADS` 默认值），且 `vm --max-events <n>`（1..65535）运行时可调；到顶行为已文档化——**事件排进协作队列 + stderr 限流告警**（不静默丢弃）。**绕行放宽**：[01](01-SSH协议层设计.md) §14.4 线程预算表不再被 16 上限硬卡（稳态 2–4 emit 槽，峰值余量充裕）；原风险场景（SFTP 4 并发 + `tcp_connect` 长阻塞占槽 + 多转发瞬时峰值三者叠加打满 16 槽）随上限提升与第 14 条 `timeout_ms` 消解；「短命任务队列化」纪律可保留为背压手段，但已非上限所迫。以下为原始记录。
+
 **现状与证据**：`builtins/threading.md` 限制表：「最大并发 emit 线程 16（`MAX_ASYNC_THREADS`）」「最大同时存在互斥锁 64」。**达到上限后再 emit 的行为（排队？报错？静默丢弃？）未文档化**；也没有运行时查询当前池占用的 API。
 
 **对 myssh 的影响**：myssh 常驻执行体预算（[01](01-SSH协议层设计.md) §14.4）：
@@ -285,6 +340,10 @@ TUI 的一切前提（即时按键、帧重绘、光标控制、ANSI 转义序�
 **绕行验收**：M2 压力测试同时满载（SFTP 4 并发 + 多转发 + agent 同步任务）运行 1 小时，观测无任务饥饿（队列积压告警不触发）、无「池满」类异常行为；若 VM 对池满的行为未定义且实测出现静默丢弃，则在 worker 侧加自计数保险丝（发射前检查在途任务数 < 预算）。
 
 ## 11. mem_* 读写语义与大块上限行为未文档化（P0 · 工具链）
+
+> **✅ 已解决 @ 2026-10-31**：新增 **`mem_write_bytes(ptr, offset, data) → int`**（data 为 string / stream / byte list，按携带长度写、不补 NUL）与 **`mem_read_bytes(ptr, offset, len) → stream`**（原样读 len 字节，无 NUL 截止、无 64KB 钳制，上限 1GB；`ptr` 为 0 / `len` 为负 / 超上限抛可捕获错误）。`mem_write_string` / `mem_read_string` 保持 C 字符串语义并已文档化。**绕行退役**：[04](04-插件规格.md) §1.2 / §2.4 的 base64 双向出入桥、49151B 分块上限、`mem_write_int32` 分块通道都不再需要——进方向改 extern `stream` 参数（第 16 条）或 `mem_write_bytes`，出方向原生侧写 `mem_alloc` 缓冲后 `mem_read_bytes` 读回。V9 验证点改为验证新函数的 NUL 密集往返。
+>
+> **⚠ 部分解决 @ 2026-10-30**：「语义澄清」一半已落地——`builtins/memory.md` 新增「文本语义」节，明确两个函数是 **C 字符串接口**，并写明二进制过桥写法。复核同时发现一个**原文低估**的事实：`mem_read_string` 不只是 65535 钳制，它把字节拷进缓冲后再按 `strlen` 取值（`builtin_mem.c` L186），**结果在首个 NUL 处截止**——含 NUL 的二进制**读侧也完全读不回来**，不只是写侧。本项目 base64 出方向桥（系统库先编成 base64 文本再读回）因此不是「优化」而是**唯一可行路径**，V9 验证点与 49151B 分块上限不变。「提升上限 / 超限返回错误码」与新增二进制读写函数（`mem_write_bytes` / `mem_read_bytes → stream`，Tabby 侧评估为低成本）仍待官方，与第 17 条合并上报。原文保留。
 
 **现状与证据**：`builtins/memory.md` 定义 mem 桥四函数（`mem_alloc` / `mem_write_string` / `mem_read_string` / `mem_free`），但**读写语义与大块上限均未文档化**。VM 源码（`D:\GitHub\Tabby\src\common\src\builtin_mem.c` L91–106）核实两个事实：① `mem_write_string(ptr, offset, str)` 按 `strlen(str)+1` 写入——**首个嵌入 NUL 即截断**（strlen 语义，与 Tabby 字符串长度自携带语义矛盾，单独列为第 17 条）；② `mem_read_string` 将 max_len 钳制到 65535（`MARSHAL_BUF_SIZE-1`）——**大块读取静默截断**（无错误码）。旁证：`language/strings.md` 列出「仍受定长缓冲约束（64KB）的路径」包含 `throw` 的错误消息缓冲——VM 内部存在 64KB 定长缓冲的先例，mem 路径的 65535 钳制与之同源。
 
@@ -309,6 +368,8 @@ var string plain = crypto_shim.aes256_ctr_crypt(key, iv, block)
 **绕行验收**：即上述 V9 测试本身——全路径往返零失配、分块上限行为符合预期为通过；同时 M1 互通中 SFTP 大文件（>100MB）哈希校验完整，作为真实载荷下的旁证。V9 结果无论通过与否都记录进 [04](04-插件规格.md) §2.8 版本矩阵（每个平台 × 每个系统库版本组合跑一次）。
 
 ## 12. extern 的 macOS 支持（P0 · 工具链 · 阻塞（后续）三平台目标）
+
+> **ℹ 缺口收窄 @ 2026-10-30**（Tabby 侧复核）：`extern.c` 的调用路径按 `#ifdef _WIN32` 二分——非 Windows 分支就是 **libffi**（`dlopen` + `ffi_call`），不是 Linux 专属；`socketio.c`（kqueue）、`p256.c`（`arc4random_buf`）、`builtin_mem.c`、`plugin_host.c` 已有 `__APPLE__` 分支，`crypto_random_bytes` / IPC 文档也已列出 macOS 行为。因此 macOS extern 缺的不是代码路线，而是**构建脚本、CI 与在 arm64 上实跑**（第 13 条）；libffi 在 arm64 上处理 AAPCS64，工程量约为「有一台 Mac 的人一天」。一个已知坑：arm64 上 libffi 调**可变参数函数**须走 `ffi_prep_cif_var`，现有代码未区分，`printf` 类 extern 在 macOS arm64 上会出错（`extern.md` 本就声明不支持变参，但 x86-64 上碰巧能用）。P0 定位不变，上报时按「工具链打包缺口」而非「平台能力缺失」描述。原文保留。
 
 **现状与证据**：`modules/extern.md` 明示 extern 仅支持 **Windows x64 与 Linux x86-64**，「其他平台不支持」——macOS 为硬缺口。用户已确认 Tabby 后续将支持 macOS extern（决策记录见 [00](00-总览与架构.md) §10）。
 
@@ -335,6 +396,8 @@ var string plain = crypto_shim.aes256_ctr_crypt(key, iv, block)
 **绕行验收**：M7 发布物为 `myssh.t` 单文件（+ manifest），无任何按平台的构建产物需要分发或验证；macOS 腿若 CI 未就绪则显式标注「未执行」（不允许静默缺失——「未执行」与「通过/失败」是三种不同的单元格状态；该状态仅出现于第 12 条落地后增补的 macOS 里程碑，v1 矩阵本身无此单元格）。
 
 ## 14. `tcp_connect` 阻塞无超时参数（P1 · 内置库）
+
+> **✅ 已解决 @ 2026-10-08**：`tcp_connect(host, port [, timeout_ms])` 新增可选建连期限（`builtins/networking.md`），到期返回 `-1`，**DNS 解析也在期限内**（`getaddrinfo` 无自身超时，有期限时解析放辅助线程、期限一到即返回 `-1`），期限上限 1 小时，建连阻塞期间**不持解释器锁**（其它 emit 照常跑）——即本条建议 API。**绕行简化**：[01](01-SSH协议层设计.md) §11 连接流程直接带 `timeout_ms`（如 10s），「计时放弃」不再依赖等 OS SYN 重试自然返回（Windows ~21s / Linux ~127s 的最坏阻塞被期限截断）；连接动作仍可放后台 emit 保持 UI 响应，但不再有「无法中断的长阻塞占满 emit 槽」风险（与第 10 条联动消解）。**残留**：无 `tcp_connect_cancel`——用户「立即取消」仍需等 `timeout_ms` 到期，但最坏窗口已被参数收敛到可接受范围。以下为原始记录。
 
 **现状与证据**：`builtins/networking.md`：`tcp_connect(host, port)` 仅两个参数、无超时可选项——对比：`tcp_accept(server_id [, timeout_ms])` 与 `tcp_recv` 均有可选 `timeout_ms`；文档明示「阻塞式 TCP 客户端」「DNS 通过 `getaddrinfo` 解析」（DNS 解析同样无超时控制）。
 
@@ -365,6 +428,10 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 
 ## 15. 系统加密库能力/版本差异兼容矩阵维护成本（P1 · 生态 · 长期建议内置统一 crypto 面）
 
+> **✅ 基本解决 @ 2026-10-31**：见第 5 条横幅——除 RSA-SHA2 外，SSH 传输层全部算法已是 Tabby 纯 C 内置，OpenSSL 1.1.1/3.x 与 CNG 版本矩阵、`crypto_capabilities()` 运行时探测、[04](04-插件规格.md) §2.8 版本矩阵测试都可以退役；R9 / R12 随之关闭。唯一残留是 RSA：若保留 extern 路线只为 RSA，矩阵只剩「RSA EVP / BCrypt RSA BLOB」一行。
+>
+> **⚠ 部分解决**：内置纯 C 加密原语（`crypto_random_bytes` / `ec_p256_*` / `aes_128_gcm_*` / `hkdf_sha256`，无 OpenSSL/CNG 依赖、跨平台一致、含未来 macOS）使 CSPRNG、ECDH-P256、ECDSA-P256 脱离系统库版本矩阵——这两类原语的 OpenSSL 1.1.1/3.x 差异、CNG 句柄链版本行为不再是维护面。**矩阵收窄但未消除**：AES-256-GCM/CTR、SHA-512/HMAC-SHA-512、X25519、Ed25519、RSA-SHA2 仍走 crypto_shim extern，系统库版本差异矩阵（[04](04-插件规格.md) §2.8）与运行时能力探测纪律照旧（R9 相应部分收窄）；长期「官方内置统一 crypto 面」（与第 5 条合流）建议不变。以下为原始记录。
+
 **现状与证据**：crypto_shim 适配器策略（[04](04-插件规格.md) §2.1）依赖两个系统库的稳定 API 面，二者的版本差异构成持续矩阵：
 
 | 系统库 | 版本差异点 | 已知影响与对策 |
@@ -390,6 +457,10 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 
 ## 16. extern 支持 byte/stream 参数直传（P1 · 工具链）
 
+> **✅ 已解决 @ 2026-10-31**：extern 新增 **`stream` 参数类型**（`modules/extern.md`）：`extern \`lib\` int f(stream buf, int len)`，实参 string / stream / byte list，原生函数拿到指向其字节的只读指针（含 `\0` 原样），长度另传 `int`；`0` / `null` 传 `NULL`；指针只在调用期间有效。**返回通道按 Tabby 侧意见不另开**：原生侧写入 `mem_alloc` 的 out-buffer，再 `mem_read_bytes` 读回（第 11 / 17 条）。**绕行退役**：crypto_shim 进方向的 `base64_encode → mem_write_string → 原生解码` 三段改为直接传 `stream`；出方向 `原生 base64 编码 → mem_read_string → base64_decode` 三段改为 `mem_read_bytes`。[04](04-插件规格.md) §5.1 量化的每包 0.5–2ms 桥开销随之消失，§5.2 吞吐预估应按 C 级重估。
+>
+> **ℹ 证据补强 @ 2026-10-30**：Tabby 侧复核发现 `extern.c` 曾有一个 `list` 参数类型分支，**无论实参如何都把 `NULL` 交给原生函数**，且旁边注释声称「二进制可用 byte list 加长度传过去」——与实际行为不符，且 `cl` 对参数类型不做校验，`extern ... (list data, int len)` 能编译通过并在运行期静默传空指针。2026-10-30 起 `cl` 校验 extern 参数/返回类型（只认 int/long/real/string/byte/callback），其它类型报编译错误，VM 删除死分支并加同文守卫。这证实本条「无二进制缓冲区参数语义」的结论，并把失败形态从「静默」改成「响亮」。Tabby 侧对建议 API 的意见：加 `stream` 参数类型（调用期间借用数据指针、长度由调用方另传 `int`）成本低；**返回通道不必新增**——原生侧写入 `mem_alloc` 的 out-buffer，再由第 11 / 17 条的 `mem_read_bytes` 读回即可。原文保留。
+
 **现状与证据**：`modules/extern.md` 定义 extern 参数仅**标量**（int / real / string / byte）+ 指针 + callback，≤16 参数——**无二进制缓冲区参数语义**：string 实参含 NUL 即抛错，二进制无法经 extern 参数通道直接进出；返回值同样仅标量（无二进制返回通道）。
 
 **对 myssh 的影响**：含 NUL 二进制（密钥 / 密文 / 哈希 / 签名）进出系统库被迫走**双向对称的 base64 桥**——进方向「内置 `base64_encode` + `mem_write_string` + 原生侧 base64 解码」、出方向「系统库 base64 编码 + `mem_read_string` + 内置 `base64_decode`」（[04](04-插件规格.md) §1.2）：每字节约 1.33 倍临时扩展 + 约 3 次全量拷贝 + extern 调用固定开销，每 SSH 包**双向各承担一次**（[04](04-插件规格.md) §5.1 量化：32KB 块每包净增 ~0.5–2ms，M0 实测回写；风险登记 [00](00-总览与架构.md) R14）。这是 extern 路线相对 C 级实现的主要吞吐代价来源——**该诉求落地后双向开销同时消除**。这正是本条诉求的价值论证：双向对称的桥开销（尤其进方向——其存在正是 `mem_write_string` strlen 语义所强制，见第 17 条）量化了 extern byte/stream 直传的收益。
@@ -401,6 +472,10 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 **绕行验收**：M0 V3（base64 编解码双向字母表往返逐字节比对）与 V9（base64 桥全路径往返：NUL 密集样本 + 49151B 分块上限 + 65535 钳制行为）双绿；M1 SFTP 大文件吞吐实测 ≥10MB/s（千兆局域网）即桥代价可接受，低于预估一个数量级则按 [01](01-SSH协议层设计.md) §15 排查路径分测定位（桥拷贝 / extern 次数 / base64 三项）。
 
 ## 17. `mem_write_string` strlen 语义与 Tabby 字符串长度自携带语义矛盾（P1 · 工具链）
+
+> **✅ 已解决 @ 2026-10-31**：`mem_write_bytes(ptr, offset, data)` 已内置（见第 11 条横幅），即本条建议 API 的第二种形式；`mem_write_string` 保留 strlen 语义不改（它服务的是 C struct 里的 `char*` 字段），文档已写明两者分工。
+>
+> **⚠ 部分解决 @ 2026-10-30**：`builtins/memory.md` 已把 `mem_write_string` 明确为 **C 字符串接口**（按 `strlen` 写到首个 `\0` 为止并补结尾 NUL；原表格「把字符串字节（含 NUL）拷到」指的是尾部 NUL，已改写避免误读），所以「矛盾」在文档层面已消除：它与 Tabby `string` 不是同一语义，是有意的。二进制写入函数（建议 API 的 `mem_write_bytes(ptr, offset, data)`，收 string/stream/byte list、按携带长度写）仍待官方，与第 11 条合并上报。原文保留。
 
 **现状与证据**：Tabby 字符串为长度自携带的二进制安全类型（可含嵌入 NUL，`str_byte_len` 返回真实字节长度，SKILL 约定 12）；但 `builtins/memory.md` 的 `mem_write_string(ptr, offset, str)` 实现为按 `strlen(str)+1` 写入——VM 源码 `D:\GitHub\Tabby\src\common\src\builtin_mem.c` L101 直接以 `strlen(str)` 取长度，**首个嵌入 NUL 即截断**（文档表述「按 str 的字节长度写入」实指拷贝时带上结尾 NUL，并非二进制无损语义）。
 
@@ -414,6 +489,8 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 
 ## 18. `bcrypt_pbkdf` / 有口令私钥解密（P2 · 内置库 + extern）
 
+> **✅ 已解决 @ 2026-10-31**：Tabby 内置 `bcrypt_pbkdf(password, salt, rounds, key_len) → stream`（纯 C Blowfish，π 表脚本生成并与 OpenSSH 常量核对，向量来自 Python `bcrypt.kdf`），配合 `aes_ctr_crypt` 与 `ed25519_sign` 即可直接加载 `ssh-keygen -N 口令` 写出的私钥——Tabby 回归 `test_bcrypt` 里就是解一把真实 ssh-keygen 产物并验签。**绕行退役**：[01](01-SSH协议层设计.md) §8.2 的「拒绝加密私钥 + 转换指引」改为正常解密；口令错误表现为两个 `checkint` 不相等。以下为原始记录。
+
 **现状与证据**：openssh-key-v1 加密私钥（cipher≠none）的 KDF 为 `bcrypt_pbkdf`（基于 Blowfish）。两个平台系统加密库均无公开等价物：Windows CNG **无 Blowfish**（BCrypt 算法表无此算法）；Linux OpenSSL 3.x 将 Blowfish 移入**默认禁用的 legacy provider**（需显式加载 provider 且不属于稳定 API 面）；零 C 代码约束下无从 vendored 实现。旁证：`builtins/crypto.md` 内置 PBKDF2 为 HMAC 形态、无 bcrypt_pbkdf 变体。
 
 **对 myssh 的影响**：加密私钥（`ssh-keygen` 默认对新格式 ed25519 密钥即加密存储）无法在 myssh 内解密使用——用户需先 `ssh-keygen -p` 转为无口令形态（[01](01-SSH协议层设计.md) §8.2 的拒绝路径 + 转换指引）。
@@ -425,6 +502,8 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 **绕行验收**：M2 加载一个加密 openssh-key-v1 私钥（`ssh-keygen -t ed25519 -N passphrase` 生成）——myssh 报「不支持加密私钥 + 转换指引」且不崩溃；转换后同一私钥加载成功。
 
 ## 19. extern 库名别名 / SONAME 解析支持（P1 · 工具链）
+
+> **✅ 已解决 @ 2026-10-31**：extern 库名支持 **`|` 分隔的候选列表**（`modules/extern.md`）：`extern \`libcrypto.so.3|libcrypto.so.1.1|libcrypto.so\` int EVP_...(...)`，首次调用时按序 `dlopen` / `LoadLibraryA`，第一个成功的生效；全部失败时错误信息逐个列出每个候选与各自的原因；`--extern-allow` 白名单按每个候选匹配，加载时只尝试白名单内的候选。即本条建议 API 的第一种形式（候选列表），自动 SONAME 枚举未做（候选列表已覆盖实际需要）。**绕行退役**：[04](04-插件规格.md) §2.5 的三套重复声明与启动探测选路删除，声明块回到一份；V11 改为验证候选列表在三类环境下的选路与报错。以下为原始记录。
 
 **现状与证据**：`modules/extern.md` 的 extern 声明库名为单一名（`extern "name" func "lib.so"` 形态），无候选列表 / 自动 SONAME 解析。Linux 主流发行版运行时库为 SONAME 形态（`libcrypto.so.3` / `libcrypto.so.1.1`），`libcrypto.so` 符号链接随开发包（libssl-dev / openssl-devel）分发——未装开发包的服务器上 `dlopen("libcrypto.so")` 大概率失败（[00](00-总览与架构.md) R12 的首要成因）。
 
@@ -448,16 +527,13 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 
 **上报路径**（v1 发布后执行）：将本清单按优先级整理为 Tabby 工具链仓库的 issue 集——
 
+> **队列现状（2026-10-31）**：第 2 / 3 / 9 / 10 / 14 条由官方内置能力解决（2026-10-23 前）；第 4 条残余关闭（emit 参数语义已完整定义，深拷贝不采纳）；**Tabby 侧三批落地**（2026-10-31）关闭第 1 / 5 / 8 / 11 / 15 / 16 / 17 / 18 / 19 条——`tcp_set_option`、`mem_write_bytes` / `mem_read_bytes`、extern `stream` 参数与库名候选列表、`hmac_sha1` / `sha512` / `hmac_sha512`、AES-256-GCM、AES-CTR 双形态、X25519、Ed25519、`bcrypt_pbkdf`、流式 `deflate_stream_*` / `inflate_stream_*`、RSA（`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`）全部内置，crypto_shim 与 base64 桥整体退役；第 6 条（struct）Tabby 侧决定不做、直接用 dict；第 7 条只剩 DH-group14 与 nistp384/521（v1 不提议，不上报）。Tabby 侧记录见其仓库 `docs/TODO：myssh 缺口清单待办.md` 与 `.claude/skills/tabby/CHANGELOG.md`。下表为**仍需上报**的条目。
+
 | 批次 | 条目 | issue 形态 |
 |---|---|---|
-| 第一批 | 第 1 / 2 / 3 / 14 条（内置库，建议 API 明确） | 每条一 issue，附证据与建议签名 |
-| 第一批 | 第 4 / 10 / 11 / 17 条（语义澄清类） | 每条一 issue，附实证用例（第 4 条附 WebMaster 损坏复现、第 11 / 17 条附 V9 测试结果与 builtin_mem.c 源码证据） |
-| **P0 需求帖** | 第 12 条（macOS extern 支持） | 高优 issue：阻塞（后续）三平台目标的平台能力请求（`dlsym` 与 libffi 同构，工程成本低）；附本条决策变更记录 |
-| 第二批 | 第 5 / 9 条（extern 适配内置化类） | 设计讨论帖：[04](04-插件规格.md) §2.2 / §3.1 函数表可直接引用为内置化实现规格 |
-| 第二批 | 第 16 / 19 条（extern 通道增强类） | 设计讨论帖：第 16 条附 [04](04-插件规格.md) §5.1 开销量化与 M0 V3/V9 实测数据；第 19 条附三套重复声明实证与 R12 成因分析 |
-| 第三批 | 第 6 / 8 / 18 条（长期方向） | 低优先 issue，附使用场景说明（第 18 条附 openssh-key-v1 加密私钥用户影响面） |
-| 跟踪帖 | 第 13 / 15 条 | 工具链路线图跟踪（build_macos.sh + CI；内置统一 crypto 面） |
+| **P0 需求帖** | 第 12 条（macOS extern 支持） | 按「工具链打包缺口」描述：`extern.c` 非 Windows 路径已是 libffi、源码已有 `__APPLE__` 分支，缺 `build_macos.sh`、CI 腿与 arm64 实测；附 arm64 变参函数需 `ffi_prep_cif_var` 的提示 |
+| 跟踪帖 | 第 13 条（build_macos.sh + macOS CI） | 工具链路线图跟踪，与第 12 条合并处理 |
 
-**与风险登记表的关系**：[00](00-总览与架构.md) §9 的 R2 / R4 / R9 / R11 / R12 分别对应本文第 7 / 10 / 15 / 12 / 19 条的运行期风险面；R14 / R15（base64 双向出入桥开销、extern 调用约定限制）共同对应第 16 / 17 条（R15 的「无 struct 传值」面另经 [04](04-插件规格.md) §4 V2 失败后果通道上报 struct 支持诉求）。本文新增的是「向官方推动」维度——风险表管「v1 内如何活得下去」，本文管「长期如何活得更好」。两处对同一事项的表述保持口径一致（引用方向：风险表 → 本文条目编号）。
+**与风险登记表的关系**：[00](00-总览与架构.md) §9 的 R2 / R4 / R9 / R11 / R12 分别对应本文第 7 / 10 / 15 / 12 / 19 条的运行期风险面（2026-10 复核后：**R4／第 10 条已随 emit 上限升至 1024 消解**、**R9／第 15 条随内置纯 C 原语部分收窄**，00 §9 相应标注）；R14 / R15（base64 双向出入桥开销、extern 调用约定限制）共同对应第 16 / 17 条（R15 的「无 struct 传值」面另经 [04](04-插件规格.md) §4 V2 失败后果通道上报 struct 支持诉求）。本文新增的是「向官方推动」维度——风险表管「v1 内如何活得下去」，本文管「长期如何活得更好」。两处对同一事项的表述保持口径一致（引用方向：风险表 → 本文条目编号）。
 
-**维护纪律**：①官方工具链每出新版本（语言 / 内置库 / extern 与 mem_* / 构建脚本），对照本文逐条复核「现状与证据」是否被官方解决——已解决的条目标注「已解决 @ <版本>」并保留原文（决策历史不删）；②新缺口入清单须走「证据 → 影响 → 建议 → 绕行」四段完整形态，缺证据不入；③「绕行验收」段随对应里程碑（M0–M7）实际执行后回填结果（通过 / 不通过 + 实测数据）。
+**维护纪律**：①官方工具链每出新版本（语言 / 内置库 / extern 与 mem_* / 构建脚本），对照本文逐条复核「现状与证据」是否被官方解决——已解决的条目在**顶部横幅**标注「已解决 @ <版本>」并保留原文四段式（决策历史不删），同时从本节上报队列**关闭**；②新缺口入清单须走「证据 → 影响 → 建议 → 绕行」四段完整形态，缺证据不入；③「绕行验收」段随对应里程碑（M0–M7）实际执行后回填结果（通过 / 不通过 + 实测数据）。
