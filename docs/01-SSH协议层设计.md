@@ -1000,6 +1000,8 @@ CHANNEL_DATA(94)：u32 recipient + string data；EXTENDED_DATA(95)：多一个 u
 
 ## 12. `sftp.tb` — SFTPv3（draft-ietf-secsh-filexfer-02）
 
+> **实现现状（M4，2026-11）**：`sftp.tb` 已落地为纯 `.tb`（依赖 ssh_wire/ssh_channel/ssh_transport/tasks），§12.1–12.4 全部实现：包编解码/分帧器（一包跨多 DATA / 一 DATA 含多包）/同步 op（REALPATH/OPENDIR/READDIR/STAT/LSTAT/REMOVE/MKDIR/RMDIR/RENAME/CLOSE）+ READ/WRITE 流水线（PENDING 按 request_id 匹配、乱序 DATA 入 RCVPOOL 按 offset 重组、从 FLUSHED 起连续块按序 append、refill 维持 64 outstanding、chan_consumed 背压、句柄预算 ≤32 活跃超出排队、STATUS EOF → finish）。**缺口调整**：①无本地权限 stat → 上传 ATTRS **省略 PERMISSIONS 位**（服务器默认 umask，§12.2「PERMISSIONS 从本地 stat 取」调整为此）；②无 `file_rename` → 下载**直写目标名**（首块 `file_write_stream` 截断、后续 `file_append_stream`、取消/失败 `file_delete` 删半成品）；③无增量 sha256 句柄 → 传输完成后 `file_read_stream` 整读 + `sha256_bytes` 一次性校验（验收/收尾非热路径）。另加软暂停 `sftp_set_paused(task,flag)`（refill 守卫停止补发新请求、已发请求仍完成，支撑 view_files `p` 键）。发送原子性：`sftp_send_body` 预检对端窗口 < 整包则返回 -2 不发送（避免 chan_send_data 发半包破坏分帧）；上传在 `file_read_chunk` 前预检窗口。离线单测 `test_sftp` 161 项全绿（编解码往返/分帧边界/longname 回退解析/流水线状态机全 mock）；真机 `test_sftp_live`（100MB 双程哈希一致）需凭据实跑。
+
 ### 12.1 包格式与子系统初始化
 
 ```
@@ -1092,7 +1094,7 @@ exec 式协议（OpenSSH 历史行为，SFTP 之外的兜底）：
 下载：exec `scp -f <remote_path>` → 发确认 0 → 收 `C...` 头 → 发确认 → 收 size 字节 → 发确认
 ```
 
-v1 里程碑不排期（M7 后视需求）；设计保留 module 边界（依赖仅 ssh_channel），接入时零侵入。
+v1 里程碑原不排期；**按用户要求已纳入 M4 并实现**（`scp.tb`，依赖 ssh_channel/ssh_transport/tasks）。同步阻塞单传输（兜底路径，不做流水线；自有 SCP_RX 缓冲 + 单读者 transport_recv_msg）；发送按窗口预检分块避免半包。纯函数 `scp_build_c_header`/`scp_parse_c_header`（容错尾部 `\r`/`\n`、name 保留内部空格）+ `scp_parse_octal` + `scp_basename`；上传 mode 固定 `0644`（无本地权限 stat）；下载首块 `file_write_stream` 截断、后续 `file_append_stream`、失败 `file_delete`。离线单测 `test_scp` 40 项全绿（纯函数往返 + mock 确认时序 + 下载错误字节 `\1`）。**v1 单文件、不支持通配/递归**；真机 exec 传输属兜底可选跑。
 
 ## 14. `fwd.tb` — 端口转发
 

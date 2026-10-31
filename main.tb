@@ -12,6 +12,7 @@ use ansi
 use tasks
 use config
 use ssh_conn as conn
+use sftp
 use view_shell
 use view_files
 use view_tasks
@@ -121,6 +122,9 @@ function status_text() :
 
 function tab_hint() :
 {
+    if (ACTIVE_TAB == 2) {
+        return ` ⏎进入/选 空格多选 a全/n清 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验`
+    }
     return ` ` + to_string(dict_get(CFG, `escape_key`)) + ` 逃逸：1-5 切 tab / q 退出`
 }
 
@@ -186,6 +190,8 @@ function dispatch_event(ev) :
 function tick_timers() :
 {
     conn.conn_keepalive_tick()
+    // 先推进 SFTP 传输流水线（排空 rxq / 恢复阻塞 / 排队准入），再刷新速度快照
+    sftp.sftp_poll()
     var list snap = tasks.tasks_snapshot()
     var int i = 0
     while (i < list_size(snap)) {

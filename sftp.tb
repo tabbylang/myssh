@@ -1,0 +1,1533 @@
+// sftp.tb — SFTPv3 子系统（L1；draft-ietf-secsh-filexfer-02，docs/01 §12）
+//
+// 依赖：ssh_wire（u32/u64/string 编解码）、ssh_channel（session channel + subsystem + 数据收发/
+//       背压）、ssh_transport（阻塞读泵，用于同步 op 的等响应）。不依赖 ssh_conn（解耦；SFTP 独立
+//       持有自己的 channel，chan_dispatch 已把该 channel 的 DATA 派发到其 rxq）。
+//
+// 两种消费路径：
+//   1) 异步流水线（阶段2 传输）：main_loop 的 conn_drain_events 读 socket → chan_dispatch → SFTP
+//      channel rxq；tick_timers 每帧调 sftp_poll() → sftp_pump_once() 排空 rxq → 分帧 → 按 request
+//      id 匹配 PENDING 推进（非阻塞，不读 socket）。
+//   2) 同步 op（浏览：realpath/stat/opendir/readdir/remove/mkdir/rmdir/rename）：sftp_await 发请求后
+//      经 sftp_pump_block()（transport_recv_msg 阻塞读 + chan_dispatch）等响应——与 chan_next_event /
+//      chan_collect 同一套阻塞读语义，单线程顺序调用，不违反单读者铁律。
+//
+// 包格式（docs/01 §12.1）：u32 length（type 起到包尾，不含 length 自身）+ byte type + u32 id
+//   （INIT/VERSION 除外）+ op 字段。响应与请求之间允许乱序完成，必须按 request id 匹配。
+//
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块体另起一行、无 else if、
+//   无 ! 运算符、无 [] 下标、无 list 字面量、notfound 经 type_of 判定、注释仅 //）。
+
+use ssh_wire as w
+use ssh_channel as ch
+use ssh_transport as t
+use tasks
+
+// ==================== op 码常量（filexfer-02 §4）====================
+
+var int SSH_FXP_INIT      = 1
+var int SSH_FXP_VERSION   = 2
+var int SSH_FXP_OPEN      = 3
+var int SSH_FXP_CLOSE     = 4
+var int SSH_FXP_READ      = 5
+var int SSH_FXP_WRITE     = 6
+var int SSH_FXP_LSTAT     = 7
+var int SSH_FXP_FSTAT     = 8
+var int SSH_FXP_SETSTAT   = 9
+var int SSH_FXP_FSETSTAT  = 10
+var int SSH_FXP_OPENDIR   = 11
+var int SSH_FXP_READDIR   = 12
+var int SSH_FXP_REMOVE    = 13
+var int SSH_FXP_MKDIR     = 14
+var int SSH_FXP_RMDIR     = 15
+var int SSH_FXP_REALPATH  = 16
+var int SSH_FXP_STAT      = 17
+var int SSH_FXP_RENAME    = 18
+var int SSH_FXP_STATUS    = 101
+var int SSH_FXP_HANDLE    = 102
+var int SSH_FXP_DATA      = 103
+var int SSH_FXP_NAME      = 104
+var int SSH_FXP_ATTRS     = 105
+
+// OPEN pflags（filexfer-02 §4.1）
+var int SSH_FXF_READ   = 1
+var int SSH_FXF_WRITE  = 2
+var int SSH_FXF_APPEND = 4
+var int SSH_FXF_CREAT  = 8
+var int SSH_FXF_TRUNC  = 16
+var int SSH_FXF_EXCL   = 32
+
+// ATTRS flags（filexfer-02 §5）
+var int SSH_FILEXFER_ATTR_SIZE      = 1
+var int SSH_FILEXFER_ATTR_UIDGID    = 2
+var int SSH_FILEXFER_ATTR_PERMISSIONS = 4
+var int SSH_FILEXFER_ATTR_ACMODTIME = 8
+var int SSH_FILEXFER_ATTR_EXTENDED  = 2147483648   // 0x80000000
+
+// STATUS code（filexfer-02 §7，docs/01 §12.2 表）
+var int SSH_FX_OK                = 0
+var int SSH_FX_EOF               = 1
+var int SSH_FX_NO_SUCH_FILE      = 2
+var int SSH_FX_PERMISSION_DENIED = 3
+var int SSH_FX_FAILURE           = 4
+var int SSH_FX_BAD_MESSAGE       = 5
+var int SSH_FX_NO_CONNECTION     = 6
+var int SSH_FX_CONNECTION_LOST   = 7
+var int SSH_FX_OP_UNSUPPORTED    = 8
+
+// 流水线传输参数（docs/01 §12.3；阶段2 使用）
+var int SFTP_MAX_OUTSTANDING  = 64       // 在飞请求上限（64 × 32KB = 2MB in-flight）
+var int SFTP_CHUNK            = 32768    // 单块 READ/WRITE 字节数
+var int SFTP_MAX_ACTIVE_TASKS = 32       // 同时活跃传输任务上限（本地句柄池 64 的一半）
+
+// ==================== 全局状态 ====================
+
+var int SFTP_CHAN = -1                   // SFTP channel 的 local id（-1 = 未连接；遵循 M3 shell_id==0 教训）
+var int NEXT_REQ = 1                     // 下一个 request id
+var stream RXBUF = stream_new()          // 分帧累加缓冲（channel data → 完整 SFTP 包）
+var dict SYNC = dict_new()               // to_string(req_id) → 0(占位) | 响应 pkt（同步 op 等待）
+var int GOT_VERSION = 0                  // 收到 VERSION 标志
+var int SFTP_VERSION = 0                 // 对端 SFTP 版本
+var int SFTP_TIMEOUT = 15000             // 默认同步 op 超时
+var string LAST_ERROR = ``               // 最近一次错误描述
+var dict __SFTP_NF_SRC = dict_new()      // notfound 哨兵来源
+
+// ---- 阶段2：流水线传输状态 ----
+var dict PENDING = dict_new()            // to_string(req_id) → dict{task, kind, offset, len}（异步流水线在飞请求）
+var dict TRANSFERS = dict_new()          // to_string(task_id) → 传输状态 dict
+var list QUEUED = list_new()             // 句柄预算超限时排队的启动请求
+var int ACTIVE_COUNT = 0                 // 活跃传输任务数（≤ SFTP_MAX_ACTIVE_TASKS）
+
+// ---- 测试钩子（离线 mock 流水线；正常运行 SFTP_MOCK==0）----
+var int SFTP_MOCK = 0                    // 1 → 请求被捕获到 SFTP_MOCK_OUT 而非经 channel 发送
+var list SFTP_MOCK_OUT = list_new()      // 捕获的请求包体（stream）
+var int SFTP_MOCK_WIN = 1000000000       // mock 模式下 sftp_win_avail 返回值（模拟背压用）
+
+function sftp_nf() :
+{
+    return dict_get(__SFTP_NF_SRC, `__sftp_missing__`)
+}
+
+function sftp_last_error() :
+{
+    return LAST_ERROR
+}
+
+// STATUS code → 中文提示（docs/01 §12.2）
+function sftp_status_msg(code) :
+{
+    if (code == SSH_FX_OK) {
+        return `成功`
+    }
+    if (code == SSH_FX_EOF) {
+        return `读到末尾`
+    }
+    if (code == SSH_FX_NO_SUCH_FILE) {
+        return `文件或目录不存在`
+    }
+    if (code == SSH_FX_PERMISSION_DENIED) {
+        return `权限不足`
+    }
+    if (code == SSH_FX_FAILURE) {
+        return `服务器端操作失败`
+    }
+    if (code == SSH_FX_BAD_MESSAGE) {
+        return `协议报文错误`
+    }
+    if (code == SSH_FX_NO_CONNECTION) {
+        return `连接丢失`
+    }
+    if (code == SSH_FX_CONNECTION_LOST) {
+        return `连接丢失`
+    }
+    if (code == SSH_FX_OP_UNSUPPORTED) {
+        return `操作不被支持`
+    }
+    return `未知状态码 ` + to_string(code)
+}
+
+// 从一个 STATUS 响应 pkt 记录 LAST_ERROR，返回其 code
+function sftp_note_status(r) :
+{
+    var int code = dict_get(r, `code`)
+    var string msg = to_string(dict_get(r, `msg`))
+    LAST_ERROR = sftp_status_msg(code)
+    if (msg != ``) {
+        LAST_ERROR = LAST_ERROR + `: ` + msg
+    }
+    return code
+}
+
+// ==================== 编解码（纯函数，可离线单测）====================
+
+// 解析 ATTRS（filexfer-02 §5）：u32 flags + 条件字段。data 可为 stream/list；pos 为起始偏移。
+//   → [attrs_dict, new_pos]。缺字段则 attrs 不含对应键（调用方回退 longname 解析）。
+function sftp_take_attrs(data, pos) :
+{
+    var list out = list_new()
+    var list fr = w.wire_take_u32(data, pos)
+    var int flags = list_get(fr, 0)
+    var int p = list_get(fr, 1)
+    var dict attrs = dict_new()
+    dict_set(attrs, `flags`, flags)
+    if (bit_and(flags, SSH_FILEXFER_ATTR_SIZE) != 0) {
+        var list sr = w.wire_take_u64(data, p)
+        dict_set(attrs, `size`, list_get(sr, 0))
+        p = list_get(sr, 1)
+    }
+    if (bit_and(flags, SSH_FILEXFER_ATTR_UIDGID) != 0) {
+        var list ur = w.wire_take_u32(data, p)
+        dict_set(attrs, `uid`, list_get(ur, 0))
+        var list gr = w.wire_take_u32(data, list_get(ur, 1))
+        dict_set(attrs, `gid`, list_get(gr, 0))
+        p = list_get(gr, 1)
+    }
+    if (bit_and(flags, SSH_FILEXFER_ATTR_PERMISSIONS) != 0) {
+        var list pr = w.wire_take_u32(data, p)
+        dict_set(attrs, `permissions`, list_get(pr, 0))
+        p = list_get(pr, 1)
+    }
+    if (bit_and(flags, SSH_FILEXFER_ATTR_ACMODTIME) != 0) {
+        var list ar = w.wire_take_u32(data, p)
+        dict_set(attrs, `atime`, list_get(ar, 0))
+        var list mr = w.wire_take_u32(data, list_get(ar, 1))
+        dict_set(attrs, `mtime`, list_get(mr, 0))
+        p = list_get(mr, 1)
+    }
+    if (bit_and(flags, SSH_FILEXFER_ATTR_EXTENDED) != 0) {
+        var list er = w.wire_take_u32(data, p)
+        var int ec = list_get(er, 0)
+        p = list_get(er, 1)
+        var int i = 0
+        while (i < ec) {
+            var list x1 = w.wire_take_string(data, p)
+            var list x2 = w.wire_take_string(data, list_get(x1, 1))
+            p = list_get(x2, 1)
+            i = i + 1
+        }
+    }
+    list_push(out, attrs)
+    list_push(out, p)
+    return out
+}
+
+// 解析一个完整 SFTP 包体（type 起到包尾，不含 u32 length 前缀）→ dict。
+//   VERSION(2)：{type, version}（无 id）。其余：{type, id, ...字段}。
+//   STATUS：+code/msg/lang；HANDLE：+handle(stream)；DATA：+data(stream)；ATTRS：+attrs(dict)；
+//   NAME：+entries(list[dict{name, longname, attrs}])。
+function sftp_parse(body) :
+{
+    var dict res = dict_new()
+    var int ptype = list_get(body, 0)
+    dict_set(res, `type`, ptype)
+    if (ptype == SSH_FXP_VERSION) {
+        var list vr = w.wire_take_u32(body, 1)
+        dict_set(res, `version`, list_get(vr, 0))
+        return res
+    }
+    var list ir = w.wire_take_u32(body, 1)
+    var int id = list_get(ir, 0)
+    var int pos = list_get(ir, 1)
+    dict_set(res, `id`, id)
+    if (ptype == SSH_FXP_STATUS) {
+        var list cr = w.wire_take_u32(body, pos)
+        dict_set(res, `code`, list_get(cr, 0))
+        var list mr = w.wire_take_string(body, list_get(cr, 1))
+        dict_set(res, `msg`, stream_to_str(list_get(mr, 0)))
+        var list lr = w.wire_take_string(body, list_get(mr, 1))
+        dict_set(res, `lang`, stream_to_str(list_get(lr, 0)))
+        return res
+    }
+    if (ptype == SSH_FXP_HANDLE) {
+        var list hr = w.wire_take_string(body, pos)
+        dict_set(res, `handle`, list_get(hr, 0))
+        return res
+    }
+    if (ptype == SSH_FXP_DATA) {
+        var list dr = w.wire_take_string(body, pos)
+        dict_set(res, `data`, list_get(dr, 0))
+        return res
+    }
+    if (ptype == SSH_FXP_ATTRS) {
+        var list ar = sftp_take_attrs(body, pos)
+        dict_set(res, `attrs`, list_get(ar, 0))
+        return res
+    }
+    if (ptype == SSH_FXP_NAME) {
+        var list nr = w.wire_take_u32(body, pos)
+        var int count = list_get(nr, 0)
+        var int p = list_get(nr, 1)
+        var list entries = list_new()
+        var int i = 0
+        while (i < count) {
+            var list fnr = w.wire_take_string(body, p)
+            var list lnr = w.wire_take_string(body, list_get(fnr, 1))
+            var list ear = sftp_take_attrs(body, list_get(lnr, 1))
+            var dict ent = dict_new()
+            dict_set(ent, `name`, stream_to_str(list_get(fnr, 0)))
+            dict_set(ent, `longname`, stream_to_str(list_get(lnr, 0)))
+            dict_set(ent, `attrs`, list_get(ear, 0))
+            list_push(entries, ent)
+            p = list_get(ear, 1)
+            i = i + 1
+        }
+        dict_set(res, `entries`, entries)
+        return res
+    }
+    return res
+}
+
+// longname 回退解析（docs/01 §12.4）：`drwxr-xr-x 1 root root 4096 Jan 1 12:00 name`。
+//   按空白切分并过滤空段；文件名含空格时取第 8 列起 join。→ dict{ok, perms, size, date, name, is_dir}
+//   ATTRS 完整时优先用 ATTRS，本函数仅在 ATTRS 缺字段时兜底；解析失败 ok=0（调用方显示原名）。
+function sftp_parse_longname(ln) :
+{
+    var dict res = dict_new()
+    var list raw = str_split(ln, ` `)
+    var list f = list_new()
+    var int i = 0
+    while (i < list_size(raw)) {
+        var string seg = to_string(list_get(raw, i))
+        if (seg != ``) {
+            list_push(f, seg)
+        }
+        i = i + 1
+    }
+    if (list_size(f) < 9) {
+        dict_set(res, `ok`, 0)
+        return res
+    }
+    dict_set(res, `ok`, 1)
+    var string perms = to_string(list_get(f, 0))
+    dict_set(res, `perms`, perms)
+    dict_set(res, `size`, str_to_int(to_string(list_get(f, 4))))
+    var string date = to_string(list_get(f, 5)) + ` ` + to_string(list_get(f, 6)) + ` ` + to_string(list_get(f, 7))
+    dict_set(res, `date`, date)
+    var string name = ``
+    var int j = 8
+    while (j < list_size(f)) {
+        if (j > 8) {
+            name = name + ` `
+        }
+        name = name + to_string(list_get(f, j))
+        j = j + 1
+    }
+    dict_set(res, `name`, name)
+    var int isdir = 0
+    if (str_char_at(perms, 0) == `d`) {
+        isdir = 1
+    }
+    dict_set(res, `is_dir`, isdir)
+    return res
+}
+
+// ==================== 发送 / 分帧 / 派发 ====================
+
+function sftp_next_id() :
+{
+    var int id = NEXT_REQ
+    NEXT_REQ = NEXT_REQ + 1
+    return id
+}
+
+// 发送前可用的对端窗口字节（mock 模式视为充足；未连接 → 0）
+function sftp_win_avail() :
+{
+    if (SFTP_MOCK == 1) {
+        return SFTP_MOCK_WIN
+    }
+    if (SFTP_CHAN < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(SFTP_CHAN)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    return dict_get(chv, `win_out`)
+}
+
+// 前置 u32 length 后经 channel 发送一个包体（list 或 stream）。
+//   → 0 成功 | -1 传输错误/未连接 | -2 窗口不足以容纳整包（blocked，调用方延后重试）
+//   原子性：窗口不足整包时直接返回 -2 不发送，避免 chan_send_data 发出半包破坏 SFTP 分帧。
+function sftp_send_body(body) :
+{
+    if (SFTP_MOCK == 1) {
+        var stream mbody = list_to_stream(body)
+        if (SFTP_MOCK_WIN < stream_size(mbody) + 4) {
+            return -2
+        }
+        list_push(SFTP_MOCK_OUT, mbody)
+        return 0
+    }
+    if (SFTP_CHAN < 0) {
+        return -1
+    }
+    var int len = list_size(body)
+    var list buf = list_new()
+    w.wire_put_u32(buf, len)
+    list_extend(buf, body)
+    var stream pkt = list_to_stream(buf)
+    if (sftp_win_avail() < stream_size(pkt)) {
+        return -2
+    }
+    var any rc = ch.chan_send_data(SFTP_CHAN, pkt)
+    if (type_of(rc) == `notfound`) {
+        return -1
+    }
+    if (type_of(rc) == `string`) {
+        return -2
+    }
+    return 0
+}
+
+// 派发一个已解析的响应包：VERSION → 置标志；命中 SYNC → 存入响应；其余（阶段2 PENDING）后续接入。
+function sftp_dispatch_pkt(pkt) :
+{
+    var int ptype = dict_get(pkt, `type`)
+    if (ptype == SSH_FXP_VERSION) {
+        SFTP_VERSION = dict_get(pkt, `version`)
+        GOT_VERSION = 1
+        return 0
+    }
+    var int id = dict_get(pkt, `id`)
+    var string idk = to_string(id)
+    if (dict_has(SYNC, idk)) {
+        dict_set(SYNC, idk, pkt)
+        return 0
+    }
+    // 异步流水线响应（DATA/STATUS/HANDLE/ATTRS）按 PENDING[id] 匹配推进传输
+    if (dict_has(PENDING, idk)) {
+        var dict pend = dict_get(PENDING, idk)
+        dict_remove(PENDING, idk)
+        sftp_on_response(pend, pkt)
+        return 0
+    }
+    return 0
+}
+
+// 分帧器：把 channel data 累加进 RXBUF，按 u32 length 切出完整包逐个解析派发。
+//   处理 CHANNEL_DATA 边界（一包跨多 DATA / 一 DATA 含多包）。
+function sftp_feed(data) :
+{
+    list_extend(RXBUF, data)
+    var int pos = 0
+    var int sz = stream_size(RXBUF)
+    var int more = 1
+    while (more == 1) {
+        more = 0
+        if (pos + 4 <= sz) {
+            var int plen = bit_and(list_read_be32(RXBUF, pos), 0xFFFFFFFF)
+            if (pos + 4 + plen <= sz) {
+                var stream body = stream_slice(RXBUF, pos + 4, plen)
+                pos = pos + 4 + plen
+                sftp_dispatch_pkt(sftp_parse(body))
+                more = 1
+            }
+        }
+    }
+    if (pos > 0) {
+        RXBUF = stream_slice(RXBUF, pos)
+    }
+    return 0
+}
+
+// 非阻塞排空 SFTP channel rxq（数据 → 分帧；close → 断链）。不读 socket。
+function sftp_pump_once() :
+{
+    if (SFTP_CHAN < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(SFTP_CHAN)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var list q = dict_get(chv, `rxq`)
+    var int n = list_size(q)
+    var int i = 0
+    while (i < n) {
+        var dict e = list_get(q, i)
+        var string kind = to_string(dict_get(e, `kind`))
+        if (kind == `data`) {
+            var stream dd = dict_get(e, `data`)
+            ch.chan_consumed(SFTP_CHAN, stream_size(dd))
+            sftp_feed(dd)
+        }
+        if (kind == `close`) {
+            SFTP_CHAN = -1
+        }
+        i = i + 1
+    }
+    if (n > 0) {
+        dict_set(chv, `rxq`, list_new())
+    }
+    return n
+}
+
+// 阻塞读一片：transport_recv_msg（阻塞至多 slice_ms）+ chan_dispatch + 排空 rxq。同步 op 等响应用。
+//   → 0 正常 | -1 传输死亡/未连接
+function sftp_pump_block(slice_ms) :
+{
+    if (SFTP_MOCK == 1) {
+        return 0
+    }
+    if (SFTP_CHAN < 0) {
+        return -1
+    }
+    if (dict_get(t.CONN, `alive`) == 0) {
+        return -1
+    }
+    var any m = t.transport_recv_msg(slice_ms)
+    if (type_of(m) != `notfound`) {
+        var int msg = list_get(m, 0)
+        if (msg >= 90 && msg <= 100) {
+            ch.chan_dispatch(m)
+        }
+    }
+    sftp_pump_once()
+    return 0
+}
+
+// 每帧轮询接入点（main.tick_timers 调用）：排空 rxq（响应经 dispatch 推进流水线）+ 恢复阻塞传输 + 排队准入。
+function sftp_poll() :
+{
+    sftp_pump_once()
+    sftp_resume()
+    return 0
+}
+
+// ==================== 连接生命周期 ====================
+
+// 懒建立 SFTP 子系统：open session → request subsystem `sftp` → 发 INIT(version=3) → 等 VERSION。
+//   → channel local id（>=0）| -1 失败（LAST_ERROR 记因）。已连接则直接返回现有 id。
+function sftp_connect(timeout_ms) :
+{
+    if (SFTP_CHAN >= 0 && GOT_VERSION == 1) {
+        return SFTP_CHAN
+    }
+    var any cid = ch.chan_open_session(timeout_ms)
+    if (type_of(cid) == `notfound`) {
+        LAST_ERROR = `无法打开 session channel`
+        return -1
+    }
+    var int chan_id = cid
+    var any sr = ch.chan_request_subsystem(chan_id, `sftp`, timeout_ms)
+    if (type_of(sr) == `notfound`) {
+        ch.chan_close(chan_id)
+        LAST_ERROR = `subsystem sftp 请求失败`
+        return -1
+    }
+    SFTP_CHAN = chan_id
+    RXBUF = stream_new()
+    GOT_VERSION = 0
+    var list body = list_new()
+    list_push(body, SSH_FXP_INIT)
+    w.wire_put_u32(body, 3)
+    var int src = sftp_send_body(body)
+    if (src < 0) {
+        SFTP_CHAN = -1
+        LAST_ERROR = `发送 INIT 失败`
+        return -1
+    }
+    var int waited = 0
+    while (waited < timeout_ms && GOT_VERSION == 0 && SFTP_CHAN >= 0) {
+        sftp_pump_block(100)
+        waited = waited + 100
+    }
+    if (GOT_VERSION == 0) {
+        LAST_ERROR = `未收到 VERSION 响应`
+        return -1
+    }
+    return SFTP_CHAN
+}
+
+function sftp_is_connected() :
+{
+    if (SFTP_CHAN < 0) {
+        return 0
+    }
+    return GOT_VERSION
+}
+
+function sftp_close() :
+{
+    if (SFTP_CHAN >= 0) {
+        ch.chan_close(SFTP_CHAN)
+    }
+    SFTP_CHAN = -1
+    GOT_VERSION = 0
+    SFTP_VERSION = 0
+    RXBUF = stream_new()
+    dict_clear(SYNC)
+    return 0
+}
+
+// ==================== 同步 op（请求 → 等响应）====================
+
+// 发送 body（含 id）并阻塞等 SYNC[id] 命中 → 响应 pkt(dict) | nf（超时/发送失败）
+function sftp_await(body, id, timeout_ms) :
+{
+    var string idk = to_string(id)
+    dict_set(SYNC, idk, 0)
+    var int src = sftp_send_body(body)
+    if (src < 0) {
+        dict_remove(SYNC, idk)
+        if (src == -2) {
+            LAST_ERROR = `发送阻塞（对端窗口耗尽）`
+        }
+        return sftp_nf()
+    }
+    var int waited = 0
+    var any r = dict_get(SYNC, idk)
+    while (type_of(r) != `dict` && waited < timeout_ms && SFTP_CHAN >= 0) {
+        sftp_pump_block(100)
+        waited = waited + 100
+        r = dict_get(SYNC, idk)
+    }
+    dict_remove(SYNC, idk)
+    if (type_of(r) != `dict`) {
+        LAST_ERROR = `等待响应超时`
+        return sftp_nf()
+    }
+    return r
+}
+
+// REALPATH(".") 取规范路径 → string | nf
+function sftp_realpath(path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_REALPATH)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    var any r = sftp_await(body, id, timeout_ms)
+    if (type_of(r) != `dict`) {
+        return sftp_nf()
+    }
+    if (dict_get(r, `type`) != SSH_FXP_NAME) {
+        sftp_note_status(r)
+        return sftp_nf()
+    }
+    var list entries = dict_get(r, `entries`)
+    if (list_size(entries) == 0) {
+        return sftp_nf()
+    }
+    var dict e0 = list_get(entries, 0)
+    return dict_get(e0, `name`)
+}
+
+// STAT/LSTAT 共用（响应 ATTRS）→ attrs dict | nf
+function sftp_statlike(op, path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, op)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    var any r = sftp_await(body, id, timeout_ms)
+    if (type_of(r) != `dict`) {
+        return sftp_nf()
+    }
+    if (dict_get(r, `type`) != SSH_FXP_ATTRS) {
+        sftp_note_status(r)
+        return sftp_nf()
+    }
+    return dict_get(r, `attrs`)
+}
+
+function sftp_stat(path, timeout_ms) :
+{
+    return sftp_statlike(SSH_FXP_STAT, path, timeout_ms)
+}
+
+function sftp_lstat(path, timeout_ms) :
+{
+    return sftp_statlike(SSH_FXP_LSTAT, path, timeout_ms)
+}
+
+// OPENDIR → handle(stream) | nf
+function sftp_opendir(path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_OPENDIR)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    var any r = sftp_await(body, id, timeout_ms)
+    if (type_of(r) != `dict`) {
+        return sftp_nf()
+    }
+    if (dict_get(r, `type`) != SSH_FXP_HANDLE) {
+        sftp_note_status(r)
+        return sftp_nf()
+    }
+    return dict_get(r, `handle`)
+}
+
+// READDIR 循环直至 STATUS EOF → entries list[dict{name, longname, attrs}] | nf
+function sftp_readdir_all(handle, timeout_ms) :
+{
+    var list entries = list_new()
+    var int done = 0
+    while (done == 0) {
+        var list body = list_new()
+        list_push(body, SSH_FXP_READDIR)
+        var int id = sftp_next_id()
+        w.wire_put_u32(body, id)
+        w.wire_put_string(body, handle)
+        var any r = sftp_await(body, id, timeout_ms)
+        if (type_of(r) != `dict`) {
+            return sftp_nf()
+        }
+        var int rtype = dict_get(r, `type`)
+        if (rtype == SSH_FXP_NAME) {
+            list_extend(entries, dict_get(r, `entries`))
+        }
+        if (rtype == SSH_FXP_STATUS) {
+            done = 1
+            var int code = dict_get(r, `code`)
+            if (code != SSH_FX_EOF) {
+                sftp_note_status(r)
+                return sftp_nf()
+            }
+        }
+    }
+    return entries
+}
+
+// CLOSE(handle) → STATUS code(0=OK) | nf
+function sftp_close_handle(handle, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_CLOSE)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, handle)
+    var any r = sftp_await(body, id, timeout_ms)
+    if (type_of(r) != `dict`) {
+        return sftp_nf()
+    }
+    if (dict_get(r, `type`) != SSH_FXP_STATUS) {
+        return sftp_nf()
+    }
+    return dict_get(r, `code`)
+}
+
+// REMOVE/MKDIR/RMDIR/RENAME 共用：等 STATUS，OK → 0，否则 nf（记 LAST_ERROR）
+function sftp_statuslike(body, id, timeout_ms) :
+{
+    var any r = sftp_await(body, id, timeout_ms)
+    if (type_of(r) != `dict`) {
+        return sftp_nf()
+    }
+    if (dict_get(r, `type`) != SSH_FXP_STATUS) {
+        return sftp_nf()
+    }
+    var int code = dict_get(r, `code`)
+    if (code != SSH_FX_OK) {
+        sftp_note_status(r)
+        return sftp_nf()
+    }
+    return 0
+}
+
+function sftp_remove(path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_REMOVE)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    return sftp_statuslike(body, id, timeout_ms)
+}
+
+function sftp_mkdir(path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_MKDIR)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    w.wire_put_u32(body, 0)   // ATTRS flags=0
+    return sftp_statuslike(body, id, timeout_ms)
+}
+
+function sftp_rmdir(path, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_RMDIR)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, path)
+    return sftp_statuslike(body, id, timeout_ms)
+}
+
+function sftp_rename(oldpath, newpath, timeout_ms) :
+{
+    var list body = list_new()
+    list_push(body, SSH_FXP_RENAME)
+    var int id = sftp_next_id()
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, oldpath)
+    w.wire_put_string(body, newpath)
+    return sftp_statuslike(body, id, timeout_ms)
+}
+
+// ==================== 阶段2：异步流水线传输 ====================
+// 下载（READ 流水线 + 按序 flush）/ 上传（WRITE 流水线）。全部经 PENDING 表按 request id 乱序匹配，
+// sftp_poll（tick_timers 每帧）排空 rxq → dispatch → 推进；不阻塞主循环。句柄预算：同时活跃 ≤32，超出排队。
+
+// 是否可发起传输（mock 视为就绪）
+function sftp_ready() :
+{
+    if (SFTP_MOCK == 1) {
+        return 1
+    }
+    return sftp_is_connected()
+}
+
+// 登记 PENDING[id] 并发送请求体。→ 0 成功 | -1 传输错误 | -2 窗口阻塞（PENDING 已回滚）
+function sftp_issue(tr, kind, id, body, offset, len) :
+{
+    var dict pend = dict_new()
+    dict_set(pend, `task`, dict_get(tr, `task`))
+    dict_set(pend, `kind`, kind)
+    dict_set(pend, `offset`, offset)
+    dict_set(pend, `len`, len)
+    dict_set(PENDING, to_string(id), pend)
+    var int rc = sftp_send_body(body)
+    if (rc != 0) {
+        dict_remove(PENDING, to_string(id))
+        return rc
+    }
+    return 0
+}
+
+function sftp_new_transfer(kind, task_id, a, b) :
+{
+    var dict tr = dict_new()
+    dict_set(tr, `kind`, kind)
+    dict_set(tr, `task`, task_id)
+    dict_set(tr, `state`, `init`)
+    dict_set(tr, `handle`, stream_new())
+    dict_set(tr, `size`, 0)
+    dict_set(tr, `size_known`, 0)
+    dict_set(tr, `next_off`, 0)
+    dict_set(tr, `flushed`, 0)
+    dict_set(tr, `outstanding`, 0)
+    dict_set(tr, `rcvpool`, dict_new())
+    dict_set(tr, `wrote_first`, 0)
+    dict_set(tr, `eof`, 0)
+    dict_set(tr, `acked`, 0)
+    dict_set(tr, `sent`, 0)
+    dict_set(tr, `fh`, -1)
+    dict_set(tr, `blocked`, 0)
+    dict_set(tr, `paused`, 0)
+    dict_set(tr, `sha`, ``)
+    dict_set(tr, `cancel`, 0)
+    if (kind == `download`) {
+        dict_set(tr, `remote`, a)
+        dict_set(tr, `local`, b)
+    } else {
+        dict_set(tr, `local`, a)
+        dict_set(tr, `remote`, b)
+    }
+    dict_set(TRANSFERS, to_string(task_id), tr)
+    return tr
+}
+
+// 取传输状态（视图读 sha/进度用）→ dict | nf
+function sftp_get_transfer(task_id) :
+{
+    var any trv = dict_get(TRANSFERS, to_string(task_id))
+    if (type_of(trv) == `notfound`) {
+        return sftp_nf()
+    }
+    return trv
+}
+
+// ---- 下载 ----
+
+// 启动下载 → task_id(int) | nf（未连接）。超句柄预算则排队（state=queued）。
+function sftp_start_download(remote, local) :
+{
+    if (sftp_ready() != 1) {
+        LAST_ERROR = `SFTP 未连接`
+        return sftp_nf()
+    }
+    var int task = tasks.tasks_register(`download`, local)
+    tasks.tasks_set_state(task, `queued`)
+    var dict req = dict_new()
+    dict_set(req, `kind`, `download`)
+    dict_set(req, `remote`, remote)
+    dict_set(req, `local`, local)
+    dict_set(req, `task`, task)
+    if (ACTIVE_COUNT >= SFTP_MAX_ACTIVE_TASKS) {
+        list_push(QUEUED, req)
+        return task
+    }
+    sftp_begin_download(req)
+    return task
+}
+
+function sftp_begin_download(req) :
+{
+    ACTIVE_COUNT = ACTIVE_COUNT + 1
+    var int task = dict_get(req, `task`)
+    var dict tr = sftp_new_transfer(`download`, task, dict_get(req, `remote`), dict_get(req, `local`))
+    tasks.tasks_set_state(task, `active`)
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_STAT)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(req, `remote`))
+    var int rc = sftp_issue(tr, `stat_dl`, id, body, 0, 0)
+    if (rc != 0) {
+        sftp_fail(tr, `发送 STAT 失败`)
+    }
+    return 0
+}
+
+function sftp_dl_open(tr) :
+{
+    dict_set(tr, `state`, `opening`)
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_OPEN)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(tr, `remote`))
+    w.wire_put_u32(body, SSH_FXF_READ)
+    w.wire_put_u32(body, 0)
+    var int rc = sftp_issue(tr, `open_read`, id, body, 0, 0)
+    if (rc != 0) {
+        sftp_fail(tr, `发送 OPEN 失败`)
+    }
+    return 0
+}
+
+// 维持 ≤64 outstanding READ（size 已知按 size 截止；未知则发到 EOF）
+function sftp_refill_reads(tr) :
+{
+    var int guard = 0
+    while (guard < SFTP_MAX_OUTSTANDING + 2) {
+        guard = guard + 1
+        if (dict_get(tr, `cancel`) == 1) {
+            return 0
+        }
+        if (dict_get(tr, `paused`) == 1) {
+            return 0
+        }
+        if (dict_get(tr, `state`) != `reading`) {
+            return 0
+        }
+        if (dict_get(tr, `outstanding`) >= SFTP_MAX_OUTSTANDING) {
+            return 0
+        }
+        var int szknown = dict_get(tr, `size_known`)
+        var int next = dict_get(tr, `next_off`)
+        var int size = dict_get(tr, `size`)
+        var int can = 0
+        if (szknown == 1) {
+            if (next < size) {
+                can = 1
+            }
+        } else {
+            if (dict_get(tr, `eof`) == 0) {
+                can = 1
+            }
+        }
+        if (can == 0) {
+            return 0
+        }
+        var int len = SFTP_CHUNK
+        if (szknown == 1 && size - next < len) {
+            len = size - next
+        }
+        var int id = sftp_next_id()
+        var list body = list_new()
+        list_push(body, SSH_FXP_READ)
+        w.wire_put_u32(body, id)
+        w.wire_put_string(body, dict_get(tr, `handle`))
+        w.wire_put_u64(body, next)
+        w.wire_put_u32(body, len)
+        var int rc = sftp_issue(tr, `read`, id, body, next, len)
+        if (rc != 0) {
+            dict_set(tr, `blocked`, 1)
+            return 0
+        }
+        dict_set(tr, `next_off`, next + len)
+        dict_set(tr, `outstanding`, dict_get(tr, `outstanding`) + 1)
+    }
+    return 0
+}
+
+// 从 flushed 指针起把连续的重组块依次写盘（首块 write_stream 截断，后续 append_stream）
+function sftp_flush_ordered(tr) :
+{
+    var dict pool = dict_get(tr, `rcvpool`)
+    var int flushed = dict_get(tr, `flushed`)
+    var string local = dict_get(tr, `local`)
+    var int task = dict_get(tr, `task`)
+    var int more = 1
+    while (more == 1) {
+        more = 0
+        var string key = to_string(flushed)
+        if (dict_has(pool, key)) {
+            var stream chunk = dict_get(pool, key)
+            dict_remove(pool, key)
+            var int cn = stream_size(chunk)
+            if (dict_get(tr, `wrote_first`) == 0) {
+                file_write_stream(local, chunk)
+                dict_set(tr, `wrote_first`, 1)
+            } else {
+                file_append_stream(local, chunk)
+            }
+            flushed = flushed + cn
+            tasks.tasks_add_bytes(task, cn)
+            more = 1
+        }
+    }
+    dict_set(tr, `flushed`, flushed)
+    return 0
+}
+
+function sftp_dl_check_done(tr) :
+{
+    if (dict_get(tr, `state`) != `reading`) {
+        return 0
+    }
+    if (dict_get(tr, `outstanding`) > 0) {
+        return 0
+    }
+    var int done = 0
+    if (dict_get(tr, `size_known`) == 1 && dict_get(tr, `flushed`) >= dict_get(tr, `size`)) {
+        done = 1
+    }
+    if (dict_get(tr, `eof`) == 1 && dict_size(dict_get(tr, `rcvpool`)) == 0) {
+        done = 1
+    }
+    if (done == 1) {
+        sftp_dl_close(tr)
+    }
+    return done
+}
+
+function sftp_dl_close(tr) :
+{
+    if (dict_get(tr, `wrote_first`) == 0) {
+        file_write_stream(dict_get(tr, `local`), stream_new())
+        dict_set(tr, `wrote_first`, 1)
+    }
+    dict_set(tr, `state`, `closing`)
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_CLOSE)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(tr, `handle`))
+    var int rc = sftp_issue(tr, `close`, id, body, 0, 0)
+    if (rc != 0) {
+        sftp_finalize_ok(tr)
+    }
+    return 0
+}
+
+// ---- 上传 ----
+
+function sftp_start_upload(local, remote) :
+{
+    if (sftp_ready() != 1) {
+        LAST_ERROR = `SFTP 未连接`
+        return sftp_nf()
+    }
+    if (file_exists(local) != 1) {
+        LAST_ERROR = `本地文件不存在: ` + to_string(local)
+        return sftp_nf()
+    }
+    var int task = tasks.tasks_register(`upload`, remote)
+    tasks.tasks_set_state(task, `queued`)
+    var dict req = dict_new()
+    dict_set(req, `kind`, `upload`)
+    dict_set(req, `local`, local)
+    dict_set(req, `remote`, remote)
+    dict_set(req, `task`, task)
+    if (ACTIVE_COUNT >= SFTP_MAX_ACTIVE_TASKS) {
+        list_push(QUEUED, req)
+        return task
+    }
+    sftp_begin_upload(req)
+    return task
+}
+
+function sftp_begin_upload(req) :
+{
+    var int task = dict_get(req, `task`)
+    var string local = dict_get(req, `local`)
+    var int sz = file_size(local)
+    if (sz < 0) {
+        tasks.tasks_set_state(task, `error`)
+        tasks.tasks_set_error(task, `本地文件不可读`)
+        return 0
+    }
+    ACTIVE_COUNT = ACTIVE_COUNT + 1
+    var dict tr = sftp_new_transfer(`upload`, task, local, dict_get(req, `remote`))
+    dict_set(tr, `size`, sz)
+    dict_set(tr, `size_known`, 1)
+    tasks.tasks_set_total(task, sz)
+    var int fh = file_open(local, `rb`)
+    if (fh <= 0) {
+        sftp_fail(tr, `无法打开本地文件`)
+        return 0
+    }
+    dict_set(tr, `fh`, fh)
+    tasks.tasks_set_state(task, `active`)
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_OPEN)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(req, `remote`))
+    w.wire_put_u32(body, bit_or(bit_or(SSH_FXF_WRITE, SSH_FXF_CREAT), SSH_FXF_TRUNC))
+    w.wire_put_u32(body, 0)   // ATTRS 省略 PERMISSIONS（缺口2：服务器默认 umask）
+    var int rc = sftp_issue(tr, `open_write`, id, body, 0, 0)
+    if (rc != 0) {
+        sftp_fail(tr, `发送 OPEN 失败`)
+    }
+    return 0
+}
+
+// 顺序读本地 + 发 WRITE 流水线（≤64 在飞）。发送前预检窗口，避免读出块后因阻塞丢失（句柄游标不可回退）。
+function sftp_refill_writes(tr) :
+{
+    var int guard = 0
+    while (guard < SFTP_MAX_OUTSTANDING + 2) {
+        guard = guard + 1
+        if (dict_get(tr, `cancel`) == 1) {
+            return 0
+        }
+        if (dict_get(tr, `paused`) == 1) {
+            return 0
+        }
+        if (dict_get(tr, `state`) != `writing`) {
+            return 0
+        }
+        if (dict_get(tr, `blocked`) == 1) {
+            return 0
+        }
+        if (dict_get(tr, `outstanding`) >= SFTP_MAX_OUTSTANDING) {
+            return 0
+        }
+        if (dict_get(tr, `eof`) == 1) {
+            return 0
+        }
+        if (sftp_win_avail() < SFTP_CHUNK + 128) {
+            dict_set(tr, `blocked`, 1)
+            return 0
+        }
+        var int fh = dict_get(tr, `fh`)
+        var stream chunk = file_read_chunk(fh, SFTP_CHUNK)
+        var int cn = stream_size(chunk)
+        if (cn == 0) {
+            dict_set(tr, `eof`, 1)
+            return 0
+        }
+        var int off = dict_get(tr, `next_off`)
+        var int id = sftp_next_id()
+        var list body = list_new()
+        list_push(body, SSH_FXP_WRITE)
+        w.wire_put_u32(body, id)
+        w.wire_put_string(body, dict_get(tr, `handle`))
+        w.wire_put_u64(body, off)
+        w.wire_put_string(body, chunk)
+        var int rc = sftp_issue(tr, `write`, id, body, off, cn)
+        if (rc != 0) {
+            sftp_fail(tr, `发送 WRITE 失败`)
+            return 0
+        }
+        dict_set(tr, `next_off`, off + cn)
+        dict_set(tr, `outstanding`, dict_get(tr, `outstanding`) + 1)
+        dict_set(tr, `sent`, dict_get(tr, `sent`) + 1)
+    }
+    return 0
+}
+
+function sftp_ul_check_done(tr) :
+{
+    if (dict_get(tr, `state`) != `writing`) {
+        return 0
+    }
+    if (dict_get(tr, `eof`) == 0) {
+        return 0
+    }
+    if (dict_get(tr, `outstanding`) > 0) {
+        return 0
+    }
+    sftp_ul_close(tr)
+    return 1
+}
+
+function sftp_ul_close(tr) :
+{
+    dict_set(tr, `state`, `closing`)
+    var int fh = dict_get(tr, `fh`)
+    if (fh > 0) {
+        file_close(fh)
+        dict_set(tr, `fh`, -1)
+    }
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_CLOSE)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(tr, `handle`))
+    var int rc = sftp_issue(tr, `close`, id, body, 0, 0)
+    if (rc != 0) {
+        sftp_finalize_ok(tr)
+    }
+    return 0
+}
+
+// ---- 收尾 / 失败 / 取消 ----
+
+// fire-and-forget CLOSE（失败/取消时释放远端句柄；响应无 PENDING 匹配 → 忽略）
+function sftp_close_handle_async(tr) :
+{
+    var stream h = dict_get(tr, `handle`)
+    if (stream_size(h) == 0) {
+        return 0
+    }
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_CLOSE)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, h)
+    sftp_send_body(body)
+    return 0
+}
+
+// 传输成功收尾：整读本地文件一次性 sha256（缺口3），置 task done，退休 + 准入排队
+function sftp_finalize_ok(tr) :
+{
+    var int task = dict_get(tr, `task`)
+    var string local = dict_get(tr, `local`)
+    var stream content = file_read_stream(local)
+    var string sha = sha256_bytes(content)
+    dict_set(tr, `sha`, sha)
+    dict_set(tr, `state`, `done`)
+    tasks.tasks_set_state(task, `done`)
+    tasks.tasks_log_append(task, `sha256 ` + sha)
+    sftp_retire(tr)
+    return 0
+}
+
+function sftp_fail(tr, msg) :
+{
+    var int task = dict_get(tr, `task`)
+    var string st = dict_get(tr, `state`)
+    dict_set(tr, `state`, `error`)
+    tasks.tasks_set_state(task, `error`)
+    tasks.tasks_set_error(task, to_string(msg))
+    if (st == `reading` || st == `writing` || st == `closing`) {
+        sftp_close_handle_async(tr)
+    }
+    if (dict_get(tr, `kind`) == `download` && dict_get(tr, `wrote_first`) == 1) {
+        file_delete(dict_get(tr, `local`))
+    }
+    sftp_retire(tr)
+    return 0
+}
+
+function sftp_retire(tr) :
+{
+    var int fh = dict_get(tr, `fh`)
+    if (fh > 0) {
+        file_close(fh)
+        dict_set(tr, `fh`, -1)
+    }
+    if (ACTIVE_COUNT > 0) {
+        ACTIVE_COUNT = ACTIVE_COUNT - 1
+    }
+    sftp_admit()
+    return 0
+}
+
+// 取消传输（活跃的关闭 + 删半成品；排队的移出队列）
+function sftp_cancel(task_id) :
+{
+    var any trv = dict_get(TRANSFERS, to_string(task_id))
+    if (type_of(trv) == `notfound`) {
+        return sftp_cancel_queued(task_id)
+    }
+    var dict tr = trv
+    var string st = dict_get(tr, `state`)
+    if (st == `done` || st == `error` || st == `cancelled`) {
+        return 0
+    }
+    dict_set(tr, `cancel`, 1)
+    dict_set(tr, `state`, `cancelled`)
+    tasks.tasks_set_state(task_id, `cancelled`)
+    sftp_close_handle_async(tr)
+    if (dict_get(tr, `kind`) == `download` && dict_get(tr, `wrote_first`) == 1) {
+        file_delete(dict_get(tr, `local`))
+    }
+    sftp_retire(tr)
+    return 0
+}
+
+function sftp_cancel_queued(task_id) :
+{
+    var int i = 0
+    var int n = list_size(QUEUED)
+    while (i < n) {
+        var dict req = list_get(QUEUED, i)
+        if (dict_get(req, `task`) == task_id) {
+            list_remove(QUEUED, i)
+            tasks.tasks_set_state(task_id, `cancelled`)
+            return 0
+        }
+        i = i + 1
+    }
+    tasks.tasks_set_state(task_id, `cancelled`)
+    return 0
+}
+
+// 暂停/恢复传输（软暂停：停在飞请求不再补发，已发出的仍会完成并写盘/确认）
+function sftp_set_paused(task_id, flag) :
+{
+    var any trv = dict_get(TRANSFERS, to_string(task_id))
+    if (type_of(trv) == `notfound`) {
+        return 0
+    }
+    var dict tr = trv
+    var string st = dict_get(tr, `state`)
+    if (st == `done` || st == `error` || st == `cancelled`) {
+        return 0
+    }
+    dict_set(tr, `paused`, flag)
+    if (flag == 0) {
+        if (st == `reading`) {
+            sftp_refill_reads(tr)
+            sftp_dl_check_done(tr)
+        }
+        if (st == `writing`) {
+            sftp_refill_writes(tr)
+            sftp_ul_check_done(tr)
+        }
+    }
+    return 0
+}
+
+// 准入排队请求（活跃数回落时）
+function sftp_admit() :
+{
+    var int guard = 0
+    while (list_size(QUEUED) > 0 && ACTIVE_COUNT < SFTP_MAX_ACTIVE_TASKS && guard < 4096) {
+        guard = guard + 1
+        var dict req = list_get(QUEUED, 0)
+        list_remove(QUEUED, 0)
+        if (dict_get(req, `kind`) == `download`) {
+            sftp_begin_download(req)
+        } else {
+            sftp_begin_upload(req)
+        }
+    }
+    return 0
+}
+
+// 恢复因窗口阻塞而暂停的传输（每帧 poll 调用）
+function sftp_resume() :
+{
+    for each (k in TRANSFERS) {
+        var any trv = dict_get(TRANSFERS, k)
+        if (type_of(trv) != `notfound`) {
+            var dict tr = trv
+            if (dict_get(tr, `blocked`) == 1) {
+                var string st = dict_get(tr, `state`)
+                if (st == `writing` && sftp_win_avail() >= SFTP_CHUNK + 128) {
+                    dict_set(tr, `blocked`, 0)
+                    sftp_refill_writes(tr)
+                    sftp_ul_check_done(tr)
+                }
+                if (st == `reading`) {
+                    dict_set(tr, `blocked`, 0)
+                    sftp_refill_reads(tr)
+                    sftp_dl_check_done(tr)
+                }
+            }
+        }
+    }
+    sftp_admit()
+    return 0
+}
+
+// 异步响应路由：按 PENDING.kind 推进对应传输的流水线状态机
+function sftp_on_response(pend, pkt) :
+{
+    var int task = dict_get(pend, `task`)
+    var any trv = dict_get(TRANSFERS, to_string(task))
+    if (type_of(trv) == `notfound`) {
+        return 0
+    }
+    var dict tr = trv
+    var string st = dict_get(tr, `state`)
+    if (st == `done` || st == `error` || st == `cancelled`) {
+        return 0
+    }
+    var string kind = dict_get(pend, `kind`)
+    if (kind == `stat_dl`) {
+        var int t1 = dict_get(pkt, `type`)
+        if (t1 == SSH_FXP_ATTRS) {
+            var dict attrs = dict_get(pkt, `attrs`)
+            if (dict_has(attrs, `size`)) {
+                dict_set(tr, `size`, dict_get(attrs, `size`))
+                dict_set(tr, `size_known`, 1)
+                tasks.tasks_set_total(task, dict_get(attrs, `size`))
+            }
+            sftp_dl_open(tr)
+            return 0
+        }
+        sftp_note_status(pkt)
+        sftp_fail(tr, LAST_ERROR)
+        return 0
+    }
+    if (kind == `open_read`) {
+        var int t2 = dict_get(pkt, `type`)
+        if (t2 == SSH_FXP_HANDLE) {
+            dict_set(tr, `handle`, dict_get(pkt, `handle`))
+            dict_set(tr, `state`, `reading`)
+            sftp_refill_reads(tr)
+            sftp_dl_check_done(tr)
+            return 0
+        }
+        sftp_note_status(pkt)
+        sftp_fail(tr, LAST_ERROR)
+        return 0
+    }
+    if (kind == `read`) {
+        var int t3 = dict_get(pkt, `type`)
+        dict_set(tr, `outstanding`, dict_get(tr, `outstanding`) - 1)
+        if (t3 == SSH_FXP_DATA) {
+            var stream data = dict_get(pkt, `data`)
+            var int off = dict_get(pend, `offset`)
+            var int ds = stream_size(data)
+            if (ds < dict_get(pend, `len`)) {
+                dict_set(tr, `size`, off + ds)
+                dict_set(tr, `size_known`, 1)
+                dict_set(tr, `eof`, 1)
+            }
+            if (ds > 0) {
+                dict_set(dict_get(tr, `rcvpool`), to_string(off), data)
+            }
+            sftp_flush_ordered(tr)
+            sftp_refill_reads(tr)
+            sftp_dl_check_done(tr)
+            return 0
+        }
+        if (t3 == SSH_FXP_STATUS) {
+            var int c3 = dict_get(pkt, `code`)
+            if (c3 == SSH_FX_EOF) {
+                dict_set(tr, `eof`, 1)
+                sftp_dl_check_done(tr)
+                return 0
+            }
+            sftp_note_status(pkt)
+            sftp_fail(tr, LAST_ERROR)
+            return 0
+        }
+        return 0
+    }
+    if (kind == `open_write`) {
+        var int t4 = dict_get(pkt, `type`)
+        if (t4 == SSH_FXP_HANDLE) {
+            dict_set(tr, `handle`, dict_get(pkt, `handle`))
+            dict_set(tr, `state`, `writing`)
+            sftp_refill_writes(tr)
+            sftp_ul_check_done(tr)
+            return 0
+        }
+        sftp_note_status(pkt)
+        sftp_fail(tr, LAST_ERROR)
+        return 0
+    }
+    if (kind == `write`) {
+        var int t5 = dict_get(pkt, `type`)
+        dict_set(tr, `outstanding`, dict_get(tr, `outstanding`) - 1)
+        if (t5 == SSH_FXP_STATUS) {
+            var int c5 = dict_get(pkt, `code`)
+            if (c5 == SSH_FX_OK) {
+                dict_set(tr, `acked`, dict_get(tr, `acked`) + 1)
+                tasks.tasks_add_bytes(task, dict_get(pend, `len`))
+                sftp_refill_writes(tr)
+                sftp_ul_check_done(tr)
+                return 0
+            }
+            sftp_note_status(pkt)
+            sftp_fail(tr, LAST_ERROR)
+            return 0
+        }
+        return 0
+    }
+    if (kind == `close`) {
+        sftp_finalize_ok(tr)
+        return 0
+    }
+    return 0
+}
+
+// ==================== 测试钩子 ====================
+
+// 重置全部传输/同步/mock 状态（离线单测用；不影响连接 SFTP_CHAN）
+function sftp_reset() :
+{
+    dict_clear(SYNC)
+    dict_clear(PENDING)
+    dict_clear(TRANSFERS)
+    list_clear(QUEUED)
+    ACTIVE_COUNT = 0
+    RXBUF = stream_new()
+    SFTP_MOCK_OUT = list_new()
+    SFTP_MOCK_WIN = 1000000000
+    SFTP_CHUNK = 32768
+    SFTP_MAX_OUTSTANDING = 64
+    SFTP_MAX_ACTIVE_TASKS = 32
+    return 0
+}
+
+function sftp_mock_enable() :
+{
+    SFTP_MOCK = 1
+    SFTP_MOCK_OUT = list_new()
+    return 0
+}
+
+function sftp_mock_disable() :
+{
+    SFTP_MOCK = 0
+    return 0
+}
+
+// 取走已捕获的请求包体（list[stream]）并清空
+function sftp_mock_take() :
+{
+    var list out = SFTP_MOCK_OUT
+    SFTP_MOCK_OUT = list_new()
+    return out
+}
+
+// 测试用：覆盖流水线参数（把块调小以便多块乱序重组；正常不调用，sftp_reset 会还原默认）
+function sftp_test_config(chunk, max_out, max_active) :
+{
+    if (chunk > 0) {
+        SFTP_CHUNK = chunk
+    }
+    if (max_out > 0) {
+        SFTP_MAX_OUTSTANDING = max_out
+    }
+    if (max_active > 0) {
+        SFTP_MAX_ACTIVE_TASKS = max_active
+    }
+    return 0
+}
+
+// 测试用：设置 mock 窗口可用字节（模拟背压；小到放不下整包 → sftp_send_body 返回 -2）
+function sftp_mock_win(n) :
+{
+    SFTP_MOCK_WIN = n
+    return 0
+}

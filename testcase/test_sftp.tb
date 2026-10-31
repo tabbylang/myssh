@@ -1,0 +1,597 @@
+// test_sftp.tb — sftp.tb 协议层离线单测（M4 阶段1）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_sftp.tb
+//
+// 覆盖（纯离线，无 channel/连接）：
+//   1) sftp_parse 各响应包解码（VERSION/STATUS/HANDLE/DATA(含NUL)/ATTRS/NAME）
+//   2) sftp_take_attrs 直接解码（全字段 / 大 u64 / 空 / EXTENDED）
+//   3) sftp_parse_longname 回退解析（普通 / 目录 / 含空格名 / 多空格 / 畸形）
+//   4) 分帧器 sftp_feed（单包 / 半包补齐 / 粘包 / 三段拆分 / VERSION）经 SYNC/GOT_VERSION 观测
+//   5) sftp_status_msg 错误码映射
+// 真实子系统握手/浏览/传输属 test_sftp_live.tb（阶段5）。
+
+use sftp as s
+use ssh_wire as w
+use tasks
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ==================== 包体构造助手 ====================
+
+function mk_version(ver) :
+{
+    var list b = list_new()
+    list_push(b, 2)
+    w.wire_put_u32(b, ver)
+    return b
+}
+
+function mk_status(id, code, msg, lang) :
+{
+    var list b = list_new()
+    list_push(b, 101)
+    w.wire_put_u32(b, id)
+    w.wire_put_u32(b, code)
+    w.wire_put_string(b, msg)
+    w.wire_put_string(b, lang)
+    return b
+}
+
+function mk_handle(id, h) :
+{
+    var list b = list_new()
+    list_push(b, 102)
+    w.wire_put_u32(b, id)
+    w.wire_put_string(b, h)
+    return b
+}
+
+function mk_data(id, payload) :
+{
+    var list b = list_new()
+    list_push(b, 103)
+    w.wire_put_u32(b, id)
+    w.wire_put_string(b, payload)
+    return b
+}
+
+function mk_attrs_size(sz) :
+{
+    var list a = list_new()
+    w.wire_put_u32(a, 1)
+    w.wire_put_u64(a, sz)
+    return a
+}
+
+function mk_attrs_perms(pm) :
+{
+    var list a = list_new()
+    w.wire_put_u32(a, 4)
+    w.wire_put_u32(a, pm)
+    return a
+}
+
+function mk_name2() :
+{
+    var list b = list_new()
+    list_push(b, 104)
+    w.wire_put_u32(b, 21)
+    w.wire_put_u32(b, 2)
+    w.wire_put_string(b, `file1`)
+    w.wire_put_string(b, `-rw-r--r-- 1 a b 100 Jan 1 12:00 file1`)
+    list_extend(b, mk_attrs_size(100))
+    w.wire_put_string(b, `dir1`)
+    w.wire_put_string(b, `drwxr-xr-x 2 a b 4096 Jan 1 12:00 dir1`)
+    list_extend(b, mk_attrs_perms(16877))
+    return b
+}
+
+// 组帧：u32 length（type 起到包尾）+ body → stream（与 sftp_send_body 的前置逻辑一致）
+function frame(body) :
+{
+    var list buf = list_new()
+    w.wire_put_u32(buf, list_size(body))
+    list_extend(buf, body)
+    return list_to_stream(buf)
+}
+
+// ---- 阶段2 mock 流水线助手 ----
+
+// 完整 ATTRS 响应包（type+id+size）
+function mk_attrs_pkt(id, sz) :
+{
+    var list b = list_new()
+    list_push(b, 105)
+    w.wire_put_u32(b, id)
+    list_extend(b, mk_attrs_size(sz))
+    return b
+}
+
+// ATTRS 响应包（flags=0，无 size → size_known 保持 0）
+function mk_attrs_empty(id) :
+{
+    var list b = list_new()
+    list_push(b, 105)
+    w.wire_put_u32(b, id)
+    w.wire_put_u32(b, 0)
+    return b
+}
+
+// 从捕获的请求包体（stream）取 type / id
+function req_type(body) :
+{
+    return list_get(body, 0)
+}
+
+function req_id(body) :
+{
+    var list r = w.wire_take_u32(body, 1)
+    return list_get(r, 0)
+}
+
+// 在 PENDING 里按 kind+offset 找 request id（用于乱序注入响应）
+function find_pend_id(kind, off) :
+{
+    for each (k in s.PENDING) {
+        var dict p = dict_get(s.PENDING, k)
+        if (dict_get(p, `kind`) == kind) {
+            if (dict_get(p, `offset`) == off) {
+                return str_to_int(to_string(k))
+            }
+        }
+    }
+    return -1
+}
+
+// ==================== 1. sftp_parse VERSION ====================
+print(`== parse VERSION ==`)
+var dict vp = s.sftp_parse(mk_version(3))
+check(`VERSION type=2`, dict_get(vp, `type`) == 2)
+check(`VERSION version=3`, dict_get(vp, `version`) == 3)
+
+// ==================== 2. sftp_parse STATUS ====================
+print(`== parse STATUS ==`)
+var dict sp = s.sftp_parse(mk_status(7, 2, `no such file`, ``))
+check(`STATUS type=101`, dict_get(sp, `type`) == 101)
+check(`STATUS id=7`, dict_get(sp, `id`) == 7)
+check(`STATUS code=2`, dict_get(sp, `code`) == 2)
+check(`STATUS msg`, dict_get(sp, `msg`) == `no such file`)
+check(`STATUS lang 空`, dict_get(sp, `lang`) == ``)
+
+// ==================== 3. sftp_parse HANDLE ====================
+print(`== parse HANDLE ==`)
+var dict hp = s.sftp_parse(mk_handle(9, str_to_stream(`hnd-bytes`)))
+check(`HANDLE type=102`, dict_get(hp, `type`) == 102)
+check(`HANDLE id=9`, dict_get(hp, `id`) == 9)
+check(`HANDLE 内容回解`, stream_to_str(dict_get(hp, `handle`)) == `hnd-bytes`)
+
+// ==================== 4. sftp_parse DATA（含 NUL 二进制）====================
+print(`== parse DATA ==`)
+var list rawb = list_new()
+list_push(rawb, 1)
+list_push(rawb, 0)
+list_push(rawb, 2)
+list_push(rawb, 0)
+list_push(rawb, 3)
+var dict dp = s.sftp_parse(mk_data(11, list_to_stream(rawb)))
+check(`DATA type=103`, dict_get(dp, `type`) == 103)
+check(`DATA id=11`, dict_get(dp, `id`) == 11)
+check(`DATA NUL 安全 hexstr`, stream_to_hexstr(dict_get(dp, `data`)) == `0100020003`)
+
+var dict dp2 = s.sftp_parse(mk_data(12, str_to_stream(`hello world`)))
+check(`DATA 文本回解`, stream_to_str(dict_get(dp2, `data`)) == `hello world`)
+
+// ==================== 5. sftp_parse ATTRS（整包）====================
+print(`== parse ATTRS packet ==`)
+var list ab = list_new()
+list_push(ab, 105)
+w.wire_put_u32(ab, 13)
+w.wire_put_u32(ab, 15)          // SIZE|UIDGID|PERMS|ACMODTIME
+w.wire_put_u64(ab, 123456789)
+w.wire_put_u32(ab, 1000)
+w.wire_put_u32(ab, 1001)
+w.wire_put_u32(ab, 33188)       // 0o100644
+w.wire_put_u32(ab, 111)
+w.wire_put_u32(ab, 222)
+var dict ap = s.sftp_parse(ab)
+check(`ATTRS type=105`, dict_get(ap, `type`) == 105)
+check(`ATTRS id=13`, dict_get(ap, `id`) == 13)
+var dict apa = dict_get(ap, `attrs`)
+check(`ATTRS size`, dict_get(apa, `size`) == 123456789)
+check(`ATTRS uid`, dict_get(apa, `uid`) == 1000)
+check(`ATTRS gid`, dict_get(apa, `gid`) == 1001)
+check(`ATTRS permissions`, dict_get(apa, `permissions`) == 33188)
+check(`ATTRS atime`, dict_get(apa, `atime`) == 111)
+check(`ATTRS mtime`, dict_get(apa, `mtime`) == 222)
+
+// ==================== 6. sftp_take_attrs 直接解码 ====================
+print(`== take_attrs ==`)
+var list r1 = s.sftp_take_attrs(ab, 5)   // 复用上面 ATTRS 字段体（跳过 type+id）
+check(`take_attrs pos 消费到包尾`, list_get(r1, 1) == list_size(ab))
+
+var list lb = list_new()
+w.wire_put_u32(lb, 1)
+w.wire_put_u64(lb, 5000000000)           // > 4GB
+var list lr = s.sftp_take_attrs(lb, 0)
+check(`take_attrs 大 u64`, dict_get(list_get(lr, 0), `size`) == 5000000000)
+check(`take_attrs 大 u64 pos=12`, list_get(lr, 1) == 12)
+
+var list eb = list_new()
+w.wire_put_u32(eb, 0)                    // flags=0（空 ATTRS）
+var list er = s.sftp_take_attrs(eb, 0)
+check(`空 attrs pos=4`, list_get(er, 1) == 4)
+check(`空 attrs 无 size 键`, type_of(dict_get(list_get(er, 0), `size`)) == `notfound`)
+
+var list xb = list_new()
+w.wire_put_u32(xb, 1 + 2147483648)       // SIZE | EXTENDED
+w.wire_put_u64(xb, 42)
+w.wire_put_u32(xb, 1)
+w.wire_put_string(xb, `ext-name`)
+w.wire_put_string(xb, `ext-data`)
+var list xr = s.sftp_take_attrs(xb, 0)
+check(`extended attrs size`, dict_get(list_get(xr, 0), `size`) == 42)
+check(`extended attrs pos 消费全部`, list_get(xr, 1) == list_size(xb))
+
+// ==================== 7. sftp_parse NAME ====================
+print(`== parse NAME ==`)
+var dict np = s.sftp_parse(mk_name2())
+check(`NAME type=104`, dict_get(np, `type`) == 104)
+check(`NAME id=21`, dict_get(np, `id`) == 21)
+var list ents = dict_get(np, `entries`)
+check(`NAME count=2`, list_size(ents) == 2)
+var dict e0 = list_get(ents, 0)
+check(`NAME e0 name`, dict_get(e0, `name`) == `file1`)
+check(`NAME e0 longname`, str_starts_with(dict_get(e0, `longname`), `-rw-r--r--`) == 1)
+check(`NAME e0 attrs size`, dict_get(dict_get(e0, `attrs`), `size`) == 100)
+var dict e1 = list_get(ents, 1)
+check(`NAME e1 name`, dict_get(e1, `name`) == `dir1`)
+check(`NAME e1 attrs perms`, dict_get(dict_get(e1, `attrs`), `permissions`) == 16877)
+
+// ==================== 8. sftp_parse_longname 回退解析 ====================
+print(`== parse_longname ==`)
+var dict l1 = s.sftp_parse_longname(`-rw-r--r-- 1 root root 4096 Jan 1 12:00 hello.txt`)
+check(`longname ok=1`, dict_get(l1, `ok`) == 1)
+check(`longname perms`, dict_get(l1, `perms`) == `-rw-r--r--`)
+check(`longname size`, dict_get(l1, `size`) == 4096)
+check(`longname date`, dict_get(l1, `date`) == `Jan 1 12:00`)
+check(`longname name`, dict_get(l1, `name`) == `hello.txt`)
+check(`longname 文件 is_dir=0`, dict_get(l1, `is_dir`) == 0)
+
+var dict l2 = s.sftp_parse_longname(`drwxr-xr-x 2 user group 512 Feb 28 23:59 subdir`)
+check(`longname 目录 is_dir=1`, dict_get(l2, `is_dir`) == 1)
+check(`longname 目录 name`, dict_get(l2, `name`) == `subdir`)
+check(`longname 目录 size`, dict_get(l2, `size`) == 512)
+
+var dict l3 = s.sftp_parse_longname(`-rw-r--r-- 1 a b 2048 Mar 3 01:02 my file name.txt`)
+check(`longname 含空格名`, dict_get(l3, `name`) == `my file name.txt`)
+check(`longname 含空格 size`, dict_get(l3, `size`) == 2048)
+
+var dict l4 = s.sftp_parse_longname(`-rw-r--r--   1 a  b   99 Jan  1 12:00 x.txt`)
+check(`longname 多空格 ok=1`, dict_get(l4, `ok`) == 1)
+check(`longname 多空格 size`, dict_get(l4, `size`) == 99)
+check(`longname 多空格 name`, dict_get(l4, `name`) == `x.txt`)
+
+var dict l5 = s.sftp_parse_longname(`garbage`)
+check(`longname 过短 ok=0`, dict_get(l5, `ok`) == 0)
+var dict l6 = s.sftp_parse_longname(``)
+check(`longname 空 ok=0`, dict_get(l6, `ok`) == 0)
+
+// ==================== 9. 分帧器 sftp_feed ====================
+print(`== framer ==`)
+// 9a 单包命中 SYNC
+dict_set(s.SYNC, `77`, 0)
+s.sftp_feed(frame(mk_status(77, 3, `denied`, ``)))
+var any g77 = dict_get(s.SYNC, `77`)
+check(`framer 单包命中`, type_of(g77) == `dict`)
+check(`framer 单包 code=3`, dict_get(g77, `code`) == 3)
+dict_remove(s.SYNC, `77`)
+
+// 9b 半包 → 补齐
+dict_set(s.SYNC, `78`, 0)
+var stream pkt2 = frame(mk_status(78, 0, `ok`, ``))
+var int total2 = stream_size(pkt2)
+s.sftp_feed(stream_slice(pkt2, 0, 5))
+check(`framer 半包未命中`, type_of(dict_get(s.SYNC, `78`)) != `dict`)
+s.sftp_feed(stream_slice(pkt2, 5, total2 - 5))
+check(`framer 补齐后命中`, type_of(dict_get(s.SYNC, `78`)) == `dict`)
+dict_remove(s.SYNC, `78`)
+
+// 9c 粘包（两包一次喂）
+dict_set(s.SYNC, `79`, 0)
+dict_set(s.SYNC, `80`, 0)
+var stream both = stream_concat(frame(mk_status(79, 0, `a`, ``)), frame(mk_status(80, 4, `b`, ``)))
+s.sftp_feed(both)
+check(`framer 粘包 id79 命中`, type_of(dict_get(s.SYNC, `79`)) == `dict`)
+var any g80 = dict_get(s.SYNC, `80`)
+check(`framer 粘包 id80 命中`, type_of(g80) == `dict`)
+check(`framer 粘包 id80 code=4`, dict_get(g80, `code`) == 4)
+dict_remove(s.SYNC, `79`)
+dict_remove(s.SYNC, `80`)
+
+// 9d 三段拆分
+dict_set(s.SYNC, `81`, 0)
+var stream pkt3 = frame(mk_status(81, 2, `nf`, ``))
+var int n3 = stream_size(pkt3)
+s.sftp_feed(stream_slice(pkt3, 0, 2))
+s.sftp_feed(stream_slice(pkt3, 2, 6))
+check(`framer 三段(前8字节)未命中`, type_of(dict_get(s.SYNC, `81`)) != `dict`)
+s.sftp_feed(stream_slice(pkt3, 8, n3 - 8))
+check(`framer 三段补齐命中`, type_of(dict_get(s.SYNC, `81`)) == `dict`)
+dict_remove(s.SYNC, `81`)
+
+// 9e 粘包中夹一个 DATA（含 NUL）→ 走 dispatch（无 SYNC 占位，不应崩，且后续包仍解析）
+dict_set(s.SYNC, `82`, 0)
+var stream mix = stream_concat(frame(mk_data(99, list_to_stream(rawb))), frame(mk_status(82, 0, `z`, ``)))
+s.sftp_feed(mix)
+check(`framer 混合包后续命中`, type_of(dict_get(s.SYNC, `82`)) == `dict`)
+dict_remove(s.SYNC, `82`)
+
+// 9f VERSION 经分帧器 → GOT_VERSION / SFTP_VERSION
+s.sftp_feed(frame(mk_version(3)))
+check(`framer VERSION → GOT_VERSION`, s.GOT_VERSION == 1)
+check(`framer VERSION → SFTP_VERSION=3`, s.SFTP_VERSION == 3)
+
+// ==================== 10. sftp_status_msg 映射 ====================
+print(`== status_msg ==`)
+check(`status_msg OK`, s.sftp_status_msg(0) == `成功`)
+check(`status_msg EOF`, s.sftp_status_msg(1) == `读到末尾`)
+check(`status_msg NO_SUCH_FILE`, s.sftp_status_msg(2) == `文件或目录不存在`)
+check(`status_msg PERMISSION_DENIED`, s.sftp_status_msg(3) == `权限不足`)
+check(`status_msg FAILURE`, s.sftp_status_msg(4) == `服务器端操作失败`)
+check(`status_msg OP_UNSUPPORTED`, s.sftp_status_msg(8) == `操作不被支持`)
+check(`status_msg 未知码`, str_starts_with(s.sftp_status_msg(99), `未知状态码`) == 1)
+
+// ==================== 11. 流水线：下载乱序重组 + 端到端 + sha256 ====================
+print(`== pipeline: download reorder e2e ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+var string dl_local = `__sftp_dl_test.bin`
+var any tid = s.sftp_start_download(`/remote/file.bin`, dl_local)
+check(`dl 返回 int task`, type_of(tid) == `int`)
+var int task = tid
+var list o1 = s.sftp_mock_take()
+check(`dl 发出 1 个 STAT`, list_size(o1) == 1)
+check(`dl STAT type=17`, req_type(list_get(o1, 0)) == 17)
+var int statid = req_id(list_get(o1, 0))
+s.sftp_feed(frame(mk_attrs_pkt(statid, 100)))
+var dict tr = s.sftp_get_transfer(task)
+check(`dl size_known=1`, dict_get(tr, `size_known`) == 1)
+check(`dl size=100`, dict_get(tr, `size`) == 100)
+var list o2 = s.sftp_mock_take()
+check(`dl 发出 OPEN`, list_size(o2) == 1)
+check(`dl OPEN type=3`, req_type(list_get(o2, 0)) == 3)
+var int openid = req_id(list_get(o2, 0))
+s.sftp_feed(frame(mk_handle(openid, str_to_stream(`RH`))))
+check(`dl state=reading`, dict_get(tr, `state`) == `reading`)
+var list o3 = s.sftp_mock_take()
+check(`dl 发出 2 个 READ`, list_size(o3) == 2)
+check(`dl outstanding=2`, dict_get(tr, `outstanding`) == 2)
+var int rid0 = find_pend_id(`read`, 0)
+var int rid64 = find_pend_id(`read`, 64)
+check(`dl 找到 read@0`, rid0 > 0)
+check(`dl 找到 read@64`, rid64 > 0)
+var stream d0 = str_to_stream(str_repeat(`A`, 64))
+var stream d64 = str_to_stream(str_repeat(`B`, 36))
+s.sftp_feed(frame(mk_data(rid64, d64)))
+check(`dl 乱序: offset64 到达 flushed 仍 0`, dict_get(tr, `flushed`) == 0)
+check(`dl 乱序: rcvpool 缓存 1 块`, dict_size(dict_get(tr, `rcvpool`)) == 1)
+s.sftp_feed(frame(mk_data(rid0, d0)))
+check(`dl 乱序: offset0 到达后 flushed=100`, dict_get(tr, `flushed`) == 100)
+check(`dl 乱序: rcvpool 清空`, dict_size(dict_get(tr, `rcvpool`)) == 0)
+var list o4 = s.sftp_mock_take()
+check(`dl 发出 CLOSE`, list_size(o4) == 1)
+check(`dl CLOSE type=4`, req_type(list_get(o4, 0)) == 4)
+check(`dl state=closing`, dict_get(tr, `state`) == `closing`)
+var int closeid = req_id(list_get(o4, 0))
+s.sftp_feed(frame(mk_status(closeid, 0, `ok`, ``)))
+check(`dl state=done`, dict_get(tr, `state`) == `done`)
+var stream got = file_read_stream(dl_local)
+check(`dl 文件 100 字节`, stream_size(got) == 100)
+var stream expect = stream_concat(d0, d64)
+check(`dl 内容按 offset 重组`, stream_to_hexstr(got) == stream_to_hexstr(expect))
+check(`dl sha256 一致`, dict_get(tr, `sha`) == sha256_bytes(expect))
+var any dtsk = tasks.tasks_get(task)
+check(`dl task bytes=100`, dict_get(dtsk, `bytes`) == 100)
+check(`dl task state=done`, dict_get(dtsk, `state`) == `done`)
+check(`dl ACTIVE_COUNT 归零`, s.ACTIVE_COUNT == 0)
+file_delete(dl_local)
+
+// ==================== 12. 流水线：下载 EOF-status（size 未知）→ 空文件 ====================
+print(`== pipeline: download EOF status ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 1, 32)
+var any et = s.sftp_start_download(`/remote/empty`, `__eof.bin`)
+var list e1 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_attrs_empty(req_id(list_get(e1, 0)))))
+var dict etr = s.sftp_get_transfer(et)
+check(`eof size_known=0`, dict_get(etr, `size_known`) == 0)
+var list e2 = s.sftp_mock_take()
+check(`eof 发出 OPEN`, list_size(e2) == 1)
+s.sftp_feed(frame(mk_handle(req_id(list_get(e2, 0)), str_to_stream(`EH`))))
+var list e3 = s.sftp_mock_take()
+check(`eof 发出 1 个 READ(max_out=1)`, list_size(e3) == 1)
+var int erid = find_pend_id(`read`, 0)
+s.sftp_feed(frame(mk_status(erid, 1, `eof`, ``)))
+check(`eof eof=1`, dict_get(etr, `eof`) == 1)
+check(`eof state=closing`, dict_get(etr, `state`) == `closing`)
+var list e4 = s.sftp_mock_take()
+check(`eof 发出 CLOSE`, list_size(e4) == 1)
+s.sftp_feed(frame(mk_status(req_id(list_get(e4, 0)), 0, ``, ``)))
+check(`eof state=done`, dict_get(etr, `state`) == `done`)
+check(`eof 空文件已建`, file_exists(`__eof.bin`) == 1)
+check(`eof 空文件 0 字节`, file_size(`__eof.bin`) == 0)
+file_delete(`__eof.bin`)
+
+// ==================== 13. 流水线：上传 WRITE 流水线 + 乱序 ack + sha256 ====================
+print(`== pipeline: upload e2e ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+var string ul_local = `__sftp_ul_src.bin`
+var stream usrc = stream_concat(str_to_stream(str_repeat(`X`, 64)), str_to_stream(str_repeat(`Y`, 36)))
+file_write_stream(ul_local, usrc)
+var any ut = s.sftp_start_upload(ul_local, `/remote/up.bin`)
+var list u1 = s.sftp_mock_take()
+check(`ul 发出 OPEN`, list_size(u1) == 1)
+check(`ul OPEN type=3`, req_type(list_get(u1, 0)) == 3)
+var dict utr = s.sftp_get_transfer(ut)
+check(`ul size=100`, dict_get(utr, `size`) == 100)
+check(`ul size_known=1`, dict_get(utr, `size_known`) == 1)
+s.sftp_feed(frame(mk_handle(req_id(list_get(u1, 0)), str_to_stream(`WH`))))
+check(`ul state=writing`, dict_get(utr, `state`) == `writing`)
+var list u2 = s.sftp_mock_take()
+check(`ul 发出 2 个 WRITE`, list_size(u2) == 2)
+check(`ul eof=1`, dict_get(utr, `eof`) == 1)
+check(`ul outstanding=2`, dict_get(utr, `outstanding`) == 2)
+check(`ul sent=2`, dict_get(utr, `sent`) == 2)
+var int wid0 = find_pend_id(`write`, 0)
+var int wid64 = find_pend_id(`write`, 64)
+check(`ul 找到 write@0`, wid0 > 0)
+check(`ul 找到 write@64`, wid64 > 0)
+s.sftp_feed(frame(mk_status(wid64, 0, ``, ``)))
+check(`ul ack1 后 outstanding=1`, dict_get(utr, `outstanding`) == 1)
+check(`ul ack1 后 acked=1`, dict_get(utr, `acked`) == 1)
+s.sftp_feed(frame(mk_status(wid0, 0, ``, ``)))
+check(`ul ack2 后 acked=2`, dict_get(utr, `acked`) == 2)
+var list u3 = s.sftp_mock_take()
+check(`ul 发出 CLOSE`, list_size(u3) == 1)
+check(`ul CLOSE type=4`, req_type(list_get(u3, 0)) == 4)
+check(`ul state=closing`, dict_get(utr, `state`) == `closing`)
+s.sftp_feed(frame(mk_status(req_id(list_get(u3, 0)), 0, ``, ``)))
+check(`ul state=done`, dict_get(utr, `state`) == `done`)
+check(`ul sha 与源一致`, dict_get(utr, `sha`) == sha256_bytes(usrc))
+var any utsk = tasks.tasks_get(ut)
+check(`ul task bytes=100`, dict_get(utsk, `bytes`) == 100)
+check(`ul task state=done`, dict_get(utsk, `state`) == `done`)
+file_delete(ul_local)
+
+// ==================== 14. 句柄预算：超活跃上限排队 + 退休准入 ====================
+print(`== pipeline: handle budget ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 1)
+var any bt1 = s.sftp_start_download(`/r/a`, `__budget_a.bin`)
+var any bt2 = s.sftp_start_download(`/r/b`, `__budget_b.bin`)
+check(`budget ACTIVE_COUNT=1`, s.ACTIVE_COUNT == 1)
+check(`budget 第二个排队`, list_size(s.QUEUED) == 1)
+var any btsk2 = tasks.tasks_get(bt2)
+check(`budget t2 state=queued`, dict_get(btsk2, `state`) == `queued`)
+var list b1 = s.sftp_mock_take()
+check(`budget 仅 t1 发 STAT`, list_size(b1) == 1)
+s.sftp_feed(frame(mk_attrs_pkt(req_id(list_get(b1, 0)), 0)))
+var list b2 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_handle(req_id(list_get(b2, 0)), str_to_stream(`H1`))))
+var list b3 = s.sftp_mock_take()
+check(`budget t1 size0 直接 CLOSE`, list_size(b3) == 1)
+s.sftp_feed(frame(mk_status(req_id(list_get(b3, 0)), 0, ``, ``)))
+check(`budget t1 done`, dict_get(s.sftp_get_transfer(bt1), `state`) == `done`)
+check(`budget t2 已准入(队列空)`, list_size(s.QUEUED) == 0)
+check(`budget ACTIVE_COUNT=1(t2)`, s.ACTIVE_COUNT == 1)
+var any btsk2b = tasks.tasks_get(bt2)
+check(`budget t2 state=active`, dict_get(btsk2b, `state`) == `active`)
+var list b4 = s.sftp_mock_take()
+check(`budget t2 发出 STAT`, list_size(b4) == 1)
+s.sftp_cancel(bt2)
+file_delete(`__budget_a.bin`)
+
+// ==================== 15. 背压：下载窗口不足 → blocked → resume ====================
+print(`== pipeline: download backpressure ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+var any pt = s.sftp_start_download(`/r/bp`, `__dlbp.bin`)
+var list p1 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_attrs_pkt(req_id(list_get(p1, 0)), 100)))
+var list p2 = s.sftp_mock_take()
+s.sftp_mock_win(10)
+s.sftp_feed(frame(mk_handle(req_id(list_get(p2, 0)), str_to_stream(`DH`))))
+var dict ptr = s.sftp_get_transfer(pt)
+check(`bp blocked=1`, dict_get(ptr, `blocked`) == 1)
+check(`bp outstanding=0`, dict_get(ptr, `outstanding`) == 0)
+check(`bp 无 READ 发出`, list_size(s.sftp_mock_take()) == 0)
+s.sftp_mock_win(1000000000)
+s.sftp_resume()
+check(`bp resume 后 blocked=0`, dict_get(ptr, `blocked`) == 0)
+check(`bp resume 后发出 READ`, dict_get(ptr, `outstanding`) > 0)
+s.sftp_cancel(pt)
+
+// ==================== 16. 背压：上传预检窗口 → blocked → resume ====================
+print(`== pipeline: upload backpressure ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+file_write_stream(`__bp_src.bin`, str_to_stream(str_repeat(`Z`, 100)))
+var any ubt = s.sftp_start_upload(`__bp_src.bin`, `/r/bp`)
+var list ub1 = s.sftp_mock_take()
+s.sftp_mock_win(10)
+s.sftp_feed(frame(mk_handle(req_id(list_get(ub1, 0)), str_to_stream(`BH`))))
+var dict ubtr = s.sftp_get_transfer(ubt)
+check(`ubp state=writing`, dict_get(ubtr, `state`) == `writing`)
+check(`ubp blocked=1`, dict_get(ubtr, `blocked`) == 1)
+check(`ubp outstanding=0`, dict_get(ubtr, `outstanding`) == 0)
+check(`ubp 未发 WRITE`, list_size(s.sftp_mock_take()) == 0)
+s.sftp_mock_win(1000000000)
+s.sftp_resume()
+check(`ubp resume 后 blocked=0`, dict_get(ubtr, `blocked`) == 0)
+check(`ubp resume 后发出 WRITE`, dict_get(ubtr, `outstanding`) > 0)
+s.sftp_cancel(ubt)
+file_delete(`__bp_src.bin`)
+
+// ==================== 17. 取消：删半成品 + task cancelled ====================
+print(`== pipeline: cancel ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+var any ct = s.sftp_start_download(`/r/c`, `__cancel.bin`)
+var list c1 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_attrs_pkt(req_id(list_get(c1, 0)), 200)))
+var list c2 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_handle(req_id(list_get(c2, 0)), str_to_stream(`CH`))))
+var list c3 = s.sftp_mock_take()
+check(`cancel 发出 4 个 READ`, list_size(c3) == 4)
+var int crid0 = find_pend_id(`read`, 0)
+s.sftp_feed(frame(mk_data(crid0, str_to_stream(str_repeat(`Q`, 64)))))
+var dict ctr = s.sftp_get_transfer(ct)
+check(`cancel 半成品已写`, file_exists(`__cancel.bin`) == 1)
+check(`cancel flushed=64`, dict_get(ctr, `flushed`) == 64)
+s.sftp_cancel(ct)
+check(`cancel state=cancelled`, dict_get(ctr, `state`) == `cancelled`)
+check(`cancel 半成品已删`, file_exists(`__cancel.bin`) == 0)
+var any ctsk = tasks.tasks_get(ct)
+check(`cancel task state=cancelled`, dict_get(ctsk, `state`) == `cancelled`)
+check(`cancel ACTIVE_COUNT=0`, s.ACTIVE_COUNT == 0)
+
+// ==================== 18. 失败：STAT 返回错误 → task error ====================
+print(`== pipeline: stat failure ==`)
+s.sftp_reset()
+s.sftp_mock_enable()
+s.sftp_test_config(64, 8, 32)
+var any gt = s.sftp_start_download(`/r/missing`, `__fail.bin`)
+var list g1 = s.sftp_mock_take()
+s.sftp_feed(frame(mk_status(req_id(list_get(g1, 0)), 2, `no such file`, ``)))
+var dict gtr = s.sftp_get_transfer(gt)
+check(`fail state=error`, dict_get(gtr, `state`) == `error`)
+var any gtsk = tasks.tasks_get(gt)
+check(`fail task state=error`, dict_get(gtsk, `state`) == `error`)
+check(`fail task error 非空`, dict_get(gtsk, `error`) != ``)
+check(`fail 未创建本地文件`, file_exists(`__fail.bin`) == 0)
+check(`fail ACTIVE_COUNT=0`, s.ACTIVE_COUNT == 0)
+s.sftp_mock_disable()
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

@@ -1,0 +1,266 @@
+// test_sftp_live.tb — M4 SFTP 真实互通验收（连真实 sshd，单进程单连接）
+// 运行（项目根目录）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_sftp_live.tb <host> <port> <user> <password>
+//
+// 验收（docs/00 §7 M4 / docs/01 §12 / docs/02 §6.2）：
+//   1) SFTP 子系统握手（INIT/VERSION）+ 浏览（realpath/opendir/readdir）
+//   2) mkdir/rmdir/rename/remove 冒烟
+//   3) 上传 100MB → 远端 sha256sum 与本地 sha256 一致；进度 bytes==total；速度非零
+//   4) 下载 100MB → 本地 sha256 与源一致；进度/速度非零
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+// 单进程单连接：规避 docs/01 §11.3 同进程二次连接缺陷。测试服务器下载方向实测 ~100KB/s（链路带宽限制，经 WinSCP/scp A-B 验证确认非程序问题），100MB 下载约 ~17min。
+
+use ssh_conn as conn
+use ssh_channel as ch
+use sftp as s
+use tasks
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+
+const int SIZE = 104857600          // 100 MiB
+const int XFER_TIMEOUT = 1800000   // 30min：下载方向实测 ~100KB/s（链路带宽限制，非程序问题），100MB 约 ~17min
+const int OP_TIMEOUT = 20000
+
+var string UP = `__live_up.bin`
+var string DL = `__live_dl.bin`
+
+var int __pass = 0
+var int __fail = 0
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+var int MAXSPEED = 0     // 全局峰值速度（B/s），drive 内采样
+
+// prog：长传输时打印一次进度（百分比/字节/速度/状态）。慢链路（本例下载 ~100KB/s）下确认在推进。
+function prog(task, elapsed_ms) :
+{
+    var string L = `  [` + to_string(elapsed_ms / 1000) + `s]`
+    var any tk = tasks.tasks_get(task)
+    if (type_of(tk) == `dict`) {
+        var int b = dict_get(tk, `bytes`)
+        var int tot = dict_get(tk, `total`)
+        if (tot > 0) {
+            L = L + ` ` + to_string(b * 100 / tot) + `%`
+        }
+        L = L + ` ` + to_string(b) + `/` + to_string(tot)
+        L = L + ` state=` + to_string(dict_get(tk, `state`))
+        if (dict_get(tk, `has_speed`) == 1) {
+            L = L + ` speed=` + tasks.format_speed(dict_get(tk, `speed_bps`))
+        }
+    }
+    print(L)
+    return 0
+}
+
+// drive：驱动异步流水线（conn_drain_events 泵 socket→dispatch，sftp_poll 消费 SFTP rxq）直到终态。
+//   墙钟超时（timestamp_ms）；每 ~15s 打印一次进度，慢链路下也能确认在推进。
+function drive(task, timeout_ms) :
+{
+    var int t0 = timestamp_ms()
+    var int lastprog = t0
+    while (timestamp_ms() - t0 < timeout_ms) {
+        conn.conn_drain_events()
+        s.sftp_poll()
+        tasks.tasks_tick(task)
+        var any tk = tasks.tasks_get(task)
+        if (type_of(tk) == `dict`) {
+            if (dict_get(tk, `has_speed`) == 1) {
+                var int sp = dict_get(tk, `speed_bps`)
+                if (sp > MAXSPEED) {
+                    MAXSPEED = sp
+                }
+            }
+            var string ts = to_string(dict_get(tk, `state`))
+            if (ts == `done` || ts == `error` || ts == `cancelled`) {
+                return ts
+            }
+        }
+        var int now = timestamp_ms()
+        if (now - lastprog >= 15000) {
+            lastprog = now
+            prog(task, now - t0)
+        }
+        sleep(2)
+    }
+    return `timeout`
+}
+
+// remote_sha256：exec `sha256sum <path>` 取回 64 位十六进制摘要（失败 → 空串）
+function remote_sha256(path, timeout_ms) :
+{
+    var any id = ch.chan_open_session(timeout_ms)
+    if (type_of(id) == `notfound`) {
+        return ``
+    }
+    var any rq = ch.chan_request_exec(id, `sha256sum ` + path, timeout_ms)
+    if (type_of(rq) == `notfound`) {
+        ch.chan_close(id)
+        return ``
+    }
+    var dict r = ch.chan_collect(id, timeout_ms)
+    ch.chan_close(id)
+    var stream so = dict_get(r, `stdout`)
+    var string out = str_trim(stream_to_str(so))
+    if (str_len(out) < 64) {
+        return ``
+    }
+    return str_sub(out, 0, 64)
+}
+
+print(`== live SFTP @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）。`)
+    process_exit(2)
+}
+
+var dict cfg = dict_new()
+dict_set(cfg, `host`, HOST)
+dict_set(cfg, `port`, PORT)
+dict_set(cfg, `user`, USER)
+dict_set(cfg, `password`, PASS)
+dict_set(cfg, `identity`, ``)
+dict_set(cfg, `cols`, 100)
+dict_set(cfg, `rows`, 40)
+dict_set(cfg, `ssh_keepalive_sec`, 30)
+dict_set(cfg, `timeout`, 15000)
+
+// ---- 阶段0：连接 ----
+print(`== 阶段0：conn_connect ==`)
+var dict res = conn.conn_connect(cfg)
+if (dict_get(res, `ok`) != 1) {
+    print(`  [FAIL] conn_connect：` + to_string(dict_get(res, `error`)))
+    conn.conn_close()
+    process_exit(1)
+}
+check(`conn_connect 成功`, dict_get(res, `ok`) == 1)
+
+// ---- 阶段1：SFTP 握手 + 浏览 ----
+print(`== 阶段1：SFTP 握手 + 浏览 ==`)
+var int chan = s.sftp_connect(OP_TIMEOUT)
+check(`sftp_connect 成功`, chan >= 0)
+check(`sftp_is_connected`, s.sftp_is_connected() == 1)
+var any rp = s.sftp_realpath(`.`, OP_TIMEOUT)
+check(`realpath(.) 有值`, type_of(rp) != `notfound`)
+var string BASE = `.`
+if (type_of(rp) != `notfound`) {
+    BASE = to_string(rp)
+}
+print(`  cwd=` + BASE)
+var any hv = s.sftp_opendir(BASE, OP_TIMEOUT)
+check(`opendir 成功`, type_of(hv) != `notfound`)
+var int nent = 0
+if (type_of(hv) != `notfound`) {
+    var any ents = s.sftp_readdir_all(hv, OP_TIMEOUT)
+    if (type_of(ents) != `notfound`) {
+        nent = list_size(ents)
+    }
+    s.sftp_close_handle(hv, OP_TIMEOUT)
+}
+check(`readdir 返回项(` + to_string(nent) + `)`, nent > 0)
+
+// ---- 阶段2：mkdir/rmdir/rename/remove 冒烟 ----
+print(`== 阶段2：目录/文件操作冒烟 ==`)
+var string TDIR = BASE + `/__myssh_live_dir`
+var any mk = s.sftp_mkdir(TDIR, OP_TIMEOUT)
+check(`mkdir 成功`, type_of(mk) != `notfound`)
+var any rd = s.sftp_rmdir(TDIR, OP_TIMEOUT)
+check(`rmdir 成功`, type_of(rd) != `notfound`)
+
+// ---- 阶段3：上传 100MB + 远端哈希比对 ----
+print(`== 阶段3：上传 100MB ==`)
+// 构造 100MiB 本地文件（16 字节模式 × 6553600）
+var stream block = str_to_stream(str_repeat(`0123456789abcdef`, 65536))   // 1 MiB
+file_write_stream(UP, block)
+var int bi = 1
+while (bi < 100) {
+    file_append_stream(UP, block)
+    bi = bi + 1
+}
+check(`本地文件 100MiB`, file_size(UP) == SIZE)
+var string LOCAL_SHA = sha256_bytes(file_read_stream(UP))
+print(`  local sha256=` + LOCAL_SHA)
+
+var string RUP = BASE + `/__myssh_live_up.bin`
+MAXSPEED = 0
+var any upt = s.sftp_start_upload(UP, RUP)
+check(`sftp_start_upload 返回 task`, type_of(upt) != `notfound`)
+var string upstate = `nf`
+if (type_of(upt) != `notfound`) {
+    upstate = drive(upt, XFER_TIMEOUT)
+}
+print(`  上传终态=` + upstate + `  峰值速度=` + tasks.format_speed(MAXSPEED))
+check(`上传终态 done`, upstate == `done`)
+if (type_of(upt) != `notfound`) {
+    var any utk = tasks.tasks_get(upt)
+    check(`上传 bytes==total==100MiB`, dict_get(utk, `bytes`) == SIZE && dict_get(utk, `total`) == SIZE)
+}
+check(`上传速度非零`, MAXSPEED > 0)
+var string RUP_SHA = remote_sha256(RUP, 120000)
+print(`  remote sha256=` + RUP_SHA)
+check(`上传两端哈希一致`, RUP_SHA == LOCAL_SHA && RUP_SHA != ``)
+
+// ---- 阶段4：下载 100MB + 本地哈希比对 ----
+print(`== 阶段4：下载 100MB ==`)
+if (file_exists(DL) == 1) {
+    file_delete(DL)
+}
+MAXSPEED = 0
+var any dlt = s.sftp_start_download(RUP, DL)
+check(`sftp_start_download 返回 task`, type_of(dlt) != `notfound`)
+var string dlstate = `nf`
+if (type_of(dlt) != `notfound`) {
+    dlstate = drive(dlt, XFER_TIMEOUT)
+}
+print(`  下载终态=` + dlstate + `  峰值速度=` + tasks.format_speed(MAXSPEED))
+check(`下载终态 done`, dlstate == `done`)
+check(`下载落盘 100MiB`, file_size(DL) == SIZE)
+if (type_of(dlt) != `notfound`) {
+    var any dtk = tasks.tasks_get(dlt)
+    check(`下载 bytes==total==100MiB`, dict_get(dtk, `bytes`) == SIZE && dict_get(dtk, `total`) == SIZE)
+}
+check(`下载速度非零`, MAXSPEED > 0)
+var string DL_SHA = sha256_bytes(file_read_stream(DL))
+print(`  downloaded sha256=` + DL_SHA)
+check(`下载两端哈希一致`, DL_SHA == LOCAL_SHA)
+
+// ---- 阶段5：rename + remove 冒烟（清理远端）----
+print(`== 阶段5：rename/remove 清理 ==`)
+var string RUP2 = BASE + `/__myssh_live_up2.bin`
+var any rn = s.sftp_rename(RUP, RUP2, OP_TIMEOUT)
+check(`rename 成功`, type_of(rn) != `notfound`)
+var any rm = s.sftp_remove(RUP2, OP_TIMEOUT)
+check(`remove 成功`, type_of(rm) != `notfound`)
+
+// ---- 本地清理 + 断连 ----
+file_delete(UP)
+file_delete(DL)
+s.sftp_close()
+conn.conn_close()
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

@@ -1,0 +1,130 @@
+// test_scp.tb — scp.tb 离线单测（M4 阶段4）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_scp.tb
+//
+// 覆盖（纯离线，mock channel/socket）：
+//   1) 纯函数：scp_basename / scp_parse_octal / scp_build_c_header / scp_parse_c_header（含带空格名）
+//   2) 上传确认时序（mock）：收\0→发C头→收\0→发数据→发\0→收\0；task done；发送序列正确
+//   3) 下载确认时序（mock）：发\0→收C头→发\0→收数据→收\0→发\0；落盘内容正确；task done
+//   4) 下载错误字节（\1）→ task error、不落盘
+// 真实 exec/channel 传输属 test_sftp_live.tb（阶段5，scp 作兜底可选跑）。
+
+use scp as sc
+use tasks
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function nul_stream() :
+{
+    var list z = list_new()
+    list_push(z, 0)
+    return list_to_stream(z)
+}
+
+// ==================== 1. 纯函数 ====================
+print(`== pure ==`)
+check(`basename abs`, sc.scp_basename(`/a/b/c.txt`) == `c.txt`)
+check(`basename rel`, sc.scp_basename(`c.txt`) == `c.txt`)
+check(`basename win`, sc.scp_basename(`C:\\x\\y`) == `y`)
+check(`octal 0644`, sc.scp_parse_octal(`0644`) == 420)
+check(`octal 0755`, sc.scp_parse_octal(`0755`) == 493)
+check(`octal stop`, sc.scp_parse_octal(`0644x`) == 420)
+check(`build header`, sc.scp_build_c_header(`0644`, 1234, `a.txt`) == `C0644 1234 a.txt\n`)
+
+var dict h1 = sc.scp_parse_c_header(`C0644 1234 a.txt`)
+check(`parse ok`, dict_get(h1, `ok`) == 1)
+check(`parse mode`, dict_get(h1, `mode`) == 420)
+check(`parse size`, dict_get(h1, `size`) == 1234)
+check(`parse name`, dict_get(h1, `name`) == `a.txt`)
+
+var dict h2 = sc.scp_parse_c_header(`C0644 99 my file name.txt`)
+check(`parse space name ok`, dict_get(h2, `ok`) == 1)
+check(`parse space name`, dict_get(h2, `name`) == `my file name.txt`)
+check(`parse space size`, dict_get(h2, `size`) == 99)
+
+var dict h3 = sc.scp_parse_c_header(`garbage`)
+check(`parse bad ok=0`, dict_get(h3, `ok`) == 0)
+var dict h4 = sc.scp_parse_c_header(`C0644 5`)
+check(`parse short ok=0`, dict_get(h4, `ok`) == 0)
+
+// round-trip
+var dict h5 = sc.scp_parse_c_header(sc.scp_build_c_header(`0755`, 4096, `dir name`))
+check(`roundtrip mode`, dict_get(h5, `mode`) == 493)
+check(`roundtrip size`, dict_get(h5, `size`) == 4096)
+check(`roundtrip name`, dict_get(h5, `name`) == `dir name`)
+
+// ==================== 2. 上传时序（mock）====================
+print(`== upload ==`)
+sc.scp_reset()
+sc.scp_mock_enable()
+file_write_stream(`__scp_up.bin`, str_to_stream(`hello world`))
+// 远端 sink 依次回三个 \0：就绪 / 收头 / 收尾
+var stream acks = nul_stream()
+list_extend(acks, nul_stream())
+list_extend(acks, nul_stream())
+sc.scp_mock_feed(acks)
+var any upt = sc.scp_upload(`__scp_up.bin`, `/remote/x.bin`, 5000)
+check(`upload 返回 task`, type_of(upt) != `notfound`)
+var list uout = sc.scp_mock_take()
+check(`upload 发送 3 段`, list_size(uout) == 3)
+check(`upload C 头`, stream_to_str(list_get(uout, 0)) == `C0644 11 __scp_up.bin\n`)
+check(`upload 数据段`, stream_to_str(list_get(uout, 1)) == `hello world`)
+check(`upload 尾 \0`, stream_size(list_get(uout, 2)) == 1 && stream_get(list_get(uout, 2), 0) == 0)
+var any udone = tasks.tasks_get(upt)
+check(`upload task done`, dict_get(udone, `state`) == `done`)
+check(`upload task bytes`, dict_get(udone, `bytes`) == 11)
+check(`upload task total`, dict_get(udone, `total`) == 11)
+file_delete(`__scp_up.bin`)
+sc.scp_mock_disable()
+
+// ==================== 3. 下载时序（mock）====================
+print(`== download ==`)
+sc.scp_reset()
+sc.scp_mock_enable()
+// 远端 source：C 头行 + 5 字节数据 + 尾 \0
+var stream inb = str_to_stream(`C0644 5 dl.txt\nhello`)
+list_extend(inb, nul_stream())
+sc.scp_mock_feed(inb)
+var any dlt = sc.scp_download(`/remote/dl.txt`, `__scp_dl.bin`, 5000)
+check(`download 返回 task`, type_of(dlt) != `notfound`)
+var list dout = sc.scp_mock_take()
+check(`download 发送 3 个 \0`, list_size(dout) == 3)
+check(`download send0 \0`, stream_size(list_get(dout, 0)) == 1 && stream_get(list_get(dout, 0), 0) == 0)
+check(`download send1 \0`, stream_size(list_get(dout, 1)) == 1 && stream_get(list_get(dout, 1), 0) == 0)
+check(`download send2 \0`, stream_size(list_get(dout, 2)) == 1 && stream_get(list_get(dout, 2), 0) == 0)
+check(`download 落盘存在`, file_exists(`__scp_dl.bin`) == 1)
+check(`download 落盘内容`, stream_to_str(file_read_stream(`__scp_dl.bin`)) == `hello`)
+var any ddone = tasks.tasks_get(dlt)
+check(`download task done`, dict_get(ddone, `state`) == `done`)
+check(`download task bytes`, dict_get(ddone, `bytes`) == 5)
+check(`download task total`, dict_get(ddone, `total`) == 5)
+file_delete(`__scp_dl.bin`)
+sc.scp_mock_disable()
+
+// ==================== 4. 下载错误字节 ====================
+print(`== download error ==`)
+sc.scp_reset()
+sc.scp_mock_enable()
+var stream err = str_to_stream(`\x01permission denied\n`)
+sc.scp_mock_feed(err)
+var any ert = sc.scp_download(`/remote/secret`, `__scp_err.bin`, 5000)
+check(`download err 返回 nf`, type_of(ert) == `notfound`)
+check(`download err 未落盘`, file_exists(`__scp_err.bin`) == 0)
+check(`download err last_error`, str_contains(sc.scp_last_error(), `permission denied`))
+sc.scp_mock_disable()
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

@@ -1,0 +1,555 @@
+// scp.tb — L1 SCP 传输兜底（docs/01 §13）。SFTP 子系统不可用时经 exec `scp -t/-f` 传输。
+//
+// 依赖：ssh_channel（open/exec/send/consumed/close）、ssh_transport（阻塞读一条消息）、tasks（进度）。
+// 模型：同步阻塞单传输（scp 是兜底路径，不做流水线）；自有 SCP_RX 缓冲 + 单读者（transport_recv_msg）。
+// 协议时序：
+//   上传（远端 sink `scp -t`）：收 \0 → 发 `C0644 <size> <name>\n` → 收 \0 → 发数据 → 发 \0 → 收 \0。
+//   下载（远端 source `scp -f`）：发 \0 → 收 C 头行 → 发 \0 → 收 size 字节 → 收 \0 → 发 \0。
+// 缺口调整（同 sftp）：无 file_rename → 下载首块 file_write_stream 截断、后续 file_append_stream；
+//   失败/取消 file_delete 删半成品。上传 mode 固定 0644（无本地权限 stat）。
+
+use ssh_channel as ch
+use ssh_transport as t
+use tasks
+
+const int SCP_CHUNK = 32768
+const int SCP_PUMP_SLICE = 200
+
+var stream SCP_RX = stream_new()
+var string LAST_ERROR = ``
+var dict __SCP_NF_SRC = dict_new()
+
+// 测试钩子：SCP_MOCK==1 时发送进 SCP_MOCK_OUT、读取从 SCP_MOCK_IN 取（不经 channel/socket）。
+var int SCP_MOCK = 0
+var list SCP_MOCK_OUT = list_new()
+var list SCP_MOCK_IN = list_new()
+var int SCP_MOCK_IN_POS = 0
+
+function scp_nf() :
+{
+    return dict_get(__SCP_NF_SRC, `__scp_missing__`)
+}
+
+function scp_last_error() :
+{
+    return LAST_ERROR
+}
+
+function scp_reset() :
+{
+    SCP_RX = stream_new()
+    LAST_ERROR = ``
+    SCP_MOCK = 0
+    SCP_MOCK_OUT = list_new()
+    SCP_MOCK_IN = list_new()
+    SCP_MOCK_IN_POS = 0
+    return 0
+}
+
+function scp_mock_enable() :
+{
+    SCP_MOCK = 1
+    SCP_MOCK_OUT = list_new()
+    SCP_MOCK_IN = list_new()
+    SCP_MOCK_IN_POS = 0
+    SCP_RX = stream_new()
+    return 0
+}
+
+function scp_mock_disable() :
+{
+    SCP_MOCK = 0
+    return 0
+}
+
+// 注入一段远端 → 本地的字节（mock）
+function scp_mock_feed(data) :
+{
+    list_push(SCP_MOCK_IN, data)
+    return 0
+}
+
+// 取回已发送的字节流列表（mock）
+function scp_mock_take() :
+{
+    var list out = SCP_MOCK_OUT
+    SCP_MOCK_OUT = list_new()
+    return out
+}
+
+// ==================== 纯函数（离线可测）====================
+
+function scp_basename(p) :
+{
+    var string s = to_string(p)
+    var int n = str_len(s)
+    var int i = n - 1
+    while (i >= 0) {
+        var string c = str_char_at(s, i)
+        if (c == `/` || c == `\\`) {
+            return str_sub(s, i + 1, n - i - 1)
+        }
+        i = i - 1
+    }
+    return s
+}
+
+// scp_parse_octal：八进制串 → int（遇非 0-7 停止）
+function scp_parse_octal(s) :
+{
+    var string t2 = to_string(s)
+    var int val = 0
+    var int i = 0
+    while (i < str_len(t2)) {
+        var string c = str_char_at(t2, i)
+        if (c < `0` || c > `7`) {
+            return val
+        }
+        val = val * 8 + (ord(c) - 48)
+        i = i + 1
+    }
+    return val
+}
+
+// scp_build_c_header：`C<mode> <size> <name>\n`（mode 为八进制串，如 `0644`）
+function scp_build_c_header(modestr, size, name) :
+{
+    return `C` + to_string(modestr) + ` ` + to_string(size) + ` ` + to_string(name) + `\n`
+}
+
+// scp_parse_c_header：解析 C 头行（不含尾 \n）→ dict{ok, mode, size, name}
+//   name 保留内部空格（取第二个空格之后的全部）。
+function scp_parse_c_header(line) :
+{
+    var dict res = dict_new()
+    dict_set(res, `ok`, 0)
+    var string s = to_string(line)
+    // 容错：剥去尾部 \r / \n（正常调用方 scp_read_line 已去 \n）
+    while (str_len(s) > 0) {
+        var string lc = str_char_at(s, str_len(s) - 1)
+        if (lc == `\n` || lc == `\r`) {
+            s = str_sub(s, 0, str_len(s) - 1)
+        } else {
+            break
+        }
+    }
+    if (str_len(s) < 1 || str_char_at(s, 0) != `C`) {
+        return res
+    }
+    var int sp1 = str_find(s, ` `, 1)
+    if (sp1 < 0) {
+        return res
+    }
+    var int sp2 = str_find(s, ` `, sp1 + 1)
+    if (sp2 < 0) {
+        return res
+    }
+    var string modestr = str_sub(s, 1, sp1 - 1)
+    var string sizestr = str_sub(s, sp1 + 1, sp2 - sp1 - 1)
+    var string name = str_sub(s, sp2 + 1, str_len(s) - sp2 - 1)
+    dict_set(res, `ok`, 1)
+    dict_set(res, `mode`, scp_parse_octal(modestr))
+    dict_set(res, `modestr`, modestr)
+    dict_set(res, `size`, str_to_int(sizestr))
+    dict_set(res, `name`, name)
+    return res
+}
+
+// ==================== 收发底层 ====================
+
+// 把本 channel rxq 里的 DATA 搬进 SCP_RX（回报消费以回补窗口）
+function scp_drain_rxq(id) :
+{
+    if (SCP_MOCK == 1) {
+        // mock：从 SCP_MOCK_IN 补充到 SCP_RX
+        while (SCP_MOCK_IN_POS < list_size(SCP_MOCK_IN)) {
+            var stream dd = list_get(SCP_MOCK_IN, SCP_MOCK_IN_POS)
+            SCP_MOCK_IN_POS = SCP_MOCK_IN_POS + 1
+            list_extend(SCP_RX, dd)
+        }
+        return 0
+    }
+    var any chv = ch.chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var list q = dict_get(chv, `rxq`)
+    var int n = list_size(q)
+    var int i = 0
+    while (i < n) {
+        var dict e = list_get(q, i)
+        if (to_string(dict_get(e, `kind`)) == `data`) {
+            var stream dd = dict_get(e, `data`)
+            ch.chan_consumed(id, stream_size(dd))
+            list_extend(SCP_RX, dd)
+        }
+        i = i + 1
+    }
+    if (n > 0) {
+        dict_set(chv, `rxq`, list_new())
+    }
+    return n
+}
+
+// 读一条 socket 消息（阻塞至多 slice）→ chan_dispatch → 搬 rxq。mock 下仅搬 mock 输入。
+//   → 0 有进展 | -1 传输死亡/超时
+function scp_pump(id, slice_ms) :
+{
+    if (SCP_MOCK == 1) {
+        scp_drain_rxq(id)
+        if (stream_size(SCP_RX) > 0) {
+            return 0
+        }
+        return -1
+    }
+    var any m = t.transport_recv_msg(slice_ms)
+    if (type_of(m) == `notfound`) {
+        return -1
+    }
+    var int msg = list_get(m, 0)
+    if (msg >= 90 && msg <= 100) {
+        ch.chan_dispatch(m)
+    }
+    scp_drain_rxq(id)
+    return 0
+}
+
+// 取 n 字节（不足则 pump 至 deadline）→ stream(n) | nf
+function scp_take(n, id, timeout_ms) :
+{
+    var int waited = 0
+    scp_drain_rxq(id)
+    while (stream_size(SCP_RX) < n) {
+        if (waited >= timeout_ms) {
+            return scp_nf()
+        }
+        if (scp_pump(id, SCP_PUMP_SLICE) < 0) {
+            sleep(20)
+        }
+        waited = waited + SCP_PUMP_SLICE
+        scp_drain_rxq(id)
+    }
+    var stream out = stream_slice(SCP_RX, 0, n)
+    SCP_RX = stream_slice(SCP_RX, n)
+    return out
+}
+
+// 读一行（至 \n，不含 \n）→ string | nf
+function scp_read_line(id, timeout_ms) :
+{
+    var int waited = 0
+    scp_drain_rxq(id)
+    var int at = stream_find(SCP_RX, 10, 0)
+    while (at < 0) {
+        if (waited >= timeout_ms) {
+            return scp_nf()
+        }
+        if (scp_pump(id, SCP_PUMP_SLICE) < 0) {
+            sleep(20)
+        }
+        waited = waited + SCP_PUMP_SLICE
+        scp_drain_rxq(id)
+        at = stream_find(SCP_RX, 10, 0)
+    }
+    var stream line = stream_slice(SCP_RX, 0, at)
+    SCP_RX = stream_slice(SCP_RX, at + 1)
+    return stream_to_str(line)
+}
+
+// 发送 data（按窗口预检分块，避免 chan_send_data 发半包/返回 blocked 丢失已发字节数）
+//   → 已发字节 | -1 失败
+function scp_send_data(id, data, timeout_ms) :
+{
+    if (SCP_MOCK == 1) {
+        list_push(SCP_MOCK_OUT, data)
+        return stream_size(data)
+    }
+    var int total = stream_size(data)
+    var int off = 0
+    var int waited = 0
+    while (off < total) {
+        var any chv = ch.chan_get(id)
+        if (type_of(chv) == `notfound`) {
+            return -1
+        }
+        var int win = dict_get(chv, `win_out`)
+        var int n = total - off
+        if (n > SCP_CHUNK) {
+            n = SCP_CHUNK
+        }
+        if (win >= n) {
+            var stream piece = stream_slice(data, off, n)
+            var any rc = ch.chan_send_data(id, piece)
+            if (type_of(rc) == `notfound`) {
+                return -1
+            }
+            if (type_of(rc) == `string`) {
+                return -1
+            }
+            off = off + n
+            waited = 0
+        } else {
+            if (waited >= timeout_ms) {
+                LAST_ERROR = `发送窗口耗尽超时`
+                return -1
+            }
+            if (scp_pump(id, SCP_PUMP_SLICE) < 0) {
+                sleep(20)
+            }
+            waited = waited + SCP_PUMP_SLICE
+        }
+    }
+    return off
+}
+
+function scp_send_str(id, s, timeout_ms) :
+{
+    return scp_send_data(id, str_to_stream(to_string(s)), timeout_ms)
+}
+
+function scp_send_byte(id, b, timeout_ms) :
+{
+    var list bl = list_new()
+    list_push(bl, b)
+    return scp_send_data(id, list_to_stream(bl), timeout_ms)
+}
+
+// 读一个确认字节：0 → 0(OK)；1/2 → 负值(错误，读消息行)；其它 → -9(协议错位)；超时 → -1
+function scp_read_ack(id, timeout_ms) :
+{
+    var any b = scp_take(1, id, timeout_ms)
+    if (type_of(b) == `notfound`) {
+        LAST_ERROR = `等待确认超时`
+        return -1
+    }
+    var int code = stream_get(b, 0)
+    if (code == 0) {
+        return 0
+    }
+    if (code == 1 || code == 2) {
+        var any ln = scp_read_line(id, timeout_ms)
+        if (type_of(ln) != `notfound`) {
+            LAST_ERROR = to_string(ln)
+        } else {
+            LAST_ERROR = `scp 错误码 ` + to_string(code)
+        }
+        return 0 - code
+    }
+    LAST_ERROR = `scp 协议错位（意外字节 ` + to_string(code) + `）`
+    return -9
+}
+
+// ==================== 传输 ====================
+
+// 上传本地文件到远端路径 → task_id(int) | nf
+function scp_upload(local, remote, timeout_ms) :
+{
+    if (file_exists(local) != 1) {
+        LAST_ERROR = `本地文件不存在`
+        return scp_nf()
+    }
+    var int size = file_size(local)
+    if (size < 0) {
+        size = 0
+    }
+    var string name = scp_basename(local)
+    var int task = tasks.tasks_register(`upload`, local)
+    tasks.tasks_set_state(task, `active`)
+    tasks.tasks_set_total(task, size)
+    var int id = -1
+    if (SCP_MOCK != 1) {
+        var any cid = ch.chan_open_session(timeout_ms)
+        if (type_of(cid) == `notfound`) {
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `无法打开 session channel`)
+            LAST_ERROR = `无法打开 session channel`
+            return scp_nf()
+        }
+        id = cid
+        var any er = ch.chan_request_exec(id, `scp -t ` + to_string(remote), timeout_ms)
+        if (type_of(er) == `notfound`) {
+            ch.chan_close(id)
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `exec scp -t 失败`)
+            LAST_ERROR = `exec scp -t 失败`
+            return scp_nf()
+        }
+    }
+    SCP_RX = stream_new()
+    // 1. 收就绪 \0
+    if (scp_read_ack(id, timeout_ms) != 0) {
+        return scp_upload_fail(id, task, local, 0)
+    }
+    // 2. 发 C 头
+    if (scp_send_str(id, scp_build_c_header(`0644`, size, name), timeout_ms) < 0) {
+        LAST_ERROR = `发送 C 头失败`
+        return scp_upload_fail(id, task, local, 0)
+    }
+    // 3. 收 \0
+    if (scp_read_ack(id, timeout_ms) != 0) {
+        return scp_upload_fail(id, task, local, 0)
+    }
+    // 4. 流式发数据
+    var int fh = file_open(local, `rb`)
+    if (fh <= 0) {
+        LAST_ERROR = `打开本地文件失败`
+        return scp_upload_fail(id, task, local, 0)
+    }
+    var int sent = 0
+    var int ferr = 0
+    while (sent < size && ferr == 0) {
+        var stream chunk = file_read_chunk(fh, SCP_CHUNK)
+        var int cn = stream_size(chunk)
+        if (cn <= 0) {
+            sent = size
+        } else {
+            if (scp_send_data(id, chunk, timeout_ms) < 0) {
+                ferr = 1
+            } else {
+                sent = sent + cn
+                tasks.tasks_add_bytes(task, cn)
+            }
+        }
+    }
+    file_close(fh)
+    if (ferr == 1) {
+        LAST_ERROR = `发送文件数据失败`
+        return scp_upload_fail(id, task, local, 0)
+    }
+    // 5. 发尾 \0
+    if (scp_send_byte(id, 0, timeout_ms) < 0) {
+        LAST_ERROR = `发送结束确认失败`
+        return scp_upload_fail(id, task, local, 0)
+    }
+    // 6. 收 \0
+    if (scp_read_ack(id, timeout_ms) != 0) {
+        return scp_upload_fail(id, task, local, 0)
+    }
+    if (SCP_MOCK != 1) {
+        ch.chan_close(id)
+    }
+    tasks.tasks_set_state(task, `done`)
+    return task
+}
+
+function scp_upload_fail(id, task, local, dummy) :
+{
+    if (SCP_MOCK != 1 && id >= 0) {
+        ch.chan_close(id)
+    }
+    tasks.tasks_set_state(task, `error`)
+    tasks.tasks_set_error(task, LAST_ERROR)
+    return scp_nf()
+}
+
+// 下载远端文件到本地路径 → task_id(int) | nf
+function scp_download(remote, local, timeout_ms) :
+{
+    var int task = tasks.tasks_register(`download`, local)
+    tasks.tasks_set_state(task, `active`)
+    var int id = -1
+    if (SCP_MOCK != 1) {
+        var any cid = ch.chan_open_session(timeout_ms)
+        if (type_of(cid) == `notfound`) {
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `无法打开 session channel`)
+            LAST_ERROR = `无法打开 session channel`
+            return scp_nf()
+        }
+        id = cid
+        var any er = ch.chan_request_exec(id, `scp -f ` + to_string(remote), timeout_ms)
+        if (type_of(er) == `notfound`) {
+            ch.chan_close(id)
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `exec scp -f 失败`)
+            LAST_ERROR = `exec scp -f 失败`
+            return scp_nf()
+        }
+    }
+    SCP_RX = stream_new()
+    // 1. 发就绪 \0
+    if (scp_send_byte(id, 0, timeout_ms) < 0) {
+        LAST_ERROR = `发送就绪确认失败`
+        return scp_download_fail(id, task, local)
+    }
+    // 2. 收 C 头行
+    var any ln = scp_read_line(id, timeout_ms)
+    if (type_of(ln) == `notfound`) {
+        LAST_ERROR = `等待 C 头超时`
+        return scp_download_fail(id, task, local)
+    }
+    var string line = to_string(ln)
+    if (str_len(line) > 0) {
+        var int c0 = ord(str_char_at(line, 0))
+        if (c0 == 1 || c0 == 2) {
+            LAST_ERROR = str_sub(line, 1, str_len(line) - 1)
+            return scp_download_fail(id, task, local)
+        }
+    }
+    var dict hdr = scp_parse_c_header(line)
+    if (dict_get(hdr, `ok`) != 1) {
+        LAST_ERROR = `C 头解析失败：` + line
+        return scp_download_fail(id, task, local)
+    }
+    var int size = dict_get(hdr, `size`)
+    tasks.tasks_set_total(task, size)
+    // 3. 发 \0 确认头
+    if (scp_send_byte(id, 0, timeout_ms) < 0) {
+        LAST_ERROR = `发送头确认失败`
+        return scp_download_fail(id, task, local)
+    }
+    // 4. 收 size 字节写盘
+    var int remaining = size
+    var int first = 1
+    var int rerr = 0
+    while (remaining > 0 && rerr == 0) {
+        var int want = SCP_CHUNK
+        if (want > remaining) {
+            want = remaining
+        }
+        var any data = scp_take(want, id, timeout_ms)
+        if (type_of(data) == `notfound`) {
+            rerr = 1
+        } else {
+            if (first == 1) {
+                file_write_stream(local, data)
+                first = 0
+            } else {
+                file_append_stream(local, data)
+            }
+            tasks.tasks_add_bytes(task, want)
+            remaining = remaining - want
+        }
+    }
+    if (rerr == 1) {
+        LAST_ERROR = `接收文件数据超时`
+        return scp_download_fail(id, task, local)
+    }
+    // 5. 收数据尾 \0
+    if (scp_read_ack(id, timeout_ms) != 0) {
+        return scp_download_fail(id, task, local)
+    }
+    // 6. 发 \0
+    if (scp_send_byte(id, 0, timeout_ms) < 0) {
+        LAST_ERROR = `发送结束确认失败`
+        return scp_download_fail(id, task, local)
+    }
+    if (SCP_MOCK != 1) {
+        ch.chan_close(id)
+    }
+    tasks.tasks_set_state(task, `done`)
+    return task
+}
+
+function scp_download_fail(id, task, local) :
+{
+    if (SCP_MOCK != 1 && id >= 0) {
+        ch.chan_close(id)
+    }
+    if (file_exists(local) == 1) {
+        file_delete(local)
+    }
+    tasks.tasks_set_state(task, `error`)
+    tasks.tasks_set_error(task, LAST_ERROR)
+    return scp_nf()
+}

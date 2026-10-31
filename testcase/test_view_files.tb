@@ -1,0 +1,222 @@
+// test_view_files.tb — view_files.tb 纯函数离线单测（M4 阶段3）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_files.tb
+//
+// 覆盖（纯离线，无连接/无 tui 尺寸依赖）：
+//   1) vf_fmt_size / vf_one_dec 单位换算
+//   2) vf_fmt_perms / vf_perm_char 权限位格式化
+//   3) vf_basename / vf_remote_join / vf_local_join 路径处理
+//   4) vf_pad / vf_bar / vf_pct 渲染助手
+//   5) vf_build_entry（longname 优先 + attrs 回退）
+//   6) vf_entry_less / vf_sort_entries（.. 最前 / 目录先 / 名字节序）
+//   7) vf_window 滚动窗口
+//   8) vf_all_digits / vf_is_named_key 行输入键分类
+//   9) 选择集合 vf_sel_* / vf_targets（经 ST）
+// 真实浏览/传输属 test_sftp_live.tb（阶段5）。
+
+use view_files as vf
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 构造一个视图项（跳过 SFTP，直接给字段）
+function mk_ent(name, isdir, size) :
+{
+    var dict e = dict_new()
+    dict_set(e, `name`, name)
+    dict_set(e, `is_dir`, isdir)
+    dict_set(e, `size`, size)
+    dict_set(e, `date`, `Aug 27 09:58`)
+    dict_set(e, `perms`, `-rw-r--r--`)
+    return e
+}
+
+// ==================== 1. 大小格式化 ====================
+print(`== fmt_size ==`)
+check(`512B`, vf.vf_fmt_size(512, 0) == `512 B`)
+check(`0B`, vf.vf_fmt_size(0, 0) == `0 B`)
+check(`1023B`, vf.vf_fmt_size(1023, 0) == `1023 B`)
+check(`2KB`, vf.vf_fmt_size(2048, 0) == `2.0 KB`)
+check(`1.5KB`, vf.vf_fmt_size(1536, 0) == `1.5 KB`)
+check(`5MB`, vf.vf_fmt_size(5242880, 0) == `5.0 MB`)
+check(`1GB`, vf.vf_fmt_size(1073741824, 0) == `1.0 GB`)
+check(`dir→-`, vf.vf_fmt_size(4096, 1) == `-`)
+check(`unknown→?`, vf.vf_fmt_size(-1, 0) == `?`)
+check(`one_dec 1234/1024`, vf.vf_one_dec(1234, 1024) == `1.2`)
+
+// ==================== 2. 权限格式化 ====================
+print(`== fmt_perms ==`)
+check(`0644 file`, vf.vf_fmt_perms(33188) == `-rw-r--r--`)
+check(`0755 dir`, vf.vf_fmt_perms(16877) == `drwxr-xr-x`)
+check(`lnk 0777`, vf.vf_fmt_perms(41471) == `lrwxrwxrwx`)
+check(`perm_char set`, vf.vf_perm_char(256, 256, `r`) == `r`)
+check(`perm_char unset`, vf.vf_perm_char(0, 256, `r`) == `-`)
+
+// ==================== 3. 路径处理 ====================
+print(`== paths ==`)
+check(`basename abs`, vf.vf_basename(`/a/b/c.txt`) == `c.txt`)
+check(`basename rel`, vf.vf_basename(`c.txt`) == `c.txt`)
+check(`basename win`, vf.vf_basename(`C:\\x\\y.log`) == `y.log`)
+check(`remote_join base`, vf.vf_remote_join(`/home`, `x`) == `/home/x`)
+check(`remote_join slash`, vf.vf_remote_join(`/home/`, `x`) == `/home/x`)
+check(`remote_join empty`, vf.vf_remote_join(``, `x`) == `/x`)
+check(`remote_join root`, vf.vf_remote_join(`/`, `x`) == `/x`)
+check(`local_join empty`, vf.vf_local_join(``, `x`) == `x`)
+check(`local_join base`, vf.vf_local_join(`/tmp`, `x`) == `/tmp/x`)
+check(`local_join slash`, vf.vf_local_join(`/tmp/`, `x`) == `/tmp/x`)
+
+// ==================== 4. 渲染助手 ====================
+print(`== render helpers ==`)
+check(`pad short`, vf.vf_pad(`ab`, 5) == `ab   `)
+check(`pad exact`, vf.vf_pad(`abcde`, 5) == `abcde`)
+check(`pad trunc`, vf.vf_pad(`abcdef`, 3) == `abc`)
+check(`bar unknown`, vf.vf_bar(0, 0, 4) == `[????]`)
+check(`bar half`, vf.vf_bar(50, 100, 10) == `[#####-----]`)
+check(`bar full`, vf.vf_bar(100, 100, 10) == `[##########]`)
+check(`bar empty`, vf.vf_bar(0, 100, 10) == `[----------]`)
+check(`pct half`, vf.vf_pct(50, 100) == `50%`)
+check(`pct unknown`, vf.vf_pct(0, 0) == `--%`)
+check(`pct clamp`, vf.vf_pct(200, 100) == `100%`)
+
+// ==================== 5. build_entry ====================
+print(`== build_entry ==`)
+// longname 优先
+var dict e1 = dict_new()
+dict_set(e1, `name`, `app.js`)
+dict_set(e1, `longname`, `-rw-r--r--    1 1000     1000         1234 Aug 27 09:58 app.js`)
+var dict attrs1 = dict_new()
+dict_set(attrs1, `flags`, 1)
+dict_set(attrs1, `size`, 9999)
+dict_set(e1, `attrs`, attrs1)
+var dict b1 = vf.vf_build_entry(e1)
+check(`longname name`, dict_get(b1, `name`) == `app.js`)
+check(`longname is_dir=0`, dict_get(b1, `is_dir`) == 0)
+check(`longname perms`, dict_get(b1, `perms`) == `-rw-r--r--`)
+check(`longname date`, dict_get(b1, `date`) == `Aug 27 09:58`)
+check(`size from attrs`, dict_get(b1, `size`) == 9999)
+
+// 目录 longname
+var dict e2 = dict_new()
+dict_set(e2, `name`, `dist`)
+dict_set(e2, `longname`, `drwxr-xr-x    2 1000     1000         4096 Aug 27 10:12 dist`)
+dict_set(e2, `attrs`, dict_new())
+var dict b2 = vf.vf_build_entry(e2)
+check(`dir is_dir=1`, dict_get(b2, `is_dir`) == 1)
+check(`dir perms`, dict_get(b2, `perms`) == `drwxr-xr-x`)
+
+// attrs 回退（无 longname）
+var dict e3 = dict_new()
+dict_set(e3, `name`, `plain`)
+dict_set(e3, `longname`, ``)
+var dict attrs3 = dict_new()
+dict_set(attrs3, `flags`, 13)
+dict_set(attrs3, `size`, 42)
+dict_set(attrs3, `permissions`, 33188)
+dict_set(e3, `attrs`, attrs3)
+var dict b3 = vf.vf_build_entry(e3)
+check(`fallback size`, dict_get(b3, `size`) == 42)
+check(`fallback perms`, dict_get(b3, `perms`) == `-rw-r--r--`)
+check(`fallback is_dir=0`, dict_get(b3, `is_dir`) == 0)
+
+// attrs 回退目录（permissions 类型位）
+var dict e4 = dict_new()
+dict_set(e4, `name`, `adir`)
+dict_set(e4, `longname`, ``)
+var dict attrs4 = dict_new()
+dict_set(attrs4, `flags`, 4)
+dict_set(attrs4, `permissions`, 16877)
+dict_set(e4, `attrs`, attrs4)
+var dict b4 = vf.vf_build_entry(e4)
+check(`fallback dir is_dir=1`, dict_get(b4, `is_dir`) == 1)
+
+// ==================== 6. 排序 ====================
+print(`== sort ==`)
+check(`less .. first`, vf.vf_entry_less(mk_ent(`..`, 1, 0), mk_ent(`a`, 0, 1)) == 1)
+check(`less not before ..`, vf.vf_entry_less(mk_ent(`a`, 0, 1), mk_ent(`..`, 1, 0)) == 0)
+check(`less dir before file`, vf.vf_entry_less(mk_ent(`zdir`, 1, 0), mk_ent(`afile`, 0, 1)) == 1)
+check(`less file after dir`, vf.vf_entry_less(mk_ent(`afile`, 0, 1), mk_ent(`zdir`, 1, 0)) == 0)
+check(`less alpha`, vf.vf_entry_less(mk_ent(`apple`, 0, 1), mk_ent(`banana`, 0, 1)) == 1)
+check(`less alpha rev`, vf.vf_entry_less(mk_ent(`banana`, 0, 1), mk_ent(`apple`, 0, 1)) == 0)
+
+var list unsorted = list_new()
+list_push(unsorted, mk_ent(`zebra`, 0, 1))
+list_push(unsorted, mk_ent(`dist`, 1, 0))
+list_push(unsorted, mk_ent(`..`, 1, 0))
+list_push(unsorted, mk_ent(`app.js`, 0, 1))
+list_push(unsorted, mk_ent(`bin`, 1, 0))
+var list sorted = vf.vf_sort_entries(unsorted)
+check(`sort[0]=..`, dict_get(list_get(sorted, 0), `name`) == `..`)
+check(`sort[1]=bin`, dict_get(list_get(sorted, 1), `name`) == `bin`)
+check(`sort[2]=dist`, dict_get(list_get(sorted, 2), `name`) == `dist`)
+check(`sort[3]=app.js`, dict_get(list_get(sorted, 3), `name`) == `app.js`)
+check(`sort[4]=zebra`, dict_get(list_get(sorted, 4), `name`) == `zebra`)
+
+// ==================== 7. 滚动窗口 ====================
+print(`== window ==`)
+check(`win total<=rows→0`, vf.vf_window(3, 0, 10, 5) == 0)
+check(`win cursor above`, vf.vf_window(2, 8, 5, 100) == 2)
+check(`win cursor below`, vf.vf_window(10, 0, 5, 100) == 6)
+check(`win clamp tail`, vf.vf_window(99, 0, 5, 100) == 95)
+check(`win stable`, vf.vf_window(3, 2, 5, 100) == 2)
+
+// ==================== 8. 键分类 ====================
+print(`== key class ==`)
+check(`digits`, vf.vf_all_digits(`12`) == 1)
+check(`digits neg`, vf.vf_all_digits(`1a`) == 0)
+check(`digits empty`, vf.vf_all_digits(``) == 0)
+check(`named up`, vf.vf_is_named_key(`up`) == 1)
+check(`named f5`, vf.vf_is_named_key(`f5`) == 1)
+check(`named ctrl+c`, vf.vf_is_named_key(`ctrl+c`) == 1)
+check(`named alt+x`, vf.vf_is_named_key(`alt+x`) == 1)
+check(`named esc`, vf.vf_is_named_key(`esc`) == 1)
+check(`named backspace`, vf.vf_is_named_key(`backspace`) == 1)
+check(`text d`, vf.vf_is_named_key(`d`) == 0)
+check(`text f`, vf.vf_is_named_key(`f`) == 0)
+check(`text 5`, vf.vf_is_named_key(`5`) == 0)
+check(`text space`, vf.vf_is_named_key(` `) == 0)
+check(`text slash`, vf.vf_is_named_key(`/`) == 0)
+
+// ==================== 9. 选择集合 / targets ====================
+print(`== selection ==`)
+vf.vf_ensure()
+var list ents = list_new()
+list_push(ents, mk_ent(`..`, 1, 0))
+list_push(ents, mk_ent(`a.txt`, 0, 10))
+list_push(ents, mk_ent(`b.txt`, 0, 20))
+list_push(ents, mk_ent(`sub`, 1, 0))
+vf.vf_set(`entries`, ents)
+vf.vf_set(`selected`, dict_new())
+vf.vf_set(`cursor`, 1)
+check(`sel count 0`, vf.vf_sel_count() == 0)
+// 无选中 → targets = 光标项
+var list t0 = vf.vf_targets()
+check(`targets cursor`, list_size(t0) == 1 && dict_get(list_get(t0, 0), `name`) == `a.txt`)
+vf.vf_sel_toggle(`b.txt`)
+check(`sel count 1`, vf.vf_sel_count() == 1)
+var list t1 = vf.vf_targets()
+check(`targets selected`, list_size(t1) == 1 && dict_get(list_get(t1, 0), `name`) == `b.txt`)
+vf.vf_sel_toggle(`b.txt`)
+check(`toggle off`, vf.vf_sel_count() == 0)
+vf.vf_sel_all()
+check(`sel all excludes ..`, vf.vf_sel_count() == 3)
+vf.vf_sel_clear()
+check(`sel clear`, vf.vf_sel_count() == 0)
+// 光标在 .. 上且无选中 → targets 空
+vf.vf_set(`cursor`, 0)
+var list t2 = vf.vf_targets()
+check(`targets .. empty`, list_size(t2) == 0)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}
