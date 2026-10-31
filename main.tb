@@ -1,0 +1,119 @@
+// main.tb — myssh 入口模块（M0 骨架）
+//
+// 里程碑进度（docs/00-总览与架构.md §7）：
+//   M0 骨架与地基：本文件 + ssh_wire（RFC 4251 编解码，已完成并单测通过）。
+//   M1+ 传输层/KEX/认证/channel/SFTP/转发/TUI/agent 逐步接入。
+//
+// 当前形态：CLI 解析入口骨架 + ssh_wire 自检。真正的连接装配（config/ssh_conn/tui）
+// 在后续里程碑接入后替换 run() 内的占位分支。
+
+use ssh_wire as w
+
+const string MYSSH_VERSION = `0.1.0-m0`
+
+function print_banner() :
+{
+    print(`myssh ` + MYSSH_VERSION + ` — 纯 Tabby SSH-2 客户端（M0 骨架）`)
+}
+
+function print_usage() :
+{
+    print(`用法：myssh [选项] <user@server | 别名>`)
+    print(``)
+    print(`  --selftest      运行内置自检（ssh_wire RFC 4251 编解码往返）`)
+    print(`  --version       打印版本`)
+    print(`  -h, --help      显示本帮助`)
+    print(``)
+    print(`说明：连接主链路（KEX/认证/channel/SFTP/转发/TUI）在 M1–M7 里程碑逐步接入。`)
+}
+
+// ssh_wire 编解码自检（M0 验收项之一：编解码向量往返）
+function selftest() :
+{
+    var int fail = 0
+
+    // u32 往返
+    var list b = list_new()
+    w.wire_put_u32(b, 0x12345678)
+    var stream enc = list_to_stream(b)
+    if (stream_to_hexstr(enc) != `12345678`) {
+        print(`  FAIL u32 encode`)
+        fail = fail + 1
+    }
+    var list r = w.wire_take_u32(enc, 0)
+    if (list_get(r, 0) != 0x12345678) {
+        print(`  FAIL u32 decode`)
+        fail = fail + 1
+    }
+
+    // string 含 NUL 往返
+    var string payload = `a` + chr(0) + `b`
+    var list bs = list_new()
+    w.wire_put_string(bs, payload)
+    var list rs = w.wire_take_string(list_to_stream(bs), 0)
+    if (stream_to_hexstr(list_get(rs, 0)) != `610062`) {
+        print(`  FAIL string NUL round-trip`)
+        fail = fail + 1
+    }
+
+    // mpint32 高位补零往返
+    var string k = `ff00000000000000000000000000000000000000000000000000000000000001`
+    var list bm = list_new()
+    w.wire_put_mpint32(bm, hexstr_to_stream(k))
+    var list rm = w.wire_take_mpint32(list_to_stream(bm), 0)
+    if (stream_to_hexstr(list_get(rm, 0)) != k) {
+        print(`  FAIL mpint32 round-trip`)
+        fail = fail + 1
+    }
+
+    if (fail == 0) {
+        print(`  ssh_wire 自检通过（u32 / string+NUL / mpint32 往返）`)
+    } else {
+        print(`  ssh_wire 自检失败：` + to_string(fail) + ` 项`)
+    }
+    return fail
+}
+
+function run(argv) :
+{
+    var int n = list_size(argv)
+    if (n == 0) {
+        print_banner()
+        print(``)
+        print_usage()
+        return 0
+    }
+
+    var string a0 = to_string(list_get(argv, 0))
+    if (a0 == `--version`) {
+        print(`myssh ` + MYSSH_VERSION)
+        return 0
+    }
+    if (a0 == `-h` || a0 == `--help`) {
+        print_banner()
+        print_usage()
+        return 0
+    }
+    if (a0 == `--selftest`) {
+        print_banner()
+        print(`运行自检…`)
+        var int f = selftest()
+        if (f == 0) {
+            return 0
+        }
+        return 1
+    }
+
+    // 目标解析占位：user@server 或别名。真正的别名表解析在 config.tb（M2+）接入。
+    print_banner()
+    print(`目标：` + a0)
+    print(`连接主链路尚未接入（M1 传输层起）。当前仅完成 M0：项目骨架 + ssh_wire 编解码。`)
+    print(`提示：myssh --selftest 可验证 ssh_wire；详见 docs/00-总览与架构.md §7 里程碑。`)
+    return 0
+}
+
+var list argv = args()
+var int rc = run(argv)
+if (rc != 0) {
+    process_exit(rc)
+}

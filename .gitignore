@@ -1,3 +1,8 @@
 *.tbc
+.tbc/
+*.t
 *.pyc
 .claude/
+# 测试临时产物（含一次性私钥/known_hosts），勿入库
+testcase/tmp_*
+crash_dump.txt

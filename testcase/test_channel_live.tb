@@ -1,0 +1,124 @@
+// test_channel_live.tb — M2 channel/exec 真实互通验收（连真实 sshd）
+// 运行（项目根目录）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_channel_live.tb <host> <port> <user> <password>
+//
+// 验收（docs/00 §7 M2）：登录后 exec 一条命令取回输出；大输出（10MB）无撕帧（字节数精确、首尾正确）。
+// 流程：KEX 握手 → password 认证 → 开 session channel → exec → 收集 stdout/stderr/exit-status → close。
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_transport as t
+use ssh_auth as a
+use ssh_channel as ch
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+
+var int __pass = 0
+var int __fail = 0
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function cget(k) :
+{
+    return dict_get(t.CONN, k)
+}
+
+print(`== live channel/exec @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）。`)
+    process_exit(2)
+}
+
+try {
+    t.transport_connect(HOST, PORT, 15000)
+} catch (e) {
+    print(`transport_connect 抛错：` + to_string(e))
+}
+if (to_string(cget(`state`)) != `ESTABLISHED`) {
+    print(`  [FAIL] 握手未达 ESTABLISHED：` + to_string(cget(`error_code`)))
+    t.transport_close()
+    process_exit(1)
+}
+
+var dict au = a.auth_run(USER, PASS, a.auth_nokey(), 15000)
+if (dict_get(au, `authenticated`) != 1) {
+    print(`  [FAIL] 认证未成功：` + to_string(dict_get(au, `error_code`)))
+    t.transport_close()
+    process_exit(1)
+}
+print(`  [阶段1] 握手 + password 认证成功`)
+
+// ---- exec 1：小输出，校验取回内容与退出码 ----
+print(`== exec: printf myssh-exec-ok ==`)
+var any id1 = ch.chan_open_session(15000)
+if (type_of(id1) == `notfound`) {
+    print(`  [FAIL] chan_open_session 失败`)
+    t.transport_close()
+    process_exit(1)
+}
+print(`  channel local_id=` + to_string(id1))
+var any rq1 = ch.chan_request_exec(id1, `printf myssh-exec-ok`, 15000)
+check(`exec 请求被接受(SUCCESS)`, type_of(rq1) != `notfound`)
+var dict r1 = ch.chan_collect(id1, 20000)
+var stream so1 = dict_get(r1, `stdout`)
+print(`  stdout=` + to_string(stream_size(so1)) + `B  exit=` + to_string(dict_get(r1, `exit_status`)))
+check(`小输出内容精确`, stream_to_str(so1) == `myssh-exec-ok`)
+check(`小输出退出码=0`, dict_get(r1, `exit_status`) == 0)
+ch.chan_close(id1)
+sleep(200)
+
+// ---- exec 2：10MB 大输出，校验无撕帧（字节数精确 + 首尾字节正确）----
+// 注意：命令串避免使用 `\0`——Tabby 反引号串会把 `\0` 编译成真正的 NUL 字节，
+// 服务端收到含 NUL 的命令会直接断开。这里直接传 /dev/zero 原始 NUL 流（二进制透明），
+// 校验首尾字节均为 0，是更纯粹的 10MB 无撕帧/二进制完整性验证。
+print(`== exec: 10MB 无撕帧 ==`)
+var any id2 = ch.chan_open_session(15000)
+if (type_of(id2) == `notfound`) {
+    print(`  [FAIL] 第二个 chan_open_session 失败`)
+    t.transport_close()
+    process_exit(1)
+}
+var any rq2 = ch.chan_request_exec(id2, `head -c 10000000 /dev/zero`, 20000)
+check(`大输出 exec 请求被接受`, type_of(rq2) != `notfound`)
+var dict r2 = ch.chan_collect(id2, 90000)
+var stream so2 = dict_get(r2, `stdout`)
+var int n2 = stream_size(so2)
+print(`  收到 stdout=` + to_string(n2) + `B  exit=` + to_string(dict_get(r2, `exit_status`)) +
+      `  err=` + to_string(dict_get(r2, `error`)))
+check(`10MB 字节数精确(无撕帧)`, n2 == 10000000)
+if (n2 == 10000000) {
+    check(`首字节=NUL(0)`, stream_get(so2, 0) == 0)
+    check(`尾字节=NUL(0)`, stream_get(so2, 9999999) == 0)
+}
+ch.chan_close(id2)
+
+t.transport_close()
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

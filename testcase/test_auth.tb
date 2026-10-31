@@ -1,0 +1,192 @@
+// test_auth.tb — ssh_auth 纯函数单测 + ssh_crypto 签名/公钥 blob 往返（M2 可测部分）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_auth.tb
+//
+// 覆盖：USERAUTH 报文构造逐字段回解 / FAILURE 解析 / 方法归类 / 被签数据绑定 /
+//       ed25519 与 ecdsa 的 crypto_sign 往返（用内置 verify 校验）+ crypto_pubkey_blob 结构。
+// 网络路径（service_request、none/password/publickey 实际收发）需真实 sshd，属 M2 验收步骤。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_transport as t
+use ssh_auth as a
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 回解 USERAUTH_REQUEST 公共头（msg/user/service/method）→ dict，含 pos（method 之后游标）
+function parse_req_common(payload) :
+{
+    var dict d = dict_new()
+    dict_set(d, `msg`, list_get(payload, 0))
+    var list r1 = w.wire_take_string(payload, 1)
+    dict_set(d, `user`, list_get(r1, 0))
+    var list r2 = w.wire_take_string(payload, list_get(r1, 1))
+    dict_set(d, `service`, list_get(r2, 0))
+    var list r3 = w.wire_take_string(payload, list_get(r2, 1))
+    dict_set(d, `method`, list_get(r3, 0))
+    dict_set(d, `pos`, list_get(r3, 1))
+    return d
+}
+
+// ==================== 1. SERVICE_REQUEST(5) ====================
+print(`== build_service_request ==`)
+var stream sr = a.auth_build_service_request()
+check(`msg=5`, list_get(sr, 0) == 5)
+var list srs = w.wire_take_string(sr, 1)
+check(`service=ssh-userauth`, stream_to_str(list_get(srs, 0)) == `ssh-userauth`)
+
+// ==================== 2. method=none ====================
+print(`== build_none ==`)
+var stream nn = a.auth_build_none(`root`)
+var dict dn = parse_req_common(nn)
+check(`none msg=50`, dict_get(dn, `msg`) == 50)
+check(`none user=root`, stream_to_str(dict_get(dn, `user`)) == `root`)
+check(`none service=ssh-connection`, stream_to_str(dict_get(dn, `service`)) == `ssh-connection`)
+check(`none method=none`, stream_to_str(dict_get(dn, `method`)) == `none`)
+check(`none 无多余字段`, dict_get(dn, `pos`) == stream_size(nn))
+
+// ==================== 3. method=password ====================
+print(`== build_password ==`)
+var stream pw = a.auth_build_password(`root`, `secret`)
+var dict dp = parse_req_common(pw)
+check(`pw method=password`, stream_to_str(dict_get(dp, `method`)) == `password`)
+var list pwbool = w.wire_take_bool(pw, dict_get(dp, `pos`))
+check(`pw 不请求改密(FALSE)`, list_get(pwbool, 0) == 0)
+var list pwstr = w.wire_take_string(pw, list_get(pwbool, 1))
+check(`pw 口令字段`, stream_to_str(list_get(pwstr, 0)) == `secret`)
+check(`pw 无多余字段`, list_get(pwstr, 1) == stream_size(pw))
+
+// ==================== 4. method=publickey 查询（sig_flag=FALSE）====================
+print(`== build_pk_query ==`)
+var stream blob = str_to_stream(`PUBKEYBLOB`)
+var stream q = a.auth_build_pk_query(`root`, `ssh-ed25519`, blob)
+var dict dq = parse_req_common(q)
+check(`query method=publickey`, stream_to_str(dict_get(dq, `method`)) == `publickey`)
+var list qb = w.wire_take_bool(q, dict_get(dq, `pos`))
+check(`query sig_flag=FALSE`, list_get(qb, 0) == 0)
+var list qa = w.wire_take_string(q, list_get(qb, 1))
+check(`query algo=ssh-ed25519`, stream_to_str(list_get(qa, 0)) == `ssh-ed25519`)
+var list qk = w.wire_take_string(q, list_get(qa, 1))
+check(`query blob 回解`, stream_to_str(list_get(qk, 0)) == `PUBKEYBLOB`)
+check(`query 无多余字段`, list_get(qk, 1) == stream_size(q))
+
+// ==================== 5. publickey 签名前缀 + 被签数据 + 完整请求 ====================
+print(`== pk_sign_prefix / sig_msg / full ==`)
+var stream pfx = a.auth_build_pk_sign_prefix(`root`, `ssh-ed25519`, blob)
+var dict dx = parse_req_common(pfx)
+check(`prefix sig_flag=TRUE`, list_get(w.wire_take_bool(pfx, dict_get(dx, `pos`)), 0) == 1)
+// 被签数据 = string(session_id) ‖ prefix
+var stream sid = str_to_stream(`0123456789abcdef0123456789abcdef`)
+var stream sm = a.auth_sig_msg(sid, pfx)
+var list smsid = w.wire_take_string(sm, 0)
+check(`sig_msg 前缀=session_id`, stream_to_str(list_get(smsid, 0)) == `0123456789abcdef0123456789abcdef`)
+check(`sig_msg 尾部=prefix`, stream_size(sm) - list_get(smsid, 1) == stream_size(pfx))
+// 完整请求 = prefix ‖ string(signature)
+var stream sig = str_to_stream(`SIGBYTES`)
+var stream full = a.auth_build_pk_sign_full(pfx, sig)
+check(`full 含 prefix`, stream_size(full) > stream_size(pfx))
+var list fullsig = w.wire_take_string(full, stream_size(pfx))
+check(`full 尾随 signature`, stream_to_str(list_get(fullsig, 0)) == `SIGBYTES`)
+
+// ==================== 6. USERAUTH_FAILURE(51) 解析 ====================
+print(`== parse_failure ==`)
+var list fb = list_new()
+list_push(fb, 51)
+var list ml = list_new()
+list_push(ml, `publickey`)
+list_push(ml, `password`)
+w.wire_put_namelist(fb, ml)
+w.wire_put_bool(fb, false)
+w.wire_put_string(fb, ``)
+var stream fpayload = list_to_stream(fb)
+var dict f = a.auth_parse_failure(fpayload)
+check(`failure 解析成功`, type_of(f) != `notfound`)
+check(`failure methods 数=2`, list_size(dict_get(f, `methods`)) == 2)
+check(`failure partial=0`, dict_get(f, `partial`) == 0)
+check(`failure 含 password`, a.auth_methods_has(dict_get(f, `methods`), `password`))
+check(`failure 含 publickey`, a.auth_methods_has(dict_get(f, `methods`), `publickey`))
+check(`failure 不含 none`, a.auth_methods_has(dict_get(f, `methods`), `none`) == false)
+
+// partial_success=TRUE
+var list pb = list_new()
+list_push(pb, 51)
+w.wire_put_namelist(pb, ml)
+w.wire_put_bool(pb, true)
+w.wire_put_string(pb, ``)
+var dict pf = a.auth_parse_failure(list_to_stream(pb))
+check(`partial=1`, dict_get(pf, `partial`) == 1)
+
+// 截断 → nf
+var list tb = list_new()
+list_push(tb, 51)
+check(`截断 FAILURE → nf`, type_of(a.auth_parse_failure(list_to_stream(tb))) == `notfound`)
+
+// ==================== 7. auth_classify ====================
+print(`== classify ==`)
+var list sb = list_new()
+list_push(sb, 52)
+var dict cs = a.auth_classify(list_to_stream(sb))
+check(`SUCCESS → result=success`, to_string(dict_get(cs, `result`)) == `success`)
+var dict cf = a.auth_classify(fpayload)
+check(`FAILURE → result=failure`, to_string(dict_get(cf, `result`)) == `failure`)
+var list ub = list_new()
+list_push(ub, 53)
+var dict cu = a.auth_classify(list_to_stream(ub))
+check(`其他 → result=unexpected`, to_string(dict_get(cu, `result`)) == `unexpected`)
+
+// ==================== 8. ed25519 签名 / 公钥 blob 往返 ====================
+print(`== ed25519 sign roundtrip ==`)
+var dict ekp = ed25519_keygen()
+var stream epriv = dict_get(ekp, `private`)
+var stream epub = dict_get(ekp, `public`)
+var stream eblob = c.crypto_pubkey_blob(`ssh-ed25519`, epub)
+var dict ehk = w.wire_read_hostkey_blob(eblob)
+check(`ed25519 blob algo`, to_string(dict_get(ehk, `algo`)) == `ssh-ed25519`)
+check(`ed25519 blob pub 回解`, stream_to_str(dict_get(ehk, `pub`)) == stream_to_str(epub))
+var stream emsg = str_to_stream(`sign-this-message-ed25519`)
+var stream esig = c.crypto_sign(`ssh-ed25519`, epriv, emsg)
+var dict esb = w.wire_read_sig_blob(esig)
+check(`ed25519 sig algo`, to_string(dict_get(esb, `algo`)) == `ssh-ed25519`)
+check(`ed25519 sig raw=64B`, stream_size(dict_get(esb, `sig`)) == 64)
+check(`ed25519 verify 通过`, ed25519_verify(epub, emsg, dict_get(esb, `sig`)))
+// 确定性：同钥同消息同签名
+var stream esig2 = c.crypto_sign(`ssh-ed25519`, epriv, emsg)
+check(`ed25519 签名确定性`, stream_to_str(esig) == stream_to_str(esig2))
+
+// ==================== 9. ecdsa-sha2-nistp256 签名 / 公钥 blob 往返 ====================
+print(`== ecdsa sign roundtrip ==`)
+var dict ckp = ec_p256_keygen()
+var stream cpriv = dict_get(ckp, `private`)
+var stream cpub = dict_get(ckp, `public`)
+var stream cblob = c.crypto_pubkey_blob(`ecdsa-sha2-nistp256`, cpub)
+var dict chk = w.wire_read_hostkey_blob(cblob)
+check(`ecdsa blob algo`, to_string(dict_get(chk, `algo`)) == `ecdsa-sha2-nistp256`)
+check(`ecdsa blob curve=nistp256`, to_string(dict_get(chk, `curve`)) == `nistp256`)
+check(`ecdsa blob Q 回解(65B)`, stream_size(dict_get(chk, `q`)) == 65)
+var stream cmsg = str_to_stream(`sign-this-message-ecdsa`)
+var stream csig = c.crypto_sign(`ecdsa-sha2-nistp256`, cpriv, cmsg)
+var dict csb = w.wire_read_sig_blob(csig)
+check(`ecdsa sig algo`, to_string(dict_get(csb, `algo`)) == `ecdsa-sha2-nistp256`)
+check(`ecdsa sig raw=64B(r‖s)`, stream_size(dict_get(csb, `sig`)) == 64)
+check(`ecdsa verify 通过`, ec_p256_verify(cpub, cmsg, dict_get(csb, `sig`)))
+
+// ==================== 10. 未知算法 → notfound ====================
+print(`== unknown algo ==`)
+check(`crypto_sign 未知算法 → nf`, type_of(c.crypto_sign(`ssh-dss`, epriv, emsg)) == `notfound`)
+check(`crypto_pubkey_blob 未知类型 → nf`, type_of(c.crypto_pubkey_blob(`ssh-dss`, epub)) == `notfound`)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

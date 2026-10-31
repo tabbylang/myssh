@@ -1,0 +1,193 @@
+// test_channel.tb — ssh_channel 纯函数 + 派发单测（M2 可测部分）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_channel.tb
+//
+// 覆盖：CHANNEL_* 报文构造逐字段回解 / 发送分片窗口数学 / 终端模式串 / 派发路由
+//       （OPEN_CONFIRMATION 建链、WINDOW_ADJUST 加窗、DATA/EXTENDED_DATA 入队并减 win_in、
+//        EOF/CLOSE 状态迁移、exit-status 请求解析）。
+// 真实 exec/shell 收发需连 sshd，属 M2 验收步骤（test_channel_live.tb）。
+
+use ssh_wire as w
+use ssh_transport as t
+use ssh_channel as ch
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ==================== 1. CHANNEL_OPEN 构造回解 ====================
+print(`== build_open ==`)
+var stream op = ch.chan_build_open(3, `session`, 2097152, 32768)
+check(`open msg=90`, list_get(op, 0) == 90)
+var list o1 = w.wire_take_string(op, 1)
+check(`open type=session`, stream_to_str(list_get(o1, 0)) == `session`)
+var list o2 = w.wire_take_u32(op, list_get(o1, 1))
+check(`open sender=3`, list_get(o2, 0) == 3)
+var list o3 = w.wire_take_u32(op, list_get(o2, 1))
+check(`open window=2MB`, list_get(o3, 0) == 2097152)
+var list o4 = w.wire_take_u32(op, list_get(o3, 1))
+check(`open maxpkt=32KB`, list_get(o4, 0) == 32768)
+
+// ==================== 2. DATA / WINDOW_ADJUST / CLOSE 构造 ====================
+print(`== build data/adjust/close ==`)
+var stream dt = ch.chan_build_data(9, str_to_stream(`payload`))
+check(`data msg=94`, list_get(dt, 0) == 94)
+var list dt1 = w.wire_take_u32(dt, 1)
+check(`data recipient=9`, list_get(dt1, 0) == 9)
+var list dt2 = w.wire_take_string(dt, list_get(dt1, 1))
+check(`data 内容回解`, stream_to_str(list_get(dt2, 0)) == `payload`)
+
+var stream wa = ch.chan_build_window_adjust(9, 4096)
+check(`adjust msg=93`, list_get(wa, 0) == 93)
+var list wa1 = w.wire_take_u32(wa, 1)
+var list wa2 = w.wire_take_u32(wa, list_get(wa1, 1))
+check(`adjust add=4096`, list_get(wa2, 0) == 4096)
+
+check(`eof msg=96`, list_get(ch.chan_build_eof(9), 0) == 96)
+check(`close msg=97`, list_get(ch.chan_build_close(9), 0) == 97)
+
+// ==================== 3. CHANNEL_REQUEST 构造 ====================
+print(`== build requests ==`)
+var stream ex = ch.chan_build_request_exec(9, `ls -l`)
+check(`exec msg=98`, list_get(ex, 0) == 98)
+var list ex1 = w.wire_take_u32(ex, 1)
+check(`exec recipient=9`, list_get(ex1, 0) == 9)
+var list ex2 = w.wire_take_string(ex, list_get(ex1, 1))
+check(`exec reqtype=exec`, stream_to_str(list_get(ex2, 0)) == `exec`)
+var list ex3 = w.wire_take_bool(ex, list_get(ex2, 1))
+check(`exec want_reply=TRUE`, list_get(ex3, 0) == 1)
+var list ex4 = w.wire_take_string(ex, list_get(ex3, 1))
+check(`exec cmd 回解`, stream_to_str(list_get(ex4, 0)) == `ls -l`)
+
+var stream sh = ch.chan_build_request_shell(9)
+var list sh1 = w.wire_take_string(sh, 5)
+check(`shell reqtype=shell`, stream_to_str(list_get(sh1, 0)) == `shell`)
+
+var stream pt = ch.chan_build_request_pty(9, `xterm-256color`, 80, 24, ch.chan_term_modes())
+var list p1 = w.wire_take_u32(pt, 1)
+var list p2 = w.wire_take_string(pt, list_get(p1, 1))
+check(`pty reqtype=pty-req`, stream_to_str(list_get(p2, 0)) == `pty-req`)
+var list p3 = w.wire_take_bool(pt, list_get(p2, 1))
+var list p4 = w.wire_take_string(pt, list_get(p3, 1))
+check(`pty TERM 回解`, stream_to_str(list_get(p4, 0)) == `xterm-256color`)
+var list p5 = w.wire_take_u32(pt, list_get(p4, 1))
+var list p6 = w.wire_take_u32(pt, list_get(p5, 1))
+check(`pty cols=80`, list_get(p5, 0) == 80)
+check(`pty rows=24`, list_get(p6, 0) == 24)
+
+// window-change：want_reply=FALSE
+var stream wc = ch.chan_build_request_window_change(9, 100, 50)
+var list wc1 = w.wire_take_string(wc, 5)
+check(`wc reqtype=window-change`, stream_to_str(list_get(wc1, 0)) == `window-change`)
+var list wc2 = w.wire_take_bool(wc, list_get(wc1, 1))
+check(`wc want_reply=FALSE`, list_get(wc2, 0) == 0)
+
+// ==================== 4. 终端模式串 ====================
+print(`== term_modes ==`)
+var stream modes = ch.chan_term_modes()
+check(`modes 以 TTY_OP_END(0) 结尾`, list_get(modes, stream_size(modes) - 1) == 0)
+check(`modes 首 opcode=VINTR(1)`, list_get(modes, 0) == 1)
+// 11 个 (opcode+u32) = 11*5 = 55，加 END = 56
+check(`modes 长度=56`, stream_size(modes) == 56)
+
+// ==================== 5. 发送分片窗口数学 ====================
+print(`== frag_size ==`)
+check(`frag 取剩余最小`, ch.chan_frag_size(100, 2097152, 32768) == 100)
+check(`frag 受 win_out 限`, ch.chan_frag_size(100000, 500, 32768) == 500)
+check(`frag 受 maxpkt 限`, ch.chan_frag_size(100000, 2097152, 8000) == 8000)
+check(`frag 受 32KB 上限`, ch.chan_frag_size(100000, 2097152, 100000) == 32768)
+
+// ==================== 6. 派发路由 ====================
+print(`== dispatch ==`)
+var int id = ch.chan_alloc(`session`)
+// OPEN_CONFIRMATION：recipient=id, sender=77, window=1000, maxpkt=500
+var stream conf = ch.chan_build_open_confirmation(0, 0, 0, 0)  // 占位，下面手工构造带 id
+var list cb = list_new()
+list_push(cb, 91)
+w.wire_put_u32(cb, id)
+w.wire_put_u32(cb, 77)
+w.wire_put_u32(cb, 1000)
+w.wire_put_u32(cb, 500)
+ch.chan_dispatch(list_to_stream(cb))
+var dict c0 = ch.chan_get(id)
+check(`conf state=open`, to_string(dict_get(c0, `state`)) == `open`)
+check(`conf remote=77`, dict_get(c0, `remote`) == 77)
+check(`conf win_out=1000`, dict_get(c0, `win_out`) == 1000)
+check(`conf win_out_max=500`, dict_get(c0, `win_out_max`) == 500)
+check(`conf 入队 open_confirmation`, list_size(dict_get(c0, `rxq`)) == 1)
+
+// WINDOW_ADJUST：+200
+var list ab = list_new()
+list_push(ab, 93)
+w.wire_put_u32(ab, id)
+w.wire_put_u32(ab, 200)
+ch.chan_dispatch(list_to_stream(ab))
+check(`adjust 后 win_out=1200`, dict_get(ch.chan_get(id), `win_out`) == 1200)
+
+// DATA：win_in 减、事件入队
+var int win_before = dict_get(ch.chan_get(id), `win_in`)
+var list db = list_new()
+list_push(db, 94)
+w.wire_put_u32(db, id)
+w.wire_put_string(db, str_to_stream(`hello`))
+ch.chan_dispatch(list_to_stream(db))
+var dict c1 = ch.chan_get(id)
+check(`data 后 win_in 减 5`, dict_get(c1, `win_in`) == win_before - 5)
+var list q1 = dict_get(c1, `rxq`)
+var dict ev1 = list_get(q1, list_size(q1) - 1)
+check(`data 事件 kind`, to_string(dict_get(ev1, `kind`)) == `data`)
+check(`data 事件内容`, stream_to_str(dict_get(ev1, `data`)) == `hello`)
+
+// EXTENDED_DATA(stderr)
+var list xb = list_new()
+list_push(xb, 95)
+w.wire_put_u32(xb, id)
+w.wire_put_u32(xb, 1)
+w.wire_put_string(xb, str_to_stream(`err`))
+ch.chan_dispatch(list_to_stream(xb))
+var list q2 = dict_get(ch.chan_get(id), `rxq`)
+var dict ev2 = list_get(q2, list_size(q2) - 1)
+check(`stderr 事件 kind`, to_string(dict_get(ev2, `kind`)) == `stderr`)
+
+// REQUEST exit-status
+var list qb = list_new()
+list_push(qb, 98)
+w.wire_put_u32(qb, id)
+w.wire_put_string(qb, `exit-status`)
+w.wire_put_bool(qb, false)
+w.wire_put_u32(qb, 42)
+ch.chan_dispatch(list_to_stream(qb))
+var list q3 = dict_get(ch.chan_get(id), `rxq`)
+var dict ev3 = list_get(q3, list_size(q3) - 1)
+check(`exit_status 事件 kind`, to_string(dict_get(ev3, `kind`)) == `exit_status`)
+check(`exit_status code=42`, dict_get(ev3, `code`) == 42)
+
+// EOF / CLOSE 状态迁移
+var list eb = list_new()
+list_push(eb, 96)
+w.wire_put_u32(eb, id)
+ch.chan_dispatch(list_to_stream(eb))
+check(`EOF 后 state=eof`, to_string(dict_get(ch.chan_get(id), `state`)) == `eof`)
+var list clb = list_new()
+list_push(clb, 97)
+w.wire_put_u32(clb, id)
+ch.chan_dispatch(list_to_stream(clb))
+check(`CLOSE 后 state=closed`, to_string(dict_get(ch.chan_get(id), `state`)) == `closed`)
+
+// chan_next_event 按序弹出（前面 dispatch 累积的事件）
+var dict e_first = ch.chan_next_event(id, 100)
+check(`next_event 首个=open_confirmation`, to_string(dict_get(e_first, `kind`)) == `open_confirmation`)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

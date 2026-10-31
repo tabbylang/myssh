@@ -1,0 +1,94 @@
+// test_auth_live.tb — M2 用户认证真实互通验收（连真实 sshd，password 认证）
+// 运行（项目根目录）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_auth_live.tb <host> <port> <user> <password>
+//
+// 验证目标：完整 KEX 握手 → SERVICE_REQUEST(ssh-userauth)/ACCEPT → none 探测拿到方法列表 →
+//   password 认证 → USERAUTH_SUCCESS(52)。即「真实登录成功」，校验 USERAUTH 全链路与 OpenSSH 互通。
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_transport as t
+use ssh_auth as a
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+
+function cget(k) :
+{
+    return dict_get(t.CONN, k)
+}
+
+// 将 name-list 渲染为逗号串（to_string 不能直接转 list）
+function render_list(lst) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lst)) {
+        if (i > 0) {
+            s = s + `,`
+        }
+        s = s + to_string(list_get(lst, i))
+        i = i + 1
+    }
+    return s
+}
+
+print(`== live auth @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）；用法见文件头。`)
+    process_exit(2)
+}
+
+try {
+    t.transport_connect(HOST, PORT, 15000)
+} catch (e) {
+    print(`transport_connect 抛错：` + to_string(e))
+}
+
+print(`  state       = ` + to_string(cget(`state`)))
+print(`  v_s         = ` + to_string(cget(`v_s`)))
+print(`  cipher      = ` + to_string(cget(`cipher_c2s`)))
+
+if (to_string(cget(`state`)) != `ESTABLISHED`) {
+    print(`  [FAIL] 握手未达 ESTABLISHED：error=` + to_string(cget(`error_code`)) +
+          ` ` + to_string(cget(`error_msg`)))
+    t.transport_close()
+    process_exit(1)
+}
+
+print(`  [阶段1] KEX 握手成功`)
+
+// 阶段2：完整 USERAUTH（service_request → none 探测 → password）
+var dict res = a.auth_run(USER, PASS, a.auth_nokey(), 15000)
+print(`  authenticated = ` + to_string(dict_get(res, `authenticated`)))
+print(`  tries         = ` + to_string(dict_get(res, `tries`)))
+print(`  methods       = ` + render_list(dict_get(res, `methods`)))
+print(`  error_code    = ` + to_string(dict_get(res, `error_code`)))
+
+if (dict_get(res, `authenticated`) == 1) {
+    print(`  [OK] USERAUTH_SUCCESS：password 认证与真实 sshd 完全互通（已登录）`)
+} else {
+    print(`  [FAIL] 认证未成功，见上方 error_code / methods`)
+}
+
+t.transport_close()
+print(`== done ==`)
+if (dict_get(res, `authenticated`) != 1) {
+    process_exit(1)
+}

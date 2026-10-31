@@ -1,0 +1,623 @@
+// ssh_channel.tb — L1 channel 多路复用与窗口背压（RFC 4254）
+//
+// 设计依据 docs/01-SSH协议层设计.md §10。依赖：ssh_wire（编解码）、ssh_transport（收发）。
+// 认证成功后，本模块成为 transport rxq 的消费方：chan_dispatch 把 CHANNEL_*(90-100) 路由到
+// 各 channel 的事件队列（rxq），上层按序消费（exec 收集 / shell 透传 / SFTP 派发）。
+//
+// 窗口模型（RFC 4254 §5.2）：
+//   发送向 win_out = 对端授予我方的剩余窗口；每发一片 DATA 减，收 WINDOW_ADJUST 加；为 0 返回
+//   `blocked`（不自旋）。接收向 win_in = 我方授予对端的剩余窗口（开 channel 时提议 2MB）；收 DATA
+//   减，应用消费后 chan_consumed 累计到 1MB 再一次性 WINDOW_ADJUST 回补（消费驱动天然流控）。
+//
+// CHAN 仅由应用线程访问（chan_dispatch 与 chan_next_event 同线程），无需额外互斥；读泵只写
+// transport 的 CONN.rxq（已由 MX_RX 保护）。
+//
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块跨行、无 [] 下标、
+// 注释仅 //、notfound 经 type_of 判定、无三元）。
+
+use ssh_wire as w
+use ssh_transport as t
+
+// ==================== 消息号常量（RFC 4254）====================
+
+var int SSH_MSG_CHANNEL_OPEN              = 90
+var int SSH_MSG_CHANNEL_OPEN_CONFIRMATION = 91
+var int SSH_MSG_CHANNEL_OPEN_FAILURE      = 92
+var int SSH_MSG_CHANNEL_WINDOW_ADJUST     = 93
+var int SSH_MSG_CHANNEL_DATA              = 94
+var int SSH_MSG_CHANNEL_EXTENDED_DATA     = 95
+var int SSH_MSG_CHANNEL_EOF               = 96
+var int SSH_MSG_CHANNEL_CLOSE             = 97
+var int SSH_MSG_CHANNEL_REQUEST           = 98
+var int SSH_MSG_CHANNEL_SUCCESS           = 99
+var int SSH_MSG_CHANNEL_FAILURE           = 100
+
+var int CHAN_WINDOW        = 2097152   // 我方开 channel 提议的初始窗口（2MB）
+var int CHAN_MAXPKT        = 32768    // 我方提议的单包上限（32KB）
+var int CHAN_ADJUST_THRESH = 1048576   // 累计消费 1MB 再回补窗口
+var int CHAN_SEND_CAP      = 32768    // 单片发送上限
+
+var dict CHAN = dict_new()            // to_string(local_id) → channel dict
+var int NEXT_CHAN = 0
+var dict __CHAN_NF_SRC = dict_new()   // notfound 哨兵来源
+
+function chan_nf() :
+{
+    return dict_get(__CHAN_NF_SRC, `__chan_missing__`)
+}
+
+function chan_get(id) :
+{
+    return dict_get(CHAN, to_string(id))
+}
+
+function chan_put(id, ch) :
+{
+    dict_set(CHAN, to_string(id), ch)
+    return 0
+}
+
+// ==================== 报文构造（纯函数，可单测）====================
+
+// CHANNEL_OPEN(90)：string type, u32 sender(我方号), u32 initial_window, u32 max_packet
+function chan_build_open(local_id, type, window, maxpkt) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_OPEN)
+    w.wire_put_string(buf, type)
+    w.wire_put_u32(buf, local_id)
+    w.wire_put_u32(buf, window)
+    w.wire_put_u32(buf, maxpkt)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_OPEN_CONFIRMATION(91)：u32 recipient(对端号), u32 sender(我方号), u32 window, u32 maxpkt
+function chan_build_open_confirmation(remote_id, local_id, window, maxpkt) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_u32(buf, local_id)
+    w.wire_put_u32(buf, window)
+    w.wire_put_u32(buf, maxpkt)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_WINDOW_ADJUST(93)：u32 recipient(对端号), u32 add
+function chan_build_window_adjust(remote_id, add) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_WINDOW_ADJUST)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_u32(buf, add)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_DATA(94)：u32 recipient(对端号), string data
+function chan_build_data(remote_id, data) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_DATA)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_string(buf, data)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_EXTENDED_DATA(95)：u32 recipient, u32 data_type_code, string data
+function chan_build_extended_data(remote_id, code, data) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_EXTENDED_DATA)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_u32(buf, code)
+    w.wire_put_string(buf, data)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_EOF(96) / CHANNEL_CLOSE(97)：u32 recipient(对端号)
+function chan_build_eof(remote_id) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_EOF)
+    w.wire_put_u32(buf, remote_id)
+    return list_to_stream(buf)
+}
+
+function chan_build_close(remote_id) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_CLOSE)
+    w.wire_put_u32(buf, remote_id)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_REQUEST(98) 公共头：u32 recipient, string type, bool want_reply
+function chan_build_request_head(remote_id, reqtype, want_reply) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_REQUEST)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_string(buf, reqtype)
+    w.wire_put_bool(buf, want_reply)
+    return buf
+}
+
+// exec：CHANNEL_REQUEST `exec` + string cmd（want_reply=TRUE）
+function chan_build_request_exec(remote_id, cmd) :
+{
+    var list buf = chan_build_request_head(remote_id, `exec`, true)
+    w.wire_put_string(buf, cmd)
+    return list_to_stream(buf)
+}
+
+// shell：CHANNEL_REQUEST `shell`（want_reply=TRUE，无附加字段）
+function chan_build_request_shell(remote_id) :
+{
+    var list buf = chan_build_request_head(remote_id, `shell`, true)
+    return list_to_stream(buf)
+}
+
+// subsystem：CHANNEL_REQUEST `subsystem` + string name（SFTP 用）
+function chan_build_request_subsystem(remote_id, name) :
+{
+    var list buf = chan_build_request_head(remote_id, `subsystem`, true)
+    w.wire_put_string(buf, name)
+    return list_to_stream(buf)
+}
+
+// pty-req：CHANNEL_REQUEST `pty-req` + string TERM + u32 cols,rows,xpix,ypix + string modes
+function chan_build_request_pty(remote_id, term, cols, rows, modes) :
+{
+    var list buf = chan_build_request_head(remote_id, `pty-req`, true)
+    w.wire_put_string(buf, term)
+    w.wire_put_u32(buf, cols)
+    w.wire_put_u32(buf, rows)
+    w.wire_put_u32(buf, 0)
+    w.wire_put_u32(buf, 0)
+    w.wire_put_string(buf, modes)
+    return list_to_stream(buf)
+}
+
+// window-change：want_reply=FALSE + u32 cols,rows,xpix,ypix
+function chan_build_request_window_change(remote_id, cols, rows) :
+{
+    var list buf = chan_build_request_head(remote_id, `window-change`, false)
+    w.wire_put_u32(buf, cols)
+    w.wire_put_u32(buf, rows)
+    w.wire_put_u32(buf, 0)
+    w.wire_put_u32(buf, 0)
+    return list_to_stream(buf)
+}
+
+// signal：CHANNEL_REQUEST `signal` + string name（无 SIG 前缀）
+function chan_build_request_signal(remote_id, name) :
+{
+    var list buf = chan_build_request_head(remote_id, `signal`, false)
+    w.wire_put_string(buf, name)
+    return list_to_stream(buf)
+}
+
+// 终端模式子集（docs/01 §10.3）：byte opcode + u32 value 序列，TTY_OP_END(0) 结尾
+function chan_put_mode(buf, opcode, value) :
+{
+    list_push(buf, opcode)
+    w.wire_put_u32(buf, value)
+    return 0
+}
+
+function chan_term_modes() :
+{
+    var list buf = list_new()
+    chan_put_mode(buf, 1, 3)      // VINTR = ^C
+    chan_put_mode(buf, 3, 127)    // VERASE = ^?
+    chan_put_mode(buf, 4, 21)     // VKILL = ^U
+    chan_put_mode(buf, 5, 4)      // VEOF = ^D
+    chan_put_mode(buf, 10, 26)    // VSUSP = ^Z
+    chan_put_mode(buf, 50, 1)     // ISIG
+    chan_put_mode(buf, 51, 1)     // ICANON
+    chan_put_mode(buf, 53, 1)     // ECHO
+    chan_put_mode(buf, 59, 1)     // IEXTEN
+    chan_put_mode(buf, 70, 1)     // OPOST
+    chan_put_mode(buf, 72, 1)     // ONLCR
+    list_push(buf, 0)             // TTY_OP_END
+    return list_to_stream(buf)
+}
+
+// 发送分片大小 = min(剩余, win_out, win_out_max, 32KB)（纯函数，可单测）
+function chan_frag_size(remaining, win_out, win_out_max) :
+{
+    var int n = remaining
+    if (win_out < n) {
+        n = win_out
+    }
+    if (win_out_max < n) {
+        n = win_out_max
+    }
+    if (CHAN_SEND_CAP < n) {
+        n = CHAN_SEND_CAP
+    }
+    return n
+}
+
+// ==================== channel 表与事件队列 ====================
+
+function chan_alloc(type) :
+{
+    var int id = NEXT_CHAN
+    NEXT_CHAN = NEXT_CHAN + 1
+    var dict ch = dict_new()
+    dict_set(ch, `type`, type)
+    dict_set(ch, `remote`, -1)
+    dict_set(ch, `state`, `opening`)
+    dict_set(ch, `win_out`, 0)
+    dict_set(ch, `win_out_max`, CHAN_MAXPKT)
+    dict_set(ch, `win_in`, CHAN_WINDOW)
+    dict_set(ch, `consumed_acc`, 0)
+    dict_set(ch, `rxq`, list_new())
+    dict_set(ch, `meta`, dict_new())
+    chan_put(id, ch)
+    return id
+}
+
+// 推一个事件 dict 到 channel 的 rxq
+function chan_push(id, ev) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    list_push(dict_get(chv, `rxq`), ev)
+    return 0
+}
+
+function chan_mk_event(kind) :
+{
+    var dict e = dict_new()
+    dict_set(e, `kind`, kind)
+    return e
+}
+
+// ==================== 派发（消费 transport rxq）====================
+
+// 派发一条 CHANNEL_* 消息到对应 channel 的事件队列；非 channel 消息忽略
+function chan_dispatch(payload) :
+{
+    var int msg = list_get(payload, 0)
+    if (msg == SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
+        var list r1 = w.wire_take_u32(payload, 1)
+        var int local = list_get(r1, 0)
+        var list r2 = w.wire_take_u32(payload, list_get(r1, 1))
+        var list r3 = w.wire_take_u32(payload, list_get(r2, 1))
+        var list r4 = w.wire_take_u32(payload, list_get(r3, 1))
+        var any chv = chan_get(local)
+        if (type_of(chv) != `notfound`) {
+            dict_set(chv, `remote`, list_get(r2, 0))
+            dict_set(chv, `state`, `open`)
+            dict_set(chv, `win_out`, list_get(r3, 0))
+            dict_set(chv, `win_out_max`, list_get(r4, 0))
+            chan_push(local, chan_mk_event(`open_confirmation`))
+        }
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_OPEN_FAILURE) {
+        var list f1 = w.wire_take_u32(payload, 1)
+        var int flocal = list_get(f1, 0)
+        var list f2 = w.wire_take_u32(payload, list_get(f1, 1))
+        var list f3 = w.wire_take_string(payload, list_get(f2, 1))
+        var any fch = chan_get(flocal)
+        if (type_of(fch) != `notfound`) {
+            dict_set(fch, `state`, `closed`)
+        }
+        var dict fe = chan_mk_event(`open_failure`)
+        dict_set(fe, `reason`, list_get(f2, 0))
+        dict_set(fe, `desc`, list_get(f3, 0))
+        chan_push(flocal, fe)
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_WINDOW_ADJUST) {
+        var list a1 = w.wire_take_u32(payload, 1)
+        var int alocal = list_get(a1, 0)
+        var list a2 = w.wire_take_u32(payload, list_get(a1, 1))
+        var any ach = chan_get(alocal)
+        if (type_of(ach) != `notfound`) {
+            dict_set(ach, `win_out`, dict_get(ach, `win_out`) + list_get(a2, 0))
+        }
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_DATA) {
+        var list d1 = w.wire_take_u32(payload, 1)
+        var int dlocal = list_get(d1, 0)
+        var list d2 = w.wire_take_string(payload, list_get(d1, 1))
+        var any dch = chan_get(dlocal)
+        if (type_of(dch) != `notfound`) {
+            var stream dd = list_get(d2, 0)
+            dict_set(dch, `win_in`, dict_get(dch, `win_in`) - stream_size(dd))
+            var dict de = chan_mk_event(`data`)
+            dict_set(de, `data`, dd)
+            chan_push(dlocal, de)
+        }
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_EXTENDED_DATA) {
+        var list x1 = w.wire_take_u32(payload, 1)
+        var int xlocal = list_get(x1, 0)
+        var list x2 = w.wire_take_u32(payload, list_get(x1, 1))
+        var list x3 = w.wire_take_string(payload, list_get(x2, 1))
+        var any xch = chan_get(xlocal)
+        if (type_of(xch) != `notfound`) {
+            var stream xd = list_get(x3, 0)
+            dict_set(xch, `win_in`, dict_get(xch, `win_in`) - stream_size(xd))
+            var dict xe = chan_mk_event(`stderr`)
+            dict_set(xe, `data`, xd)
+            dict_set(xe, `code`, list_get(x2, 0))
+            chan_push(xlocal, xe)
+        }
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_EOF) {
+        var list e1 = w.wire_take_u32(payload, 1)
+        var int elocal = list_get(e1, 0)
+        var any ech = chan_get(elocal)
+        if (type_of(ech) != `notfound`) {
+            dict_set(ech, `state`, `eof`)
+        }
+        chan_push(elocal, chan_mk_event(`eof`))
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_CLOSE) {
+        var list c1 = w.wire_take_u32(payload, 1)
+        var int clocal = list_get(c1, 0)
+        var any cch = chan_get(clocal)
+        if (type_of(cch) != `notfound`) {
+            dict_set(cch, `state`, `closed`)
+        }
+        chan_push(clocal, chan_mk_event(`close`))
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_REQUEST) {
+        var list q1 = w.wire_take_u32(payload, 1)
+        var int qlocal = list_get(q1, 0)
+        var list q2 = w.wire_take_string(payload, list_get(q1, 1))
+        var string rt = stream_to_str(list_get(q2, 0))
+        var int qpos = list_get(q2, 1)
+        // want_reply 之后按 request 类型解析（S→C 常见为 exit-status / exit-signal）
+        var list q3 = w.wire_take_bool(payload, qpos)
+        var int afterwr = list_get(q3, 1)
+        if (rt == `exit-status`) {
+            var list qs = w.wire_take_u32(payload, afterwr)
+            var dict qe = chan_mk_event(`exit_status`)
+            dict_set(qe, `code`, list_get(qs, 0))
+            chan_push(qlocal, qe)
+            return 0
+        }
+        if (rt == `exit-signal`) {
+            var list qg = w.wire_take_string(payload, afterwr)
+            var dict qse = chan_mk_event(`exit_signal`)
+            dict_set(qse, `name`, list_get(qg, 0))
+            chan_push(qlocal, qse)
+            return 0
+        }
+        var dict qu = chan_mk_event(`request`)
+        dict_set(qu, `reqtype`, rt)
+        chan_push(qlocal, qu)
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_SUCCESS) {
+        var list s1 = w.wire_take_u32(payload, 1)
+        chan_push(list_get(s1, 0), chan_mk_event(`req_success`))
+        return 0
+    }
+    if (msg == SSH_MSG_CHANNEL_FAILURE) {
+        var list g1 = w.wire_take_u32(payload, 1)
+        chan_push(list_get(g1, 0), chan_mk_event(`req_failure`))
+        return 0
+    }
+    // 非 channel 消息（GLOBAL_REQUEST 等）：M2 忽略
+    return 0
+}
+
+// 取 channel 的下一个事件（按序）；队列空则泵 transport 直至超时 → nf
+function chan_next_event(id, timeout_ms) :
+{
+    var int waited = 0
+    while (waited < timeout_ms) {
+        var any chv = chan_get(id)
+        if (type_of(chv) == `notfound`) {
+            return chan_nf()
+        }
+        var list q = dict_get(chv, `rxq`)
+        if (list_size(q) > 0) {
+            var any e = list_get(q, 0)
+            dict_set(chv, `rxq`, list_slice(q, 1, list_size(q) - 1))
+            return e
+        }
+        if (dict_get(t.CONN, `alive`) == 0) {
+            return chan_nf()
+        }
+        var any m = t.transport_recv_msg(50)
+        if (type_of(m) != `notfound`) {
+            chan_dispatch(m)
+        }
+        waited = waited + 50
+    }
+    return chan_nf()
+}
+
+// ==================== 高层操作 ====================
+
+// 开 session channel：发 OPEN，等 OPEN_CONFIRMATION → local_id | nf
+function chan_open_session(timeout_ms) :
+{
+    var int local = chan_alloc(`session`)
+    var int rc = t.transport_send_packet(chan_build_open(local, `session`, CHAN_WINDOW, CHAN_MAXPKT))
+    if (rc < 0) {
+        return chan_nf()
+    }
+    var any e = chan_next_event(local, timeout_ms)
+    if (type_of(e) == `notfound`) {
+        return chan_nf()
+    }
+    if (to_string(dict_get(e, `kind`)) != `open_confirmation`) {
+        return chan_nf()
+    }
+    return local
+}
+
+// 发一个 want_reply=TRUE 的 channel 请求并等 SUCCESS(99) → 0 | nf
+function chan_request_await(id, req_payload, timeout_ms) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    var int rc = t.transport_send_packet(req_payload)
+    if (rc < 0) {
+        return chan_nf()
+    }
+    var any e = chan_next_event(id, timeout_ms)
+    if (type_of(e) == `notfound`) {
+        return chan_nf()
+    }
+    if (to_string(dict_get(e, `kind`)) != `req_success`) {
+        return chan_nf()
+    }
+    return 0
+}
+
+function chan_request_exec(id, cmd, timeout_ms) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    return chan_request_await(id, chan_build_request_exec(dict_get(chv, `remote`), cmd), timeout_ms)
+}
+
+function chan_request_shell(id, timeout_ms) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    return chan_request_await(id, chan_build_request_shell(dict_get(chv, `remote`)), timeout_ms)
+}
+
+function chan_request_subsystem(id, name, timeout_ms) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    return chan_request_await(id, chan_build_request_subsystem(dict_get(chv, `remote`), name), timeout_ms)
+}
+
+function chan_request_pty(id, term, cols, rows, timeout_ms) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    var stream modes = chan_term_modes()
+    var stream req = chan_build_request_pty(dict_get(chv, `remote`), term, cols, rows, modes)
+    return chan_request_await(id, req, timeout_ms)
+}
+
+// 发送数据（窗口分片）→ 已发字节数 | `blocked`（对端窗口耗尽）| nf（传输错误）
+function chan_send_data(id, data) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    var int remote = dict_get(chv, `remote`)
+    var int total = stream_size(data)
+    var int off = 0
+    while (off < total) {
+        var int win = dict_get(chv, `win_out`)
+        if (win <= 0) {
+            return `blocked`
+        }
+        var int n = chan_frag_size(total - off, win, dict_get(chv, `win_out_max`))
+        var int rc = t.transport_send_packet(chan_build_data(remote, stream_slice(data, off, n)))
+        if (rc < 0) {
+            return chan_nf()
+        }
+        dict_set(chv, `win_out`, win - n)
+        off = off + n
+    }
+    return total
+}
+
+// 应用消费 nbytes 后回报；累计到阈值再一次性 WINDOW_ADJUST 回补窗口
+function chan_consumed(id, nbytes) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var int acc = dict_get(chv, `consumed_acc`) + nbytes
+    dict_set(chv, `consumed_acc`, acc)
+    if (acc >= CHAN_ADJUST_THRESH) {
+        var int remote = dict_get(chv, `remote`)
+        t.transport_send_packet(chan_build_window_adjust(remote, acc))
+        dict_set(chv, `win_in`, dict_get(chv, `win_in`) + acc)
+        dict_set(chv, `consumed_acc`, 0)
+    }
+    return 0
+}
+
+// exec 收集：泵事件直至 CLOSE（或超时），按序拼 stdout/stderr，记 exit-status
+//   → dict {stdout, stderr, exit_status[, error]}
+function chan_collect(id, timeout_ms) :
+{
+    var dict out = dict_new()
+    var stream so = stream_new()
+    var stream se = stream_new()
+    var int exit = -1
+    var int done = 0
+    while (done == 0) {
+        var any e = chan_next_event(id, timeout_ms)
+        if (type_of(e) == `notfound`) {
+            dict_set(out, `error`, `timeout`)
+            done = 1
+        }
+        if (type_of(e) != `notfound`) {
+            var string kind = to_string(dict_get(e, `kind`))
+            if (kind == `data`) {
+                var stream dd = dict_get(e, `data`)
+                list_extend(so, dd)
+                chan_consumed(id, stream_size(dd))
+            }
+            if (kind == `stderr`) {
+                var stream xd = dict_get(e, `data`)
+                list_extend(se, xd)
+                chan_consumed(id, stream_size(xd))
+            }
+            if (kind == `exit_status`) {
+                exit = dict_get(e, `code`)
+            }
+            if (kind == `close`) {
+                done = 1
+            }
+        }
+    }
+    dict_set(out, `stdout`, so)
+    dict_set(out, `stderr`, se)
+    dict_set(out, `exit_status`, exit)
+    return out
+}
+
+// 关闭 channel（发 CLOSE，置 closed）
+function chan_close(id) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var int remote = dict_get(chv, `remote`)
+    if (remote >= 0) {
+        t.transport_send_packet(chan_build_close(remote))
+    }
+    dict_set(chv, `state`, `closed`)
+    return 0
+}

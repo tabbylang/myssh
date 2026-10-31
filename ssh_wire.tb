@@ -1,0 +1,458 @@
+// ssh_wire.tb — RFC 4251 wire 编解码（L1，零依赖）
+//
+// 全项目唯一的字节级编解码出入口，保证 wire 语义单点正确。
+// 写入方向：wire_put_* 追加到 buf（list，元素 int 0-255）。
+// 读取方向：wire_take_* 从 data（list 或 stream）的 pos 处「不拷贝推进」读取，
+//           返回 [value, new_pos]；越界/长度字段超出剩余字节 → [notfound, pos]。
+//
+// 设计依据：docs/01-SSH协议层设计.md §2。代码遵守 Tabby 真实语法
+// （反引号字符串、var 声明、function f(a, b) : { ... }、无三元、注释仅 //、块跨行）。
+
+// notfound 哨兵来源：dict_get 未命中返回 notfound（只能经 any 流转）。
+var dict __WIRE_NF_SRC = dict_new()
+
+function __wire_nf() :
+{
+    return dict_get(__WIRE_NF_SRC, `__wire_missing__`)
+}
+
+// data（list 或 stream）的字节长度。list_size 对二者皆成立（collections.md）。
+function __wire_len(data) :
+{
+    return list_size(data)
+}
+
+// 从 data 的 start 处取 len 个字节为 stream。stream 走 stream_slice（C 级零循环）；
+// list 走 list_slice + list_to_stream。
+function __wire_slice_stream(data, start, len) :
+{
+    if (type_of(data) == `stream`) {
+        return stream_slice(data, start, len)
+    }
+    return list_to_stream(list_slice(data, start, len))
+}
+
+// ==================== 写入方向 ====================
+
+// 4 字节 big-endian（v 视为无符号 32 位；高位丢弃）
+function wire_put_u32(buf, v) :
+{
+    list_push(buf, bit_and(bit_shr(v, 24), 255))
+    list_push(buf, bit_and(bit_shr(v, 16), 255))
+    list_push(buf, bit_and(bit_shr(v, 8), 255))
+    list_push(buf, bit_and(v, 255))
+    return 0
+}
+
+// 8 字节 big-endian（bit_shl/bit_or 组装；list_read_be32 只有 be32）
+function wire_put_u64(buf, v) :
+{
+    list_push(buf, bit_and(bit_shr(v, 56), 255))
+    list_push(buf, bit_and(bit_shr(v, 48), 255))
+    list_push(buf, bit_and(bit_shr(v, 40), 255))
+    list_push(buf, bit_and(bit_shr(v, 32), 255))
+    list_push(buf, bit_and(bit_shr(v, 24), 255))
+    list_push(buf, bit_and(bit_shr(v, 16), 255))
+    list_push(buf, bit_and(bit_shr(v, 8), 255))
+    list_push(buf, bit_and(v, 255))
+    return 0
+}
+
+// 1 字节 0/1
+function wire_put_bool(buf, v) :
+{
+    if (to_bool(v)) {
+        list_push(buf, 1)
+    } else {
+        list_push(buf, 0)
+    }
+    return 0
+}
+
+// string：u32(byte_len) + 字节；s 接受 string/stream/list（byte list）
+function wire_put_string(buf, s) :
+{
+    var int n = 0
+    var string t = type_of(s)
+    if (t == `string`) {
+        n = str_byte_len(s)
+    } else {
+        n = list_size(s)
+    }
+    wire_put_u32(buf, n)
+    list_extend(buf, s)
+    return 0
+}
+
+// 32 字节定长 mpint（RFC 4251 §5.2 正值）：剥离前导零；最高位为 1 时前置 0x00。
+// b32 接受 stream/string/list（非热路径，逐字节可接受，输入恒 32B 量级）。
+function wire_put_mpint32(buf, b32) :
+{
+    var int n = list_size(b32)
+    var int start = 0
+    while (start < n && list_get(b32, start) == 0) {
+        start = start + 1
+    }
+    var int lead = 0
+    if (start < n) {
+        if (bit_and(list_get(b32, start), 128) != 0) {
+            lead = 1
+        }
+    }
+    wire_put_u32(buf, n - start + lead)
+    if (lead == 1) {
+        list_push(buf, 0)
+    }
+    list_extend(buf, __wire_slice_stream(b32, start, n - start))
+    return 0
+}
+
+// list[string] → 逗号连接的 string 再 put_string（非热路径，仅协商/KEX 用）
+function wire_put_namelist(buf, items) :
+{
+    var string joined = ``
+    var int i = 0
+    var int n = list_size(items)
+    while (i < n) {
+        if (i > 0) {
+            joined = joined + `,`
+        }
+        joined = joined + to_string(list_get(items, i))
+        i = i + 1
+    }
+    wire_put_string(buf, joined)
+    return 0
+}
+
+// 追加随机填充使 (4 + 1 + n + p) 对齐 block（p >= 4）。
+// n = 当前 payload 长度（buf 内已累积的 msg byte + 字段，不含 4B 包长前缀）。
+function wire_pad_to_block(buf, block) :
+{
+    var int n = list_size(buf)
+    var int p = block - ((5 + n) % block)
+    if (p < 4) {
+        p = p + block
+    }
+    var stream pad = crypto_random_bytes(p)
+    list_extend(buf, pad)
+    return p
+}
+
+// ==================== 读取方向 ====================
+// 返回 [value, new_pos]；越界 → [notfound, pos]（调用方以 type_of(v)==`notfound` 判定）。
+
+function wire_take_u32(data, pos) :
+{
+    var list out = list_new()
+    var int size = __wire_len(data)
+    if (pos < 0 || pos + 4 > size) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    list_push(out, bit_and(list_read_be32(data, pos), 0xFFFFFFFF))
+    list_push(out, pos + 4)
+    return out
+}
+
+function wire_take_u64(data, pos) :
+{
+    var list out = list_new()
+    var int size = __wire_len(data)
+    if (pos < 0 || pos + 8 > size) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    var int hi = bit_and(list_read_be32(data, pos), 0xFFFFFFFF)
+    var int lo = bit_and(list_read_be32(data, pos + 4), 0xFFFFFFFF)
+    list_push(out, bit_or(bit_shl(hi, 32), lo))
+    list_push(out, pos + 8)
+    return out
+}
+
+function wire_take_bool(data, pos) :
+{
+    var list out = list_new()
+    var int size = __wire_len(data)
+    if (pos < 0 || pos + 1 > size) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    var int b = list_get(data, pos)
+    if (b != 0) {
+        list_push(out, 1)
+    } else {
+        list_push(out, 0)
+    }
+    list_push(out, pos + 1)
+    return out
+}
+
+// → [stream, new_pos]（stream_slice 单次拷贝）
+function wire_take_string(data, pos) :
+{
+    var list out = list_new()
+    var int size = __wire_len(data)
+    if (pos < 0 || pos + 4 > size) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    var int len = bit_and(list_read_be32(data, pos), 0xFFFFFFFF)
+    if (len < 0 || pos + 4 + len > size) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    list_push(out, __wire_slice_stream(data, pos + 4, len))
+    list_push(out, pos + 4 + len)
+    return out
+}
+
+// 读一个 wire mpint 的原始字节体（不做 bigint 数学）：等价 take_string，
+// 供解析 RSA e/n 等变长分量。→ [stream, new_pos]
+function wire_take_mpint_raw(data, pos) :
+{
+    return wire_take_string(data, pos)
+}
+
+// 32 字节定长场景的 mpint（RFC 4251 §5.2）：→ [stream(32B), new_pos]。
+// 编码体长度 >33 → 抛错（超出定长场景）；剥离前导 0x00 后左补零到 32B。
+function wire_take_mpint32(data, pos) :
+{
+    var list out = list_new()
+    var list r = wire_take_string(data, pos)
+    var any body = list_get(r, 0)
+    if (type_of(body) == `notfound`) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    var int newpos = list_get(r, 1)
+    var int blen = stream_size(body)
+    if (blen > 33) {
+        throw `wire_take_mpint32: mpint body too long (` + to_string(blen) + ` > 33)`
+    }
+    // 剥离前导零
+    var int start = 0
+    while (start < blen && stream_get(body, start) == 0) {
+        start = start + 1
+    }
+    var int significant = blen - start
+    if (significant > 32) {
+        throw `wire_take_mpint32: significant bytes exceed 32 (` + to_string(significant) + `)`
+    }
+    var stream fixed = stream_new()
+    stream_fill(fixed, 0, 32 - significant)
+    list_extend(fixed, stream_slice(body, start, significant))
+    list_push(out, fixed)
+    list_push(out, newpos)
+    return out
+}
+
+// → [list[string], new_pos]（str_split `,`；空 namelist → 空 list）
+function wire_take_namelist(data, pos) :
+{
+    var list out = list_new()
+    var list r = wire_take_string(data, pos)
+    var any s = list_get(r, 0)
+    if (type_of(s) == `notfound`) {
+        list_push(out, __wire_nf())
+        list_push(out, pos)
+        return out
+    }
+    var int newpos = list_get(r, 1)
+    var string txt = stream_to_str(s)
+    var list items = list_new()
+    if (str_byte_len(txt) == 0) {
+        list_push(out, items)
+        list_push(out, newpos)
+        return out
+    }
+    items = str_split(txt, `,`)
+    list_push(out, items)
+    list_push(out, newpos)
+    return out
+}
+
+// ==================== 组合便捷函数（仅协商/KEX 用，非热路径）====================
+
+// 整包解析 SSH_MSG_KEXINIT(20) → dict（RFC 4253 §7.1）。
+// data 为 KEXINIT 报文载荷（含首字节 msg=20）。解析失败返回带 error 键的 dict。
+function wire_read_kexinit(data) :
+{
+    var dict d = dict_new()
+    var int pos = 0
+    var int size = __wire_len(data)
+    if (size < 17) {
+        dict_set(d, `error`, `kexinit too short`)
+        return d
+    }
+    var int msg = list_get(data, 0)
+    dict_set(d, `msg`, msg)
+    pos = 1
+    // cookie 16 字节
+    dict_set(d, `cookie`, __wire_slice_stream(data, pos, 16))
+    pos = pos + 16
+
+    var list keys = list_new()
+    list_push(keys, `kex`)
+    list_push(keys, `hostkey`)
+    list_push(keys, `enc_c2s`)
+    list_push(keys, `enc_s2c`)
+    list_push(keys, `mac_c2s`)
+    list_push(keys, `mac_s2c`)
+    list_push(keys, `comp_c2s`)
+    list_push(keys, `comp_s2c`)
+    list_push(keys, `lang_c2s`)
+    list_push(keys, `lang_s2c`)
+
+    var int i = 0
+    while (i < 10) {
+        var list r = wire_take_namelist(data, pos)
+        var any v = list_get(r, 0)
+        if (type_of(v) == `notfound`) {
+            dict_set(d, `error`, `kexinit namelist truncated at ` + to_string(i))
+            return d
+        }
+        dict_set(d, list_get(keys, i), v)
+        pos = list_get(r, 1)
+        i = i + 1
+    }
+
+    var list rb = wire_take_bool(data, pos)
+    var any fb = list_get(rb, 0)
+    if (type_of(fb) == `notfound`) {
+        dict_set(d, `error`, `kexinit first_kex_packet_follows truncated`)
+        return d
+    }
+    dict_set(d, `first_kex_follows`, fb)
+    pos = list_get(rb, 1)
+
+    var list rr = wire_take_u32(data, pos)
+    var any rv = list_get(rr, 0)
+    if (type_of(rv) != `notfound`) {
+        dict_set(d, `reserved`, rv)
+        pos = list_get(rr, 1)
+    }
+    dict_set(d, `end`, pos)
+    return d
+}
+
+// host key blob → dict {algo, ...}（algo 特定字段：ecdsa→curve,q；ed25519→pub；rsa→e,n）
+function wire_read_hostkey_blob(blob) :
+{
+    var dict d = dict_new()
+    var int pos = 0
+    var list ra = wire_take_string(blob, pos)
+    var any av = list_get(ra, 0)
+    if (type_of(av) == `notfound`) {
+        dict_set(d, `error`, `hostkey blob truncated (algo)`)
+        return d
+    }
+    var string algo = stream_to_str(av)
+    pos = list_get(ra, 1)
+    dict_set(d, `algo`, algo)
+    dict_set(d, `raw`, blob)
+
+    if (algo == `ecdsa-sha2-nistp256`) {
+        var list rc = wire_take_string(blob, pos)
+        var any cv = list_get(rc, 0)
+        if (type_of(cv) == `notfound`) {
+            dict_set(d, `error`, `ecdsa curve truncated`)
+            return d
+        }
+        dict_set(d, `curve`, stream_to_str(cv))
+        pos = list_get(rc, 1)
+        var list rq = wire_take_string(blob, pos)
+        var any qv = list_get(rq, 0)
+        if (type_of(qv) == `notfound`) {
+            dict_set(d, `error`, `ecdsa Q truncated`)
+            return d
+        }
+        dict_set(d, `q`, qv)
+        pos = list_get(rq, 1)
+        return d
+    }
+    if (algo == `ssh-ed25519`) {
+        var list rp = wire_take_string(blob, pos)
+        var any pv = list_get(rp, 0)
+        if (type_of(pv) == `notfound`) {
+            dict_set(d, `error`, `ed25519 key truncated`)
+            return d
+        }
+        dict_set(d, `pub`, pv)
+        pos = list_get(rp, 1)
+        return d
+    }
+    // rsa-sha2-256 / ssh-rsa：mpint e，mpint n（原始字节体，交 ssh_crypto 组装 rsa key dict 使用）
+    var list re = wire_take_mpint_raw(blob, pos)
+    var any ev = list_get(re, 0)
+    if (type_of(ev) == `notfound`) {
+        dict_set(d, `error`, `rsa e truncated`)
+        return d
+    }
+    dict_set(d, `e`, ev)
+    pos = list_get(re, 1)
+    var list rn = wire_take_mpint_raw(blob, pos)
+    var any nv = list_get(rn, 0)
+    if (type_of(nv) == `notfound`) {
+        dict_set(d, `error`, `rsa n truncated`)
+        return d
+    }
+    dict_set(d, `n`, nv)
+    pos = list_get(rn, 1)
+    return d
+}
+
+// signature blob → dict {algo, sig}（RFC 各签名格式的 wire 封装）。
+// ecdsa：sig 字段内含 string(mpint r)‖string(mpint s)，重组为 raw 64B（r‖s，各左补零到 32B）。
+// ed25519：sig 为 raw 64B。rsa-sha2-256：sig 为原始签名字节。
+function wire_read_sig_blob(blob) :
+{
+    var dict d = dict_new()
+    var int pos = 0
+    var list ra = wire_take_string(blob, pos)
+    var any av = list_get(ra, 0)
+    if (type_of(av) == `notfound`) {
+        dict_set(d, `error`, `sig blob truncated (algo)`)
+        return d
+    }
+    var string algo = stream_to_str(av)
+    pos = list_get(ra, 1)
+    dict_set(d, `algo`, algo)
+
+    var list rs = wire_take_string(blob, pos)
+    var any sv = list_get(rs, 0)
+    if (type_of(sv) == `notfound`) {
+        dict_set(d, `error`, `sig blob truncated (sig)`)
+        return d
+    }
+    pos = list_get(rs, 1)
+
+    if (algo == `ecdsa-sha2-nistp256`) {
+        // sv 是内层 blob：string(r) ‖ string(s)
+        var list rr = wire_take_mpint32(sv, 0)
+        var any rv = list_get(rr, 0)
+        if (type_of(rv) == `notfound`) {
+            dict_set(d, `error`, `ecdsa sig r truncated`)
+            return d
+        }
+        var int rpos = list_get(rr, 1)
+        var list rss = wire_take_mpint32(sv, rpos)
+        var any ssv = list_get(rss, 0)
+        if (type_of(ssv) == `notfound`) {
+            dict_set(d, `error`, `ecdsa sig s truncated`)
+            return d
+        }
+        var stream raw64 = stream_concat(rv, ssv)
+        dict_set(d, `sig`, raw64)
+        dict_set(d, `r`, rv)
+        dict_set(d, `s`, ssv)
+        return d
+    }
+    dict_set(d, `sig`, sv)
+    return d
+}

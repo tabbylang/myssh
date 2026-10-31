@@ -26,12 +26,13 @@
 > 即 libffi、源码已有 `__APPLE__` 分支，缺的是构建脚本与实测）；第 7 条影响面上调（`hmac_sha1` 对 known_hosts 哈希行是
 > 主流客户端默认配置，非「老服务器」专属）。各条目顶部横幅已更新。
 >
-> **状态更新（2026-10-31）**：Tabby 侧三批落地后，19 条中 **16 条已解决**（1 / 2 / 3 / 5 / 8 / 9 / 10 / 11 / 14 / 15 / 16 / 17 / 18 / 19 与第 4 条关闭、第 7 条大部分），
+> **状态更新（2026-10-31）**：Tabby 侧三批落地后，19 条中 **15 条已解决**（1 / 2 / 3 / 5 / 8 / 9 / 10 / 11 / 14 / 15 / 16 / 17 / 18 / 19 与第 4 条关闭），
+> **第 7 条部分解决**（RSA-SHA2 已内置；但 `hmac_sha1` 实测为 VM 缺陷、实算 HMAC-SHA-512，hashed known_hosts 不支持 → 存明文 + TOFU，见第 7 条顶部实测复核横幅），
 > **第 6 条（struct）由 Tabby 侧决定不做、直接用 dict**，第 12 / 13 条（macOS）是唯一仍待官方的事项。上报队列相应收口（见 §20）。
 >
 > 相关文档：[00](00-总览与架构.md) §3（可行性矩阵缺口行逐条指向本文）、§9（风险登记表——与本文条目互链，映射见第 20 节）；
 > [01](01-SSH协议层设计.md) §3.1（算法协商）、§14.4（线程预算与读泵轮询）；
-> [04](04-插件规格.md)（系统库适配层设计）§2.2（crypto_shim 函数表）、§2.8（测试向量与版本矩阵）、§4（M0 extern 验证点 V1–V11）、§5.3（已知限制）。
+> [04](04-插件规格.md)（系统库适配层设计，**已整卷归档**：crypto_shim 层废除、零 extern）§2.2（crypto_shim 函数表）、§2.8（测试向量与版本矩阵）、§4（M0 extern 验证点 V1–V11）、§5.3（已知限制）。
 
 ## 0. 汇总表与收录规则
 
@@ -43,8 +44,8 @@
 | 4 | emit 跨线程参数传递语义未定义 | P0 | 语言核心 | ✅ 已解决（语义完整定义：标量/string 按值、集合共享引用；残余面关闭） | 共享 dict + mutex 纪律保留其并发安全部分 |
 | 5 | 加密原语（AES-GCM/CTR / ECDH / ECDSA / RSA-SHA2 / X25519 / Ed25519 / CSPRNG / SHA-512） | P0 | 内置库 | ✅ 已解决（2026-10-31：含 RSA-SHA2，`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`） | crypto_shim 整体退役，myssh 零 extern |
 | 6 | 用户自定义类型（struct）缺失 | P2 | 语言核心 | ⛔ 不做（Tabby 侧决定：直接用 dict） | dict 工厂函数即正式方案，不再是绕行 |
-| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | ⚠ 大部分解决（`hmac_sha1`、`ssh-rsa`/`rsa-sha2-*` 已内置；DH-group14、nistp384/521 仍无） | hashed known_hosts 行与 RSA 主机/用户密钥可用 |
-| 8 | zlib@openssh.com 压缩 | P2 | 内置库 | ✅ 已解决（流式 `deflate_stream_*` / `inflate_stream_*`，2026-10-31） | v1 可按需提议 `zlib@openssh.com` |
+| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | ⚠ 部分解决（RSA-SHA2 已内置；**`hmac_sha1` 实测为 VM 缺陷（实算 HMAC-SHA-512，RFC 2202 向量不过）**；DH-group14、nistp384/521 仍无） | RSA 主机/用户密钥可用；**hashed known_hosts 不支持**（存明文 + TOFU）、hmac-sha1 MAC 禁用 |
+| 8 | zlib@openssh.com 压缩 | P2 | 内置库 | ✅ 能力已解决（流式 `deflate_stream_*` / `inflate_stream_*`，2026-10-31） | v1 仅提议 `none`（压缩路径留待后续里程碑） |
 | 9 | 终端控制能力（raw mode/非阻塞按键/尺寸/原始输出） | P0 | 内置库 | ✅ 已解决（9 个内置 `term_*`） | 改用内置 `term_*`（`term_io.tb` 退役） |
 | 10 | emit 并发线程上限 16（`MAX_ASYNC_THREADS`） | P1 | VM | ✅ 已解决（升至 1024，`--max-events` 可调） | 线程预算放宽 |
 | 11 | mem_* 读写语义与大块上限行为未文档化（strlen 截断 / 65535 钳制） | P0 | 工具链 | ✅ 已解决（语义已文档化 + 新增 `mem_write_bytes` / `mem_read_bytes`，2026-10-31） | base64 出入桥与 49151B 分块可退役 |
@@ -250,7 +251,11 @@ emit worker_step(id)                      // 3. 只传 int id
 
 ## 7. RSA / ECDSA / DH-group14 / hmac-sha1 老算法（P2 · 内置库 + bigint · v1 明确不做）
 
-> **⚠ 部分解决 @ 2026-10-31**：`hmac_sha1(key, msg) → hex` / `hmac_sha1_bytes(key, msg) → stream` 已内置（`builtins/crypto.md`，输入收 string / stream / byte list，RFC 2202 向量全过）。hashed known_hosts 行（`|1|salt|hash`）可以直接匹配：`base64_encode(hmac_sha1_bytes(base64_decode(salt), host)) == hash`，[01](01-SSH协议层设计.md) §8.3 的「跳过并警告」可改为正常解析。RSA / DH-group14 / 其它曲线仍无，v1 裁剪不变。
+> **❌ 前提推翻 @ 2026-10-31（实测复核）**：下方「部分解决」横幅声称 `hmac_sha1` 已内置且 RFC 2202 向量全过——**经实测证伪**。在 Tabby v1.0.0 VM 上，`hmac_sha1(key, msg)` 返回 **128 个 hex 字符**、`hmac_sha1_bytes(key, msg)` 返回 **64 字节**（均为 SHA-512 摘要尺寸，而非 SHA-1 的 40 hex / 20 字节）；RFC 2202 case 1（key=20×0x0b, data=`Hi There`）期望 `b617318655057264e28bc0b6fb378c8ef146be00`，实测返回 SHA-512 尺寸值且不匹配——**内置 `hmac_sha1` 实为 HMAC-SHA-512，系 VM 缺陷**。
+>
+> **设计后果**：① MAC 提议**禁用 `hmac-sha1`**（仅用 `hmac-sha2-256`，[01](01-SSH协议层设计.md) §3.1）；② OpenSSH **hashed known_hosts（`|1|salt|hash`，需真 HMAC-SHA1）不支持**，myssh 存**明文主机名 + TOFU**，读到 `|1|` 行跳过并警告一次（[01](01-SSH协议层设计.md) §8.3、[00](00-总览与架构.md) R6/D10）。RSA-SHA2 / DH-group14 / 其它曲线结论不变（RSA-SHA2 已内置，DH/p384/p521 仍无）。下方原横幅与四段式保留作历史记录。
+>
+> **⚠ 部分解决 @ 2026-10-31【已被上方实测复核推翻，`hmac_sha1` 结论作废，保留作历史】**：`hmac_sha1(key, msg) → hex` / `hmac_sha1_bytes(key, msg) → stream` 已内置（`builtins/crypto.md`，输入收 string / stream / byte list，~~RFC 2202 向量全过~~ **实测为 HMAC-SHA-512，不过**）。~~hashed known_hosts 行（`|1|salt|hash`）可以直接匹配：`base64_encode(hmac_sha1_bytes(base64_decode(salt), host)) == hash`，[01](01-SSH协议层设计.md) §8.3 的「跳过并警告」可改为正常解析。~~ RSA / DH-group14 / 其它曲线仍无，v1 裁剪不变。
 >
 > **ℹ 影响面修正 @ 2026-10-30**（Tabby 侧复核）：`hmac_sha1` 子项不属于「老服务器」范畴——Debian / Ubuntu 发行的 `ssh_config` 默认 `HashKnownHosts yes`，这些系统上用户现有的 `~/.ssh/known_hosts` **多数是 `|1|` 哈希行**；myssh 读取用户 known_hosts 时「跳过并警告」会命中主流客户端环境。Tabby 侧 `sha1.c` 已在，加 HMAC 包装是小时级工作，建议该子项单独按 P1 上报；DH-group14 / RSA 需通用大数（`p256.c` 是定宽 8×32 limb，不可复用），维持 P2。原文保留。
 
@@ -527,10 +532,11 @@ emit do_connect(host, port)        // 只传标量参数（纪律见第 4 条）
 
 **上报路径**（v1 发布后执行）：将本清单按优先级整理为 Tabby 工具链仓库的 issue 集——
 
-> **队列现状（2026-10-31）**：第 2 / 3 / 9 / 10 / 14 条由官方内置能力解决（2026-10-23 前）；第 4 条残余关闭（emit 参数语义已完整定义，深拷贝不采纳）；**Tabby 侧三批落地**（2026-10-31）关闭第 1 / 5 / 8 / 11 / 15 / 16 / 17 / 18 / 19 条——`tcp_set_option`、`mem_write_bytes` / `mem_read_bytes`、extern `stream` 参数与库名候选列表、`hmac_sha1` / `sha512` / `hmac_sha512`、AES-256-GCM、AES-CTR 双形态、X25519、Ed25519、`bcrypt_pbkdf`、流式 `deflate_stream_*` / `inflate_stream_*`、RSA（`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`）全部内置，crypto_shim 与 base64 桥整体退役；第 6 条（struct）Tabby 侧决定不做、直接用 dict；第 7 条只剩 DH-group14 与 nistp384/521（v1 不提议，不上报）。Tabby 侧记录见其仓库 `docs/TODO：myssh 缺口清单待办.md` 与 `.claude/skills/tabby/CHANGELOG.md`。下表为**仍需上报**的条目。
+> **队列现状（2026-10-31）**：第 2 / 3 / 9 / 10 / 14 条由官方内置能力解决（2026-10-23 前）；第 4 条残余关闭（emit 参数语义已完整定义，深拷贝不采纳）；**Tabby 侧三批落地**（2026-10-31）关闭第 1 / 5 / 8 / 11 / 15 / 16 / 17 / 18 / 19 条——`tcp_set_option`、`mem_write_bytes` / `mem_read_bytes`、extern `stream` 参数与库名候选列表、`hmac_sha1` / `sha512` / `hmac_sha512`、AES-256-GCM、AES-CTR 双形态、X25519、Ed25519、`bcrypt_pbkdf`、流式 `deflate_stream_*` / `inflate_stream_*`、RSA（`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`）全部内置，crypto_shim 与 base64 桥整体退役；第 6 条（struct）Tabby 侧决定不做、直接用 dict；第 7 条的 DH-group14 与 nistp384/521（v1 不提议）不上报，**但实测发现内置 `hmac_sha1` / `hmac_sha1_bytes` 实算 HMAC-SHA-512（VM 缺陷），新增一条 bug 上报（见下表）**。Tabby 侧记录见其仓库 `docs/TODO：myssh 缺口清单待办.md` 与 `.claude/skills/tabby/CHANGELOG.md`。下表为**仍需上报**的条目。
 
 | 批次 | 条目 | issue 形态 |
 |---|---|---|
+| **P1 bug 帖** | 第 7 条（`hmac_sha1` VM 缺陷） | 按「内置函数行为 bug」描述：`hmac_sha1(key, msg)` 返回 128 hex、`hmac_sha1_bytes(key, msg)` 返回 64 字节，均为 SHA-512 摘要尺寸；RFC 2202 case 1（key=20×0x0b, data=`Hi There`，期望 `b617318655057264e28bc0b6fb378c8ef146be00`）不匹配——内置 HMAC-SHA1 包装误绑定了 SHA-512；附 myssh 后果（hmac-sha1 MAC 与 hashed known_hosts 不可用）与复现脚本 |
 | **P0 需求帖** | 第 12 条（macOS extern 支持） | 按「工具链打包缺口」描述：`extern.c` 非 Windows 路径已是 libffi、源码已有 `__APPLE__` 分支，缺 `build_macos.sh`、CI 腿与 arm64 实测；附 arm64 变参函数需 `ffi_prep_cif_var` 的提示 |
 | 跟踪帖 | 第 13 条（build_macos.sh + macOS CI） | 工具链路线图跟踪，与第 12 条合并处理 |
 

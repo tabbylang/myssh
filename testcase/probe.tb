@@ -1,0 +1,203 @@
+// probe.tb — 验证 crypto.md 声称的 SSH 相关内置在 VM v1.0.0 中真实可用
+// 运行：vm.exe testcase\probe.tb
+// 每项自带 try/catch，打印 OK / FALSE / ERR。
+
+var int __ok = 0
+var int __bad = 0
+
+function report(name, good) :
+{
+    if (good) {
+        __ok = __ok + 1
+        print(`  OK    ` + name)
+    } else {
+        __bad = __bad + 1
+        print(`  FALSE ` + name)
+    }
+}
+
+function c_gcm() :
+{
+    try {
+        var stream k = crypto_random_bytes(32)
+        var stream iv = crypto_random_bytes(12)
+        var stream ct = aes_256_gcm_encrypt(k, iv, `hello ssh`, `aad`)
+        var any pt = aes_256_gcm_decrypt(k, iv, ct, `aad`)
+        report(`aes_256_gcm_encrypt/decrypt`, stream_to_str(pt) == `hello ssh`)
+    } catch (e) {
+        report(`aes_256_gcm_encrypt/decrypt :: ` + to_string(e), false)
+    }
+}
+
+function c_ctr() :
+{
+    try {
+        var stream k = crypto_random_bytes(32)
+        var stream iv = crypto_random_bytes(16)
+        var stream ct = aes_ctr_crypt(k, iv, `counter mode`)
+        var stream pt = aes_ctr_crypt(k, iv, ct)
+        report(`aes_ctr_crypt`, stream_to_str(pt) == `counter mode`)
+    } catch (e) {
+        report(`aes_ctr_crypt :: ` + to_string(e), false)
+    }
+}
+
+function c_ctr_stream() :
+{
+    try {
+        var stream k = crypto_random_bytes(32)
+        var stream iv = crypto_random_bytes(16)
+        var int h = aes_ctr_new(k, iv)
+        var stream a = aes_ctr_update(h, `abc`)
+        var stream b = aes_ctr_update(h, `def`)
+        aes_ctr_close(h)
+        var int h2 = aes_ctr_new(k, iv)
+        var stream dec = aes_ctr_update(h2, stream_concat(a, b))
+        aes_ctr_close(h2)
+        report(`aes_ctr_new/update/close (streaming)`, stream_to_str(dec) == `abcdef`)
+    } catch (e) {
+        report(`aes_ctr_new/update/close :: ` + to_string(e), false)
+    }
+}
+
+function c_sha512() :
+{
+    try {
+        report(`sha512`, str_len(sha512(`abc`)) == 128)
+    } catch (e) {
+        report(`sha512 :: ` + to_string(e), false)
+    }
+}
+
+function c_hmac512() :
+{
+    try {
+        var stream m = hmac_sha512_bytes(str_to_bytes(`key`), str_to_bytes(`msg`))
+        report(`hmac_sha512_bytes`, stream_size(m) == 64)
+    } catch (e) {
+        report(`hmac_sha512_bytes :: ` + to_string(e), false)
+    }
+}
+
+function c_hmacsha1() :
+{
+    try {
+        var stream m = hmac_sha1_bytes(str_to_bytes(`key`), str_to_bytes(`msg`))
+        report(`hmac_sha1_bytes`, stream_size(m) == 20)
+    } catch (e) {
+        report(`hmac_sha1_bytes :: ` + to_string(e), false)
+    }
+}
+
+function c_hkdf() :
+{
+    try {
+        var stream o = hkdf_sha256(``, str_to_bytes(`ikm`), `info`, 32)
+        report(`hkdf_sha256`, stream_size(o) == 32)
+    } catch (e) {
+        report(`hkdf_sha256 :: ` + to_string(e), false)
+    }
+}
+
+function c_ecdh() :
+{
+    try {
+        var dict a = ec_p256_keygen()
+        var dict b = ec_p256_keygen()
+        var any s1 = ec_p256_ecdh(dict_get(a, `private`), dict_get(b, `public`))
+        var any s2 = ec_p256_ecdh(dict_get(b, `private`), dict_get(a, `public`))
+        report(`ec_p256_keygen/ecdh`, stream_to_hexstr(s1) == stream_to_hexstr(s2))
+    } catch (e) {
+        report(`ec_p256_keygen/ecdh :: ` + to_string(e), false)
+    }
+}
+
+function c_x25519() :
+{
+    try {
+        var dict a = x25519_keygen()
+        var dict b = x25519_keygen()
+        var any s1 = x25519_ecdh(dict_get(a, `private`), dict_get(b, `public`))
+        var any s2 = x25519_ecdh(dict_get(b, `private`), dict_get(a, `public`))
+        report(`x25519_keygen/ecdh`, stream_to_hexstr(s1) == stream_to_hexstr(s2))
+    } catch (e) {
+        report(`x25519_keygen/ecdh :: ` + to_string(e), false)
+    }
+}
+
+function c_ecdsa() :
+{
+    try {
+        var dict kp = ec_p256_keygen()
+        var stream sig = ec_p256_sign(dict_get(kp, `private`), `msg`)
+        report(`ec_p256_sign/verify`, ec_p256_verify(dict_get(kp, `public`), `msg`, sig))
+    } catch (e) {
+        report(`ec_p256_sign/verify :: ` + to_string(e), false)
+    }
+}
+
+function c_ed25519() :
+{
+    try {
+        var dict kp = ed25519_keygen()
+        var stream sig = ed25519_sign(dict_get(kp, `private`), `msg`)
+        report(`ed25519_keygen/sign/verify`, ed25519_verify(dict_get(kp, `public`), `msg`, sig))
+    } catch (e) {
+        report(`ed25519 :: ` + to_string(e), false)
+    }
+}
+
+function c_rsa() :
+{
+    // 无 rsa_keygen；用缺 n/e 的畸形 key 触发 rsa_verify 的抛错路径证明函数已定义
+    try {
+        var dict bad = dict_new()
+        var bool threw = false
+        try {
+            rsa_verify(bad, `m`, str_to_bytes(`00`), `sha256`)
+        } catch (e2) {
+            threw = true
+        }
+        report(`rsa_verify (defined)`, threw)
+    } catch (e) {
+        report(`rsa_verify :: ` + to_string(e), false)
+    }
+}
+
+function c_bcrypt_pbkdf() :
+{
+    try {
+        var stream k = bcrypt_pbkdf(`pass`, str_to_bytes(`salt`), 16, 48)
+        report(`bcrypt_pbkdf`, stream_size(k) == 48)
+    } catch (e) {
+        report(`bcrypt_pbkdf :: ` + to_string(e), false)
+    }
+}
+
+function c_zlib() :
+{
+    try {
+        var stream c = zlib_compress(str_to_bytes(`hello hello hello`))
+        var stream d = zlib_uncompress(c)
+        report(`zlib_compress/uncompress`, stream_to_str(d) == `hello hello hello`)
+    } catch (e) {
+        report(`zlib :: ` + to_string(e), false)
+    }
+}
+
+print(`== SSH crypto builtins probe ==  os=` + get_os())
+c_gcm()
+c_ctr()
+c_ctr_stream()
+c_sha512()
+c_hmac512()
+c_hmacsha1()
+c_hkdf()
+c_ecdh()
+c_x25519()
+c_ecdsa()
+c_ed25519()
+c_rsa()
+c_bcrypt_pbkdf()
+c_zlib()
+print(`== OK=` + to_string(__ok) + `  BAD=` + to_string(__bad) + ` ==`)

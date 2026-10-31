@@ -1,0 +1,709 @@
+// ssh_crypto.tb — L1 加密门面与能力探测（直用 Tabby v1.0.0 内置纯 C 原语）
+//
+// 全项目 L1 内唯一直接消费内置加密原语的模块：无 extern、无适配层、无系统库加载、
+// 无 base64 桥。设计依据 docs/01-SSH协议层设计.md §3、§5、§6。
+//
+// 代码遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : { ... }、
+// 无三元、注释仅 //、块必须跨行、无 [] 下标）。
+//
+// ⚠ VM 缺陷：内置 hmac_sha1 / hmac_sha1_bytes 实测计算 HMAC-SHA-512（见 docs/05 第 7 条），
+//   本模块禁用 hmac-sha1：MAC 提议只给 hmac-sha2-256(-etm)，hashed known_hosts 不支持。
+
+use ssh_wire as w
+
+// ==================== 模块级状态 ====================
+
+var dict CAPS = dict_new()            // 能力 token → true
+var dict C2S = dict_new()             // 客户端→服务端方向 cipher 状态
+var dict S2C = dict_new()             // 服务端→客户端方向 cipher 状态
+var dict STATE = dict_new()           // session_id 等会话级状态
+var dict __CRYPTO_NF_SRC = dict_new() // notfound 哨兵来源
+
+function crypto_nf() :
+{
+    return dict_get(__CRYPTO_NF_SRC, `__crypto_missing__`)
+}
+
+// ==================== 通用字节助手 ====================
+
+// SHA-256 原始 32 字节（内置 sha256_bytes 返回 64 字符 hex，转回 stream）
+function crypto_sha256_raw(data) :
+{
+    return hexstr_to_stream(sha256_bytes(data))
+}
+
+// 32 字节定长值的 SSH mpint 编码（含 4 字节长度前缀），复用 ssh_wire
+function crypto_mpint_bytes(b32) :
+{
+    var list buf = list_new()
+    w.wire_put_mpint32(buf, b32)
+    return list_to_stream(buf)
+}
+
+// int → 4 字节大端 stream
+function crypto_be32(v) :
+{
+    var list b = list_new()
+    list_push(b, bit_and(bit_shr(v, 24), 255))
+    list_push(b, bit_and(bit_shr(v, 16), 255))
+    list_push(b, bit_and(bit_shr(v, 8), 255))
+    list_push(b, bit_and(v, 255))
+    return list_to_stream(b)
+}
+
+// int → 8 字节大端 stream
+function crypto_be64(v) :
+{
+    var list b = list_new()
+    list_push(b, bit_and(bit_shr(v, 56), 255))
+    list_push(b, bit_and(bit_shr(v, 48), 255))
+    list_push(b, bit_and(bit_shr(v, 40), 255))
+    list_push(b, bit_and(bit_shr(v, 32), 255))
+    list_push(b, bit_and(bit_shr(v, 24), 255))
+    list_push(b, bit_and(bit_shr(v, 16), 255))
+    list_push(b, bit_and(bit_shr(v, 8), 255))
+    list_push(b, bit_and(v, 255))
+    return list_to_stream(b)
+}
+
+// 16 字节 CTR 计数器 + n（128-bit 大端，逐字节进位；n 为块数，可 > 255）
+function crypto_ctr_advance(iv, n) :
+{
+    var list b = list_new()
+    list_extend(b, iv)
+    var int carry = n
+    var int i = 15
+    while (i >= 0 && carry > 0) {
+        var int s = list_get(b, i) + carry
+        list_set(b, i, bit_and(s, 255))
+        carry = bit_shr(s, 8)
+        i = i - 1
+    }
+    return list_to_stream(b)
+}
+
+// GCM 12 字节 nonce 递增（RFC 5647 §7.1：仅递增 8 字节 invocation counter 字段，
+// 即字节 4..11；4 字节 fixed 字段恒定不变）
+function crypto_gcm_bump(nonce) :
+{
+    var list b = list_new()
+    list_extend(b, nonce)
+    var int i = 11
+    var int carry = 1
+    while (i >= 4 && carry > 0) {
+        var int s = list_get(b, i) + carry
+        list_set(b, i, bit_and(s, 255))
+        carry = bit_shr(s, 8)
+        i = i - 1
+    }
+    return list_to_stream(b)
+}
+
+// 任意字节序列（stream / byte list）→ 小写 hex，用于定长比较
+function crypto_hexof(x) :
+{
+    if (type_of(x) == `stream`) {
+        return stream_to_hexstr(x)
+    }
+    return bytes_to_hexstr(x)
+}
+
+// ==================== 能力探测 ====================
+
+function crypto_cap_set(token, ok) :
+{
+    if (to_bool(ok)) {
+        dict_set(CAPS, token, true)
+    }
+    return 0
+}
+
+// 逐一自测内置原语（try/catch），置位 CAPS；缺任一 cipher → 拒绝启动。
+// 对应 testcase/probe.tb 的验证项。
+function crypto_probe() :
+{
+    // CSPRNG
+    try {
+        crypto_cap_set(`csprng`, stream_size(crypto_random_bytes(16)) == 16)
+    } catch (e) {
+        crypto_cap_set(`csprng`, false)
+    }
+    // SHA-256（原始字节路径）
+    try {
+        crypto_cap_set(`sha256`, stream_size(crypto_sha256_raw(str_to_bytes(`abc`))) == 32)
+    } catch (e) {
+        crypto_cap_set(`sha256`, false)
+    }
+    // SHA-512 / HKDF（密钥推导扩展用）
+    try {
+        crypto_cap_set(`sha512`, str_len(sha512(`abc`)) == 128)
+    } catch (e) {
+        crypto_cap_set(`sha512`, false)
+    }
+    try {
+        crypto_cap_set(`hkdf`, stream_size(hkdf_sha256(``, str_to_bytes(`ikm`), `info`, 32)) == 32)
+    } catch (e) {
+        crypto_cap_set(`hkdf`, false)
+    }
+    // X25519（curve25519 KEX）
+    try {
+        var dict kp = x25519_keygen()
+        crypto_cap_set(`x25519`, stream_size(dict_get(kp, `public`)) == 32)
+    } catch (e) {
+        crypto_cap_set(`x25519`, false)
+    }
+    // ECDH-P256
+    try {
+        var dict kp2 = ec_p256_keygen()
+        crypto_cap_set(`ecdh_p256`, stream_size(dict_get(kp2, `public`)) == 65)
+    } catch (e) {
+        crypto_cap_set(`ecdh_p256`, false)
+    }
+    // Ed25519 验签（往返）
+    try {
+        var dict ek = ed25519_keygen()
+        var stream es = ed25519_sign(dict_get(ek, `private`), `m`)
+        crypto_cap_set(`ed25519_verify`, ed25519_verify(dict_get(ek, `public`), `m`, es))
+    } catch (e) {
+        crypto_cap_set(`ed25519_verify`, false)
+    }
+    // ECDSA-P256 验签（往返）
+    try {
+        var dict ck = ec_p256_keygen()
+        var stream cs = ec_p256_sign(dict_get(ck, `private`), `m`)
+        crypto_cap_set(`ecdsa_p256_verify`, ec_p256_verify(dict_get(ck, `public`), `m`, cs))
+    } catch (e) {
+        crypto_cap_set(`ecdsa_p256_verify`, false)
+    }
+    // RSA 验签：无 keygen，用畸形 key 触发抛错证明函数已定义
+    try {
+        var dict bad = dict_new()
+        var bool threw = false
+        try {
+            rsa_verify(bad, `m`, str_to_bytes(`00`), `sha256`)
+        } catch (e2) {
+            threw = true
+        }
+        crypto_cap_set(`rsa_verify`, threw)
+    } catch (e) {
+        crypto_cap_set(`rsa_verify`, false)
+    }
+    // AES-256-GCM（往返）
+    try {
+        var stream gk = crypto_random_bytes(32)
+        var stream giv = crypto_random_bytes(12)
+        var stream gct = aes_256_gcm_encrypt(gk, giv, `hello`, `aad`)
+        var any gpt = aes_256_gcm_decrypt(gk, giv, gct, `aad`)
+        crypto_cap_set(`aes256gcm`, gpt != null && stream_to_str(gpt) == `hello`)
+    } catch (e) {
+        crypto_cap_set(`aes256gcm`, false)
+    }
+    // AES-256-CTR（往返）
+    try {
+        var stream ck2 = crypto_random_bytes(32)
+        var stream civ = crypto_random_bytes(16)
+        var stream cct = aes_ctr_crypt(ck2, civ, `counter mode`)
+        var stream cpt = aes_ctr_crypt(ck2, civ, cct)
+        crypto_cap_set(`aes256ctr`, stream_to_str(cpt) == `counter mode`)
+    } catch (e) {
+        crypto_cap_set(`aes256ctr`, false)
+    }
+    // HMAC-SHA-256
+    try {
+        crypto_cap_set(`hmac_sha256`, list_size(hmac_sha256_bytes(str_to_bytes(`k`), str_to_bytes(`m`))) == 32)
+    } catch (e) {
+        crypto_cap_set(`hmac_sha256`, false)
+    }
+    // bcrypt_pbkdf（有口令私钥 KDF；能力备用）
+    try {
+        crypto_cap_set(`bcrypt_pbkdf`, stream_size(bcrypt_pbkdf(`p`, str_to_bytes(`salt`), 4, 48)) == 48)
+    } catch (e) {
+        crypto_cap_set(`bcrypt_pbkdf`, false)
+    }
+
+    // 必备项：至少一个 cipher + SHA-256 + CSPRNG
+    var bool any_cipher = false
+    if (dict_has(CAPS, `aes256gcm`)) {
+        any_cipher = true
+    }
+    if (dict_has(CAPS, `aes256ctr`)) {
+        any_cipher = true
+    }
+    if (any_cipher == false) {
+        throw `crypto_probe: 无可用 cipher（aes256-gcm / aes256-ctr 均缺失），拒绝启动`
+    }
+    if (dict_has(CAPS, `sha256`) == false) {
+        throw `crypto_probe: sha256_bytes 不可用，拒绝启动`
+    }
+    if (dict_has(CAPS, `csprng`) == false) {
+        throw `crypto_probe: crypto_random_bytes 不可用，拒绝启动`
+    }
+    return CAPS
+}
+
+// ==================== 提议构造（平台无关的静态偏好顺序）====================
+// 见 docs/01 §3.1、docs/00 §6.2。内置原语跨平台恒同，无需 get_os() 分支。
+
+function crypto_kex_proposals() :
+{
+    var list out = list_new()
+    if (dict_has(CAPS, `x25519`)) {
+        list_push(out, `curve25519-sha256`)
+        list_push(out, `curve25519-sha256@libssh.org`)
+    }
+    if (dict_has(CAPS, `ecdh_p256`)) {
+        list_push(out, `ecdh-sha2-nistp256`)
+    }
+    return out
+}
+
+function crypto_hostkey_proposals() :
+{
+    var list out = list_new()
+    if (dict_has(CAPS, `ed25519_verify`)) {
+        list_push(out, `ssh-ed25519`)
+    }
+    if (dict_has(CAPS, `ecdsa_p256_verify`)) {
+        list_push(out, `ecdsa-sha2-nistp256`)
+    }
+    if (dict_has(CAPS, `rsa_verify`)) {
+        list_push(out, `rsa-sha2-256`)
+    }
+    return out
+}
+
+function crypto_cipher_proposals() :
+{
+    var list out = list_new()
+    if (dict_has(CAPS, `aes256gcm`)) {
+        list_push(out, `aes256-gcm@openssh.com`)
+    }
+    if (dict_has(CAPS, `aes256ctr`)) {
+        list_push(out, `aes256-ctr`)
+    }
+    return out
+}
+
+// 恒两项（内置 hmac_sha256；禁用 hmac-sha1，因 VM 缺陷）
+function crypto_mac_proposals() :
+{
+    var list out = list_new()
+    if (dict_has(CAPS, `hmac_sha256`)) {
+        list_push(out, `hmac-sha2-256-etm@openssh.com`)
+        list_push(out, `hmac-sha2-256`)
+    }
+    return out
+}
+
+// v1 仅提议 none（zlib 能力已内置，压缩路径留待后续里程碑，docs/05 第 8 条）
+function crypto_compression_proposals() :
+{
+    var list out = list_new()
+    list_push(out, `none`)
+    return out
+}
+
+// ==================== KEX 数学（docs/01 §3.3、§5）====================
+
+function crypto_kex_is_curve25519(kex_algo) :
+{
+    if (kex_algo == `curve25519-sha256`) {
+        return true
+    }
+    if (kex_algo == `curve25519-sha256@libssh.org`) {
+        return true
+    }
+    return false
+}
+
+// → dict {priv, pub}
+function crypto_kex_keypair(kex_algo) :
+{
+    if (crypto_kex_is_curve25519(kex_algo)) {
+        return x25519_keygen()
+    }
+    if (kex_algo == `ecdh-sha2-nistp256`) {
+        return ec_p256_keygen()
+    }
+    throw `crypto_kex_keypair: 未知 kex 算法 ` + to_string(kex_algo)
+}
+
+// → stream K(32B)；对端公钥无效（内置返回 null）→ 抛错
+function crypto_kex_shared(kex_algo, priv, peer_pub) :
+{
+    var any s = null
+    if (crypto_kex_is_curve25519(kex_algo)) {
+        s = x25519_ecdh(priv, peer_pub)
+    } else {
+        if (kex_algo == `ecdh-sha2-nistp256`) {
+            s = ec_p256_ecdh(priv, peer_pub)
+        } else {
+            throw `crypto_kex_shared: 未知 kex 算法 ` + to_string(kex_algo)
+        }
+    }
+    if (s == null) {
+        throw `crypto_kex_shared: 对端公钥无效（不在曲线上 / 小阶点 / 长度错误）`
+    }
+    return s
+}
+
+// H = SHA-256( string(V_C)||string(V_S)||string(I_C)||string(I_S)||string(K_S)
+//              ||string(Q_C)||string(Q_S)||mpint(K) )   → stream(32B)
+// vc/vs：string（去 CRLF 的版本串）；ic/is_/ks/qc/qs：stream（原始载荷）；k：stream(32B 原始共享密钥)
+function crypto_exchange_hash(vc, vs, ic, is_, ks, qc, qs, k) :
+{
+    var list buf = list_new()
+    w.wire_put_string(buf, vc)
+    w.wire_put_string(buf, vs)
+    w.wire_put_string(buf, ic)
+    w.wire_put_string(buf, is_)
+    w.wire_put_string(buf, ks)
+    w.wire_put_string(buf, qc)
+    w.wire_put_string(buf, qs)
+    w.wire_put_mpint32(buf, k)
+    return crypto_sha256_raw(list_to_stream(buf))
+}
+
+// 主机密钥验签（docs/01 §5.3）：hk = wire_read_hostkey_blob 产物，sigblob = wire_read_sig_blob 产物，
+// msg = exchange hash H（32B stream）。→ bool
+function crypto_hostkey_verify(hk, msg, sigblob) :
+{
+    var string algo = to_string(dict_get(hk, `algo`))
+    var stream sig = dict_get(sigblob, `sig`)
+    if (algo == `ecdsa-sha2-nistp256`) {
+        return ec_p256_verify(dict_get(hk, `q`), msg, sig)
+    }
+    if (algo == `ssh-ed25519`) {
+        return ed25519_verify(dict_get(hk, `pub`), msg, sig)
+    }
+    if (algo == `rsa-sha2-256`) {
+        var dict key = dict_new()
+        dict_set(key, `n`, dict_get(hk, `n`))
+        dict_set(key, `e`, dict_get(hk, `e`))
+        return rsa_verify(key, msg, sig, `sha256`)
+    }
+    throw `crypto_hostkey_verify: 白名单外主机密钥算法 ` + algo
+}
+
+// ==================== 用户认证签名与公钥 blob（RFC 4252 §7 / RFC 5656 / RFC 8332）====================
+
+// crypto_sign：按签名算法对 msg 签名，返回完整 SSH signature blob = string(algo)‖string(内层)。
+//   key 形态随算法：ssh-ed25519 → 32B 种子或 64B 种子‖公钥；ecdsa-sha2-nistp256 → 32B 标量 d；
+//   rsa-sha2-256 → dict {n,d}（rsa_import_pkcs8 或 openssh-key-v1 组装）。未知算法 → notfound。
+function crypto_sign(sig_algo, key, msg) :
+{
+    var list buf = list_new()
+    w.wire_put_string(buf, sig_algo)
+    if (sig_algo == `ssh-ed25519`) {
+        w.wire_put_string(buf, ed25519_sign(key, msg))
+        return list_to_stream(buf)
+    }
+    if (sig_algo == `ecdsa-sha2-nistp256`) {
+        var stream raw = ec_p256_sign(key, msg)
+        var list inner = list_new()
+        w.wire_put_mpint32(inner, stream_slice(raw, 0, 32))
+        w.wire_put_mpint32(inner, stream_slice(raw, 32, 32))
+        w.wire_put_string(buf, list_to_stream(inner))
+        return list_to_stream(buf)
+    }
+    if (sig_algo == `rsa-sha2-256`) {
+        w.wire_put_string(buf, rsa_sign(key, msg, `sha256`))
+        return list_to_stream(buf)
+    }
+    return crypto_nf()
+}
+
+// crypto_pubkey_blob：构造公钥 blob（USERAUTH publickey 的 pubkey 字段 / known_hosts 比对）。
+//   keytype ∈ {ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa}；pub 形态：ed25519 → 32B；
+//   ecdsa → 65B 非压缩点 Q；ssh-rsa → dict {e,n}（大端字节串）。
+//   ⚠ RSA 公钥 blob 的算法名恒为 `ssh-rsa`（密钥类型），签名算法才是 `rsa-sha2-256`（RFC 8332）。
+function crypto_pubkey_blob(keytype, pub) :
+{
+    var list buf = list_new()
+    if (keytype == `ssh-ed25519`) {
+        w.wire_put_string(buf, `ssh-ed25519`)
+        w.wire_put_string(buf, pub)
+        return list_to_stream(buf)
+    }
+    if (keytype == `ecdsa-sha2-nistp256`) {
+        w.wire_put_string(buf, `ecdsa-sha2-nistp256`)
+        w.wire_put_string(buf, `nistp256`)
+        w.wire_put_string(buf, pub)
+        return list_to_stream(buf)
+    }
+    if (keytype == `ssh-rsa`) {
+        w.wire_put_string(buf, `ssh-rsa`)
+        w.wire_put_mpint32(buf, dict_get(pub, `e`))
+        w.wire_put_mpint32(buf, dict_get(pub, `n`))
+        return list_to_stream(buf)
+    }
+    return crypto_nf()
+}
+
+// ==================== 密钥推导（docs/01 §6，RFC 4253 §7.2）====================
+
+// 单个方向字母的密钥材料：K1(X)=HASH(K||H||X||SID)，Kn=HASH(K||H||K_{n-1})，拼接截取 need 字节。
+// kmpint：mpint 编码的 K（含长度前缀）；h/sid：32B stream；letter：单字母 string
+function crypto_kdf_material(kmpint, h, sid, letter, need) :
+{
+    var stream acc = stream_new()
+    var stream base = stream_concat(kmpint, h)
+    var stream last = crypto_sha256_raw(stream_concat(stream_concat(base, str_to_stream(letter)), sid))
+    list_extend(acc, last)
+    while (stream_size(acc) < need) {
+        last = crypto_sha256_raw(stream_concat(base, last))
+        list_extend(acc, last)
+    }
+    return stream_slice(acc, 0, need)
+}
+
+// → dict {iv_c2s, iv_s2c, key_c2s, key_s2c[, mac_c2s, mac_s2c], cipher}
+// k_raw：32B 原始共享密钥；h：exchange hash(32B)；sid：session_id(32B)；cipher_name：协商到的 cipher
+function crypto_kdf_derive(k_raw, h, sid, cipher_name) :
+{
+    var stream kmpint = crypto_mpint_bytes(k_raw)
+    var bool gcm = false
+    var int ivlen = 16
+    if (cipher_name == `aes256-gcm@openssh.com`) {
+        gcm = true
+        ivlen = 12
+    }
+    var dict d = dict_new()
+    dict_set(d, `cipher`, cipher_name)
+    dict_set(d, `iv_c2s`, crypto_kdf_material(kmpint, h, sid, `A`, ivlen))
+    dict_set(d, `iv_s2c`, crypto_kdf_material(kmpint, h, sid, `B`, ivlen))
+    dict_set(d, `key_c2s`, crypto_kdf_material(kmpint, h, sid, `C`, 32))
+    dict_set(d, `key_s2c`, crypto_kdf_material(kmpint, h, sid, `D`, 32))
+    if (gcm) {
+        // AEAD 无独立 MAC（RFC 5647 §3）：不取 E/F
+        dict_set(d, `mac_len`, 16)
+    } else {
+        dict_set(d, `mac_c2s`, crypto_kdf_material(kmpint, h, sid, `E`, 32))
+        dict_set(d, `mac_s2c`, crypto_kdf_material(kmpint, h, sid, `F`, 32))
+        dict_set(d, `mac_len`, 32)
+    }
+    return d
+}
+
+// session_id 锁定（首轮 KEX 的 H，此后不变，RFC 4253 §7.3）
+function crypto_set_session_id(h) :
+{
+    if (dict_has(STATE, `session_id`) == false) {
+        dict_set(STATE, `session_id`, h)
+    }
+    return dict_get(STATE, `session_id`)
+}
+
+function crypto_session_id() :
+{
+    return dict_get(STATE, `session_id`)
+}
+
+// ==================== 按包加解密门面（docs/01 §3.4，两后端）====================
+//
+// 契约：transport 负责 BPP 分帧（packet_length / padding_length / padding 组装与对齐）与读泵，
+//       本模块负责按方向、按后端加解密与 MAC/tag。seal/open 均针对「整包」。
+//   body = padding_length(1) || payload || padding（长度 = packet_length）
+//   gcm  ：wire = be32(packet_length) || AES-GCM(key,nonce,aad=be32(pl))(body) || tag(16)
+//   ctr+etm：wire = be32(pl) || CTR(body) || HMAC(32)
+//   ctr+非etm：wire = CTR(be32(pl) || body) || HMAC(32)（length 一并加密；整包 4+pl 为 16 的倍数）
+
+function crypto_backend_of(cipher_name) :
+{
+    if (cipher_name == `aes256-gcm@openssh.com`) {
+        return `aes256gcm`
+    }
+    if (cipher_name == `aes256-ctr`) {
+        return `aes256ctr`
+    }
+    throw `crypto_backend_of: 未知 cipher ` + to_string(cipher_name)
+}
+
+function crypto_etm_of(mac_name) :
+{
+    if (mac_name == `hmac-sha2-256-etm@openssh.com`) {
+        return true
+    }
+    return false
+}
+
+// 块大小（AES 恒 16），供 transport 计算 padding
+function crypto_block_size(cipher_name) :
+{
+    return 16
+}
+
+function crypto_dirstate(dir) :
+{
+    if (dir == `c2s`) {
+        return C2S
+    }
+    return S2C
+}
+
+// 初始化单方向 cipher 状态
+function crypto_init_dir(ds, cipher_name, mac_name, iv, key, mackey) :
+{
+    var string backend = crypto_backend_of(cipher_name)
+    dict_set(ds, `backend`, backend)
+    dict_set(ds, `key`, key)
+    if (backend == `aes256gcm`) {
+        // RFC 5647 §5.1/§7.1：初始 nonce = 完整 12 字节派生 IV（字母 A/B）。
+        // 4 字节 fixed 字段 = iv[0:4]；8 字节 invocation counter = iv[4:12]，初值为
+        // 派生所得（非 0），每包递增。与 OpenSSH crypt_gcm 一致。
+        dict_set(ds, `nonce`, iv)
+    } else {
+        var bool etm = crypto_etm_of(mac_name)
+        dict_set(ds, `etm`, etm)
+        dict_set(ds, `mac_key`, mackey)
+        if (etm) {
+            // etm：length 明文，body 非块对齐 → 用流式句柄跨包延续密钥流（crypto.md AES-CTR 一节）
+            dict_set(ds, `handle`, aes_ctr_new(key, iv))
+        } else {
+            // 非 etm：整包 4+pl 块对齐 → 用无状态 aes_ctr_crypt + 显式计数器（支持 length 窥视不推进）
+            dict_set(ds, `ctr`, iv)
+        }
+    }
+    return 0
+}
+
+// 从 kdf_derive 产物安装两个方向的密钥
+function crypto_install_keys(kdf, mac_name) :
+{
+    var string cipher_name = to_string(dict_get(kdf, `cipher`))
+    var any mc2s = crypto_nf()
+    var any ms2c = crypto_nf()
+    if (dict_has(kdf, `mac_c2s`)) {
+        mc2s = dict_get(kdf, `mac_c2s`)
+        ms2c = dict_get(kdf, `mac_s2c`)
+    }
+    crypto_init_dir(C2S, cipher_name, mac_name, dict_get(kdf, `iv_c2s`), dict_get(kdf, `key_c2s`), mc2s)
+    crypto_init_dir(S2C, cipher_name, mac_name, dict_get(kdf, `iv_s2c`), dict_get(kdf, `key_s2c`), ms2c)
+    return 0
+}
+
+function crypto_gcm_nonce(ds) :
+{
+    return dict_get(ds, `nonce`)
+}
+
+// 加密整包 → wire stream。seq 为 32-bit 包序号（transport 维护）
+function crypto_seal(dir, seq, packet_length, body) :
+{
+    var dict ds = crypto_dirstate(dir)
+    var string backend = to_string(dict_get(ds, `backend`))
+    if (backend == `aes256gcm`) {
+        var stream nonce = crypto_gcm_nonce(ds)
+        dict_set(ds, `nonce`, crypto_gcm_bump(nonce))
+        var stream aad = crypto_be32(packet_length)
+        var stream ct_tag = aes_256_gcm_encrypt(dict_get(ds, `key`), nonce, body, aad)
+        return stream_concat(aad, ct_tag)
+    }
+    // aes256-ctr
+    var bool etm = to_bool(dict_get(ds, `etm`))
+    var stream pl4 = crypto_be32(packet_length)
+    if (etm) {
+        var stream enc = aes_ctr_update(dict_get(ds, `handle`), body)
+        var list macin = list_new()
+        list_extend(macin, crypto_be32(seq))
+        list_extend(macin, pl4)
+        list_extend(macin, enc)
+        var list mac = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin)
+        var stream wire = stream_concat(pl4, enc)
+        return stream_concat(wire, mac)
+    }
+    // 非 etm：明文整包 = be32(pl) || body；MAC 覆盖明文
+    var stream plain_full = stream_concat(pl4, body)
+    var stream ctr = dict_get(ds, `ctr`)
+    var stream enc2 = aes_ctr_crypt(dict_get(ds, `key`), ctr, plain_full)
+    dict_set(ds, `ctr`, crypto_ctr_advance(ctr, bit_shr(stream_size(plain_full), 4)))
+    var list macin2 = list_new()
+    list_extend(macin2, crypto_be32(seq))
+    list_extend(macin2, plain_full)
+    var list mac2 = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin2)
+    return stream_concat(enc2, mac2)
+}
+
+// 解密整包 → body stream（padding_length||payload||padding）| notfound（MAC/tag 校验失败）
+// wire：完整整包字节；packet_length：已知的包长度（gcm/etm 明文可读；非 etm 由 crypto_peek_len 得到）
+function crypto_open(dir, seq, packet_length, wire) :
+{
+    var dict ds = crypto_dirstate(dir)
+    var string backend = to_string(dict_get(ds, `backend`))
+    var int wlen = stream_size(wire)
+    if (backend == `aes256gcm`) {
+        var stream nonce = crypto_gcm_nonce(ds)
+        var stream aad = crypto_be32(packet_length)
+        var stream ct_tag = stream_slice(wire, 4, wlen - 4)
+        var any pt = aes_256_gcm_decrypt(dict_get(ds, `key`), nonce, ct_tag, aad)
+        if (pt == null) {
+            return crypto_nf()
+        }
+        dict_set(ds, `nonce`, crypto_gcm_bump(nonce))
+        return pt
+    }
+    // aes256-ctr
+    var bool etm = to_bool(dict_get(ds, `etm`))
+    if (etm) {
+        // wire = be32(pl) || enc || mac(32)
+        var stream enc = stream_slice(wire, 4, wlen - 4 - 32)
+        var stream macgot = stream_slice(wire, wlen - 32, 32)
+        var list macin = list_new()
+        list_extend(macin, crypto_be32(seq))
+        list_extend(macin, crypto_be32(packet_length))
+        list_extend(macin, enc)
+        var list macexp = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin)
+        if (crypto_hexof(macexp) != crypto_hexof(macgot)) {
+            return crypto_nf()
+        }
+        return aes_ctr_update(dict_get(ds, `handle`), enc)
+    }
+    // 非 etm：wire = enc(4+pl) || mac(32)
+    var stream enc2 = stream_slice(wire, 0, wlen - 32)
+    var stream macgot2 = stream_slice(wire, wlen - 32, 32)
+    var stream ctr = dict_get(ds, `ctr`)
+    var stream plain_full = aes_ctr_crypt(dict_get(ds, `key`), ctr, enc2)
+    var list macin2 = list_new()
+    list_extend(macin2, crypto_be32(seq))
+    list_extend(macin2, plain_full)
+    var list macexp2 = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin2)
+    if (crypto_hexof(macexp2) != crypto_hexof(macgot2)) {
+        return crypto_nf()
+    }
+    dict_set(ds, `ctr`, crypto_ctr_advance(ctr, bit_shr(stream_size(enc2), 4)))
+    return stream_slice(plain_full, 4, stream_size(plain_full) - 4)
+}
+
+// 窥视整包长度（transport 读泵用）：
+//   gcm / ctr+etm：length 明文可读 → 直接返回 list_read_be32（不动 cipher 状态）
+//   ctr+非 etm：length 是密文 → 以当前计数器解出前 4 字节（不推进计数器；真正解密在 open 重做）
+// → int | notfound（rxbuf 尚不足 4 字节）
+function crypto_peek_len(dir, rxbuf) :
+{
+    var dict ds = crypto_dirstate(dir)
+    if (list_size(rxbuf) < 4) {
+        return crypto_nf()
+    }
+    var string backend = to_string(dict_get(ds, `backend`))
+    if (backend == `aes256gcm`) {
+        return bit_and(list_read_be32(rxbuf, 0), 0xFFFFFFFF)
+    }
+    if (to_bool(dict_get(ds, `etm`))) {
+        return bit_and(list_read_be32(rxbuf, 0), 0xFFFFFFFF)
+    }
+    var stream ctr = dict_get(ds, `ctr`)
+    var stream first4 = aes_ctr_crypt(dict_get(ds, `key`), ctr, stream_slice(rxbuf, 0, 4))
+    return bit_and(list_read_be32(first4, 0), 0xFFFFFFFF)
+}
+
+// 整包（含 MAC/tag）在 wire 上的总长度 → int | notfound
+function crypto_whole_packet_len(dir, packet_length) :
+{
+    var dict ds = crypto_dirstate(dir)
+    var string backend = to_string(dict_get(ds, `backend`))
+    if (backend == `aes256gcm`) {
+        return 4 + packet_length + 16
+    }
+    // ctr：4 + body(pl) + mac(32)；非 etm 的 pl 已含被加密的 4 字节口径由 transport 统一
+    return 4 + packet_length + 32
+}

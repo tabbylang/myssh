@@ -1,0 +1,839 @@
+// ssh_keys.tb — L1 私钥 / known_hosts / 公钥 blob（docs/01 §8）
+//
+// 职责：
+//   1) openssh-key-v1 私钥解析（cipher=none 明文 / aes256-ctr+bcrypt 有口令），三 keytype：
+//      ssh-ed25519 / ecdsa-sha2-nistp256 / ssh-rsa（容器 keytype=ssh-rsa，签名算法 rsa-sha2-256）；
+//   2) openssh-key-v1 序列化（供 keygen 落盘与往返自测）；
+//   3) keygen 包装（ed25519 / ecdsa 有内置 keygen；RSA 无内置 keygen，仅支持导入解析）；
+//   4) 公钥 blob 解析（§8.4）与 SHA256 指纹；
+//   5) known_hosts 行匹配 / TOFU 追加（§8.3）。
+//
+// 产出给 ssh_auth 的密钥 dict：{keytype, algo, blob, priv, pub, comment}——
+//   algo=签名算法名、blob=公钥 blob(stream)、priv=交 crypto_sign 的私钥材料：
+//     ssh-ed25519        → priv = 32B 种子(stream)
+//     ecdsa-sha2-nistp256→ priv = 32B 标量 D(stream)
+//     rsa-sha2-256       → priv = dict {n,d}（大端 stream，去前导零）
+//   解析失败统一返回 dict {error: code}（不静默跳过、不降级）。
+//
+// 依赖：ssh_wire（编解码）、ssh_crypto（pubkey_blob / sha256_raw / nf）。内置：base64_*、
+//   bcrypt_pbkdf、aes_ctr_crypt、crypto_random_bytes、ed25519_keygen、ec_p256_keygen、file_*、env_get。
+//
+// 遵守 Tabby 真实语法（反引号串、var 声明、function f(a, b) : 换行 {、块跨行、无 [] 下标、
+//   注释仅 //、notfound 经 type_of 判定、无三元、无 continue）。
+
+use ssh_wire as w
+use ssh_crypto as c
+
+// ==================== 哨兵与常量 ====================
+
+var dict __KEYS_NF_SRC = dict_new()
+
+function keys_nf() :
+{
+    return dict_get(__KEYS_NF_SRC, `__keys_missing__`)
+}
+
+function keys_err(code) :
+{
+    var dict d = dict_new()
+    dict_set(d, `error`, code)
+    return d
+}
+
+var string KEYS_MAGIC_TXT = `openssh-key-v1`    // 14 字节，后接一个 NUL 构成 15 字节 magic
+
+// 换行字节（不依赖反引号串的 \n 转义是否生效，直接由字节 10 构造，NUL 安全通道）
+function keys_nl() :
+{
+    var list l = list_new()
+    list_push(l, 10)
+    return bytes_to_str(l)
+}
+
+// 15 字节 magic = "openssh-key-v1" + 0x00
+function keys_magic() :
+{
+    var list l = list_new()
+    list_extend(l, str_to_stream(KEYS_MAGIC_TXT))
+    list_push(l, 0)
+    return list_to_stream(l)
+}
+
+function keys_home() :
+{
+    var string h = env_get(`HOME`)
+    if (str_byte_len(h) == 0) {
+        h = env_get(`USERPROFILE`)
+    }
+    return h
+}
+
+function keys_ssh_dir() :
+{
+    return keys_home() + `/.ssh`
+}
+
+// ==================== 通用字节助手 ====================
+
+// 两个 stream 逐字节相等（NUL 安全，不用 == 比较含 NUL 的字符串）
+function keys_stream_eq(a, b) :
+{
+    if (type_of(a) == `notfound` || type_of(b) == `notfound`) {
+        return 0
+    }
+    var int n = stream_size(a)
+    if (n != stream_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < n) {
+        if (stream_get(a, i) != stream_get(b, i)) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// 去掉大端字节串的前导 0x00（RSA mpint 体 → rsa_sign 期望的形态）
+function keys_strip_zeros(s) :
+{
+    var int n = stream_size(s)
+    var int i = 0
+    while (i < n && stream_get(s, i) == 0) {
+        i = i + 1
+    }
+    if (i == 0) {
+        return s
+    }
+    if (i >= n) {
+        return stream_new()
+    }
+    return stream_slice(s, i, n - i)
+}
+
+// 把去前导零的大端字节串按 SSH mpint 编码写入 buf（最高位为 1 时前补 0x00 符号位）
+function keys_put_mpint(buf, s) :
+{
+    var stream body = keys_strip_zeros(s)
+    var int n = stream_size(body)
+    if (n > 0 && stream_get(body, 0) >= 128) {
+        var list tmp = list_new()
+        list_push(tmp, 0)
+        list_extend(tmp, body)
+        body = list_to_stream(tmp)
+    }
+    w.wire_put_string(buf, body)
+    return 0
+}
+
+// 只保留 base64 字母表字符（从 PEM 正文剔除换行/空白，逐字符扫描，稳健）
+function keys_b64_clean(s) :
+{
+    var string allowed = `ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=`
+    var string out = ``
+    var int n = str_len(s)
+    var int i = 0
+    while (i < n) {
+        var string ch = str_char_at(s, i)
+        if (str_contains(allowed, ch) == 1) {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// PEM 正文按 70 字符折行（OpenSSH 惯例）
+function keys_pem_wrap(b64) :
+{
+    var string nl = keys_nl()
+    var string out = ``
+    var int n = str_byte_len(b64)
+    var int i = 0
+    while (i < n) {
+        var int take = 70
+        if (i + take > n) {
+            take = n - i
+        }
+        out = out + str_sub(b64, i, take) + nl
+        i = i + take
+    }
+    return out
+}
+
+// 从 PEM 文本抽取 OPENSSH PRIVATE KEY 的 base64 正文（已清洗）→ string | 空串
+function keys_pem_body(text) :
+{
+    var string beginm = `-----BEGIN OPENSSH PRIVATE KEY-----`
+    var string endm = `-----END OPENSSH PRIVATE KEY-----`
+    var int b = str_find(text, beginm)
+    if (b < 0) {
+        return ``
+    }
+    var int e = str_find(text, endm)
+    if (e < 0) {
+        return ``
+    }
+    var int start = b + str_byte_len(beginm)
+    if (e <= start) {
+        return ``
+    }
+    var string middle = str_sub(text, start, e - start)
+    return keys_b64_clean(middle)
+}
+
+// ==================== 公钥 blob 解析与指纹（§8.4）====================
+
+// blob → dict {algo, pub} | {error}
+//   ssh-ed25519 → pub=32B stream；ecdsa-sha2-nistp256 → pub={curve,q65}；ssh-rsa → pub={e,n}
+function keys_parse_public_blob(blob) :
+{
+    var list r1 = w.wire_take_string(blob, 0)
+    if (type_of(list_get(r1, 0)) == `notfound`) {
+        return keys_err(`bad_blob`)
+    }
+    var string algo = stream_to_str(list_get(r1, 0))
+    var int p = list_get(r1, 1)
+    var dict d = dict_new()
+    dict_set(d, `algo`, algo)
+    if (algo == `ssh-ed25519`) {
+        var list re = w.wire_take_string(blob, p)
+        var any pk = list_get(re, 0)
+        if (type_of(pk) == `notfound` || stream_size(pk) != 32) {
+            return keys_err(`bad_blob`)
+        }
+        dict_set(d, `pub`, pk)
+        return d
+    }
+    if (algo == `ecdsa-sha2-nistp256`) {
+        var list rc = w.wire_take_string(blob, p)
+        if (type_of(list_get(rc, 0)) == `notfound`) {
+            return keys_err(`bad_blob`)
+        }
+        var list rq = w.wire_take_string(blob, list_get(rc, 1))
+        var any q = list_get(rq, 0)
+        if (type_of(q) == `notfound` || stream_size(q) != 65) {
+            return keys_err(`bad_blob`)
+        }
+        if (stream_to_str(list_get(rc, 0)) != `nistp256`) {
+            return keys_err(`unsupported_curve`)
+        }
+        var dict pub = dict_new()
+        dict_set(pub, `curve`, `nistp256`)
+        dict_set(pub, `q`, q)
+        dict_set(d, `pub`, pub)
+        return d
+    }
+    if (algo == `ssh-rsa`) {
+        var list rre = w.wire_take_mpint_raw(blob, p)
+        if (type_of(list_get(rre, 0)) == `notfound`) {
+            return keys_err(`bad_blob`)
+        }
+        var list rrn = w.wire_take_mpint_raw(blob, list_get(rre, 1))
+        if (type_of(list_get(rrn, 0)) == `notfound`) {
+            return keys_err(`bad_blob`)
+        }
+        var dict rpub = dict_new()
+        dict_set(rpub, `e`, list_get(rre, 0))
+        dict_set(rpub, `n`, list_get(rrn, 0))
+        dict_set(d, `pub`, rpub)
+        return d
+    }
+    return keys_err(`unsupported_keytype`)
+}
+
+// blob → `SHA256:<base64 去填充>`（显示用；base64 编码 raw sha256 32B）
+function keys_fingerprint(blob) :
+{
+    var stream h = c.crypto_sha256_raw(blob)
+    var string b64 = base64_encode(h)
+    var int n = str_byte_len(b64)
+    while (n > 0 && str_sub(b64, n - 1, 1) == `=`) {
+        n = n - 1
+    }
+    return `SHA256:` + str_sub(b64, 0, n)
+}
+
+// ==================== openssh-key-v1 私钥解析（§8.1/§8.2）====================
+
+// 组装成功的密钥 dict
+function keys_build_key(keytype, algo, blob, priv, pub, comment) :
+{
+    var dict d = dict_new()
+    dict_set(d, `keytype`, keytype)
+    dict_set(d, `algo`, algo)
+    dict_set(d, `blob`, blob)
+    dict_set(d, `priv`, priv)
+    dict_set(d, `pub`, pub)
+    dict_set(d, `comment`, comment)
+    return d
+}
+
+// 解析明文私钥段（checkint 已剥离）→ key dict | {error}
+function keys_parse_private_section(sec) :
+{
+    var int q = 0
+    var list c1 = w.wire_take_u32(sec, q)
+    if (type_of(list_get(c1, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    q = list_get(c1, 1)
+    var list c2 = w.wire_take_u32(sec, q)
+    if (type_of(list_get(c2, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    q = list_get(c2, 1)
+    if (list_get(c1, 0) != list_get(c2, 0)) {
+        return keys_err(`passphrase_mismatch`)
+    }
+    var list kt = w.wire_take_string(sec, q)
+    if (type_of(list_get(kt, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var string keytype = stream_to_str(list_get(kt, 0))
+    q = list_get(kt, 1)
+
+    if (keytype == `ssh-ed25519`) {
+        var list rpk = w.wire_take_string(sec, q)
+        var any pk = list_get(rpk, 0)
+        if (type_of(pk) == `notfound` || stream_size(pk) != 32) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rpk, 1)
+        var list rsk = w.wire_take_string(sec, q)
+        var any sk = list_get(rsk, 0)
+        if (type_of(sk) == `notfound` || stream_size(sk) != 64) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rsk, 1)
+        // sk 后 32 字节须 == pk（自洽）
+        if (keys_stream_eq(stream_slice(sk, 32, 32), pk) == 0) {
+            return keys_err(`bad_format`)
+        }
+        var list rcm = w.wire_take_string(sec, q)
+        var string comment = ``
+        if (type_of(list_get(rcm, 0)) != `notfound`) {
+            comment = stream_to_str(list_get(rcm, 0))
+        }
+        var stream blob = c.crypto_pubkey_blob(`ssh-ed25519`, pk)
+        var stream seed = stream_slice(sk, 0, 32)
+        return keys_build_key(`ssh-ed25519`, `ssh-ed25519`, blob, seed, pk, comment)
+    }
+
+    if (keytype == `ecdsa-sha2-nistp256`) {
+        var list rcu = w.wire_take_string(sec, q)
+        if (type_of(list_get(rcu, 0)) == `notfound` || stream_to_str(list_get(rcu, 0)) != `nistp256`) {
+            return keys_err(`unsupported_curve`)
+        }
+        q = list_get(rcu, 1)
+        var list rq = w.wire_take_string(sec, q)
+        var any qq = list_get(rq, 0)
+        if (type_of(qq) == `notfound` || stream_size(qq) != 65) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rq, 1)
+        var list rd = w.wire_take_mpint32(sec, q)
+        var any dd = list_get(rd, 0)
+        if (type_of(dd) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rd, 1)
+        var list rcm2 = w.wire_take_string(sec, q)
+        var string comment2 = ``
+        if (type_of(list_get(rcm2, 0)) != `notfound`) {
+            comment2 = stream_to_str(list_get(rcm2, 0))
+        }
+        var stream blob2 = c.crypto_pubkey_blob(`ecdsa-sha2-nistp256`, qq)
+        return keys_build_key(`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp256`, blob2, dd, qq, comment2)
+    }
+
+    if (keytype == `ssh-rsa`) {
+        var list rn = w.wire_take_mpint_raw(sec, q)
+        if (type_of(list_get(rn, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rn, 1)
+        var list re2 = w.wire_take_mpint_raw(sec, q)
+        if (type_of(list_get(re2, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(re2, 1)
+        var list rd2 = w.wire_take_mpint_raw(sec, q)
+        if (type_of(list_get(rd2, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rd2, 1)
+        var list riq = w.wire_take_mpint_raw(sec, q)     // iqmp（跳过）
+        if (type_of(list_get(riq, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(riq, 1)
+        var list rp = w.wire_take_mpint_raw(sec, q)      // p（跳过）
+        if (type_of(list_get(rp, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rp, 1)
+        var list rq2 = w.wire_take_mpint_raw(sec, q)     // q（跳过）
+        if (type_of(list_get(rq2, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        q = list_get(rq2, 1)
+        var list rcm3 = w.wire_take_string(sec, q)
+        var string comment3 = ``
+        if (type_of(list_get(rcm3, 0)) != `notfound`) {
+            comment3 = stream_to_str(list_get(rcm3, 0))
+        }
+        var stream nn = keys_strip_zeros(list_get(rn, 0))
+        var stream ee = keys_strip_zeros(list_get(re2, 0))
+        var stream ddd = keys_strip_zeros(list_get(rd2, 0))
+        var dict pubrsa = dict_new()
+        dict_set(pubrsa, `e`, ee)
+        dict_set(pubrsa, `n`, nn)
+        var dict privrsa = dict_new()
+        dict_set(privrsa, `n`, nn)
+        dict_set(privrsa, `d`, ddd)
+        var stream blob3 = c.crypto_pubkey_blob(`ssh-rsa`, pubrsa)
+        return keys_build_key(`ssh-rsa`, `rsa-sha2-256`, blob3, privrsa, pubrsa, comment3)
+    }
+
+    return keys_err(`unsupported_keytype`)
+}
+
+// 解析已 base64 解码的二进制（stream）→ key dict | {error}
+function keys_parse_openssh_v1(bin, passphrase) :
+{
+    if (stream_size(bin) < 15) {
+        return keys_err(`bad_format`)
+    }
+    var stream magic = keys_magic()
+    var int mi = 0
+    while (mi < 15) {
+        if (stream_get(bin, mi) != stream_get(magic, mi)) {
+            return keys_err(`bad_magic`)
+        }
+        mi = mi + 1
+    }
+    var int p = 15
+    var list rci = w.wire_take_string(bin, p)
+    if (type_of(list_get(rci, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var string cipher = stream_to_str(list_get(rci, 0))
+    p = list_get(rci, 1)
+    var list rkd = w.wire_take_string(bin, p)
+    if (type_of(list_get(rkd, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var string kdf = stream_to_str(list_get(rkd, 0))
+    p = list_get(rkd, 1)
+    var list rko = w.wire_take_string(bin, p)
+    if (type_of(list_get(rko, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var stream kdfopt = list_get(rko, 0)
+    p = list_get(rko, 1)
+    var list rnk = w.wire_take_u32(bin, p)
+    if (type_of(list_get(rnk, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    p = list_get(rnk, 1)
+    var list rpb = w.wire_take_string(bin, p)     // 内嵌 pubkey blob（自洽校验用）
+    if (type_of(list_get(rpb, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var stream pubblob = list_get(rpb, 0)
+    p = list_get(rpb, 1)
+    var list rsec = w.wire_take_string(bin, p)    // 明文/密文私钥段
+    if (type_of(list_get(rsec, 0)) == `notfound`) {
+        return keys_err(`bad_format`)
+    }
+    var stream section = list_get(rsec, 0)
+
+    // 白名单校验
+    if (cipher != `none` && cipher != `aes256-ctr`) {
+        return keys_err(`unsupported_cipher`)
+    }
+    if (kdf != `none` && kdf != `bcrypt`) {
+        return keys_err(`unsupported_kdf`)
+    }
+    if (cipher == `none` && kdf != `none`) {
+        return keys_err(`bad_format`)
+    }
+    if (cipher != `none` && kdf != `bcrypt`) {
+        return keys_err(`bad_format`)
+    }
+
+    // 有口令：bcrypt_pbkdf 派生 48B（32 key + 16 ctr），aes_ctr_crypt 解密
+    if (cipher == `aes256-ctr`) {
+        if (str_byte_len(to_string(passphrase)) == 0) {
+            return keys_err(`passphrase_required`)
+        }
+        var list rsalt = w.wire_take_string(kdfopt, 0)
+        if (type_of(list_get(rsalt, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        var list rrounds = w.wire_take_u32(kdfopt, list_get(rsalt, 1))
+        if (type_of(list_get(rrounds, 0)) == `notfound`) {
+            return keys_err(`bad_format`)
+        }
+        var stream keyiv = bcrypt_pbkdf(passphrase, list_get(rsalt, 0), list_get(rrounds, 0), 48)
+        var stream k32 = stream_slice(keyiv, 0, 32)
+        var stream iv16 = stream_slice(keyiv, 32, 16)
+        section = aes_ctr_crypt(k32, iv16, section)
+    }
+
+    var any key = keys_parse_private_section(section)
+    if (dict_has(key, `error`)) {
+        return key
+    }
+    // 自洽：私钥段推导出的 blob 须与内嵌 pubkey blob 逐字节相等
+    if (keys_stream_eq(dict_get(key, `blob`), pubblob) == 0) {
+        return keys_err(`pubkey_mismatch`)
+    }
+    return key
+}
+
+// 从 PEM 文本解析 → key dict | {error}
+function keys_parse_pem(text, passphrase) :
+{
+    var string b64 = keys_pem_body(text)
+    if (str_byte_len(b64) == 0) {
+        return keys_err(`no_pem`)
+    }
+    var stream bin = str_to_stream(base64_decode(b64))
+    return keys_parse_openssh_v1(bin, passphrase)
+}
+
+// 从文件加载私钥 → key dict | {error}
+function keys_load_private(path, passphrase) :
+{
+    if (file_exists(path) == 0) {
+        return keys_err(`no_file`)
+    }
+    var string text = file_read(path)
+    if (str_byte_len(text) == 0) {
+        return keys_err(`empty_file`)
+    }
+    return keys_parse_pem(text, passphrase)
+}
+
+// ==================== openssh-key-v1 序列化（往返自测 / keygen 落盘）====================
+
+// 私钥段内部（checkint 起）按 keytype 追加字段到 buf（不含 padding）
+function keys_put_priv_fields(buf, key) :
+{
+    var string keytype = to_string(dict_get(key, `keytype`))
+    w.wire_put_string(buf, keytype)
+    if (keytype == `ssh-ed25519`) {
+        var stream pk = dict_get(key, `pub`)
+        var stream seed = dict_get(key, `priv`)
+        w.wire_put_string(buf, pk)
+        w.wire_put_string(buf, stream_concat(seed, pk))
+        w.wire_put_string(buf, to_string(dict_get(key, `comment`)))
+        return 0
+    }
+    if (keytype == `ecdsa-sha2-nistp256`) {
+        w.wire_put_string(buf, `nistp256`)
+        w.wire_put_string(buf, dict_get(key, `pub`))
+        w.wire_put_mpint32(buf, dict_get(key, `priv`))
+        w.wire_put_string(buf, to_string(dict_get(key, `comment`)))
+        return 0
+    }
+    if (keytype == `ssh-rsa`) {
+        var dict pub = dict_get(key, `pub`)
+        var dict priv = dict_get(key, `priv`)
+        keys_put_mpint(buf, dict_get(pub, `n`))
+        keys_put_mpint(buf, dict_get(pub, `e`))
+        keys_put_mpint(buf, dict_get(priv, `d`))
+        // iqmp/p/q：往返自测不需要真实 CRT 分量，占位填 n（解析时跳过）
+        keys_put_mpint(buf, dict_get(pub, `n`))
+        keys_put_mpint(buf, dict_get(pub, `n`))
+        keys_put_mpint(buf, dict_get(pub, `n`))
+        w.wire_put_string(buf, to_string(dict_get(key, `comment`)))
+        return 0
+    }
+    return 0
+}
+
+// 追加逐字节递增 padding 使总长对齐 blocksize
+function keys_put_padding(buf, blocksize) :
+{
+    var int len = list_size(buf)
+    var int padn = blocksize - (len % blocksize)
+    if (padn == blocksize) {
+        padn = 0
+    }
+    var int k = 1
+    while (k <= padn) {
+        list_push(buf, k)
+        k = k + 1
+    }
+    return 0
+}
+
+// key dict + passphrase → openssh-key-v1 PEM 文本（passphrase 空 → cipher=none）
+function keys_serialize_pem(key, passphrase) :
+{
+    var int encrypted = 0
+    if (str_byte_len(to_string(passphrase)) > 0) {
+        encrypted = 1
+    }
+    var int blocksize = 8
+    if (encrypted == 1) {
+        blocksize = 16
+    }
+
+    // 私钥段（checkint‖checkint‖keytype…‖comment‖padding）
+    var list sec = list_new()
+    var stream rnd = crypto_random_bytes(4)
+    var int chk = stream_get(rnd, 0) * 16777216
+    chk = chk + stream_get(rnd, 1) * 65536
+    chk = chk + stream_get(rnd, 2) * 256
+    chk = chk + stream_get(rnd, 3)
+    w.wire_put_u32(sec, chk)
+    w.wire_put_u32(sec, chk)
+    keys_put_priv_fields(sec, key)
+    keys_put_padding(sec, blocksize)
+    var stream secstream = list_to_stream(sec)
+
+    // 有口令：bcrypt_pbkdf + aes256-ctr 加密私钥段
+    var string ciphername = `none`
+    var string kdfname = `none`
+    var stream kdfopt = stream_new()
+    if (encrypted == 1) {
+        ciphername = `aes256-ctr`
+        kdfname = `bcrypt`
+        var stream salt = crypto_random_bytes(16)
+        var int rounds = 16
+        var list ko = list_new()
+        w.wire_put_string(ko, salt)
+        w.wire_put_u32(ko, rounds)
+        kdfopt = list_to_stream(ko)
+        var stream keyiv = bcrypt_pbkdf(passphrase, salt, rounds, 48)
+        secstream = aes_ctr_crypt(stream_slice(keyiv, 0, 32), stream_slice(keyiv, 32, 16), secstream)
+    }
+
+    var list out = list_new()
+    list_extend(out, keys_magic())
+    w.wire_put_string(out, ciphername)
+    w.wire_put_string(out, kdfname)
+    w.wire_put_string(out, kdfopt)
+    w.wire_put_u32(out, 1)
+    w.wire_put_string(out, dict_get(key, `blob`))
+    w.wire_put_string(out, secstream)
+
+    var string b64 = base64_encode(list_to_stream(out))
+    var string nl = keys_nl()
+    var string pem = `-----BEGIN OPENSSH PRIVATE KEY-----` + nl
+    pem = pem + keys_pem_wrap(b64)
+    pem = pem + `-----END OPENSSH PRIVATE KEY-----` + nl
+    return pem
+}
+
+// ==================== keygen 包装（ed25519 / ecdsa）====================
+
+// 生成新密钥 → key dict | {error}（RSA 无内置 keygen，仅支持导入）
+function keys_generate(keytype, comment) :
+{
+    if (keytype == `ssh-ed25519`) {
+        var dict kp = ed25519_keygen()
+        var stream seed = dict_get(kp, `private`)
+        var stream pk = dict_get(kp, `public`)
+        var stream blob = c.crypto_pubkey_blob(`ssh-ed25519`, pk)
+        return keys_build_key(`ssh-ed25519`, `ssh-ed25519`, blob, seed, pk, comment)
+    }
+    if (keytype == `ecdsa-sha2-nistp256`) {
+        var dict kp2 = ec_p256_keygen()
+        var stream d = dict_get(kp2, `private`)
+        var stream q = dict_get(kp2, `public`)
+        var stream blob2 = c.crypto_pubkey_blob(`ecdsa-sha2-nistp256`, q)
+        return keys_build_key(`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp256`, blob2, d, q, comment)
+    }
+    return keys_err(`unsupported_keytype`)
+}
+
+// authorized_keys / id_*.pub 行：`<keytype> <base64 blob> <comment>`
+function keys_pubkey_line(key) :
+{
+    var string kt = to_string(dict_get(key, `keytype`))
+    var string b64 = base64_encode(dict_get(key, `blob`))
+    var string cm = to_string(dict_get(key, `comment`))
+    if (str_byte_len(cm) == 0) {
+        return kt + ` ` + b64
+    }
+    return kt + ` ` + b64 + ` ` + cm
+}
+
+// ==================== known_hosts（§8.3）====================
+
+function keys_host_pattern(host, port) :
+{
+    if (port == 22) {
+        return to_string(host)
+    }
+    return `[` + to_string(host) + `]:` + to_string(port)
+}
+
+// 单模式通配匹配（`*` 匹配任意子串；否则精确相等）
+function keys_glob_match(pat, target) :
+{
+    if (pat == `*`) {
+        return 1
+    }
+    if (str_contains(pat, `*`) == 0) {
+        if (pat == target) {
+            return 1
+        }
+        return 0
+    }
+    var list segs = str_split(pat, `*`)
+    var int n = list_size(segs)
+    var int pos = 0
+    var string first = to_string(list_get(segs, 0))
+    if (str_byte_len(first) > 0) {
+        if (str_starts_with(target, first) == 0) {
+            return 0
+        }
+        pos = str_byte_len(first)
+    }
+    var int i = 1
+    while (i < n - 1) {
+        var string mid = to_string(list_get(segs, i))
+        if (str_byte_len(mid) > 0) {
+            var int tlen = str_byte_len(target)
+            if (pos > tlen) {
+                return 0
+            }
+            var int f = str_find(str_sub(target, pos, tlen - pos), mid)
+            if (f < 0) {
+                return 0
+            }
+            pos = pos + f + str_byte_len(mid)
+        }
+        i = i + 1
+    }
+    var string last = to_string(list_get(segs, n - 1))
+    if (str_byte_len(last) > 0) {
+        if (str_ends_with(target, last) == 0) {
+            return 0
+        }
+    }
+    return 1
+}
+
+// 逗号分隔的 hostpatterns 是否命中 target（含 `!` 取反）
+function keys_pattern_match(hostpatterns, target) :
+{
+    var list parts = str_split(to_string(hostpatterns), `,`)
+    var int i = 0
+    var int matched = 0
+    while (i < list_size(parts)) {
+        var string pat = str_trim(to_string(list_get(parts, i)))
+        if (str_byte_len(pat) > 0) {
+            if (str_starts_with(pat, `!`) == 1) {
+                if (keys_glob_match(str_sub(pat, 1, str_byte_len(pat) - 1), target) == 1) {
+                    return 0
+                }
+            } else {
+                if (keys_glob_match(pat, target) == 1) {
+                    matched = 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return matched
+}
+
+// 把一行按空白切成字段列表（跳过空段）
+function keys_split_fields(line) :
+{
+    var list raw = str_split(to_string(line), ` `)
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(raw)) {
+        var string f = str_trim(to_string(list_get(raw, i)))
+        if (str_byte_len(f) > 0) {
+            list_push(out, f)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// 查 known_hosts → dict {status: match|mismatch|revoked|absent[, blob]}
+//   keytype 为服务端协商出的 blob 内算法名（ssh-ed25519 / ecdsa-sha2-nistp256 / ssh-rsa）
+function keys_known_hosts_lookup(path, host, port, keytype, blob) :
+{
+    var dict res = dict_new()
+    dict_set(res, `status`, `absent`)
+    if (file_exists(path) == 0) {
+        return res
+    }
+    var string target = keys_host_pattern(host, port)
+    var list lines = file_lines(path)
+    var int i = 0
+    while (i < list_size(lines)) {
+        var string line = str_trim(to_string(list_get(lines, i)))
+        i = i + 1
+        if (str_byte_len(line) == 0 || str_starts_with(line, `#`) == 1) {
+            // 空行/注释：跳过（用嵌套 if 避免 continue）
+        } else {
+            if (str_starts_with(line, `|1|`) == 1) {
+                dict_set(res, `hashed_seen`, 1)
+            } else {
+                var list f = keys_split_fields(line)
+                var int idx = 0
+                var string marker = ``
+                if (list_size(f) > 0 && str_starts_with(to_string(list_get(f, 0)), `@`) == 1) {
+                    marker = to_string(list_get(f, 0))
+                    idx = 1
+                }
+                if (list_size(f) >= idx + 3) {
+                    var string patterns = to_string(list_get(f, idx))
+                    var string kt = to_string(list_get(f, idx + 1))
+                    var string b64 = to_string(list_get(f, idx + 2))
+                    if (keys_pattern_match(patterns, target) == 1) {
+                        if (marker == `@revoked`) {
+                            dict_set(res, `status`, `revoked`)
+                            return res
+                        }
+                        if (marker == `@cert-authority`) {
+                            // 忽略（v1 不支持证书主机密钥）
+                            var int skipca = 1
+                        } else {
+                            if (kt == keytype) {
+                                var stream eblob = str_to_stream(base64_decode(b64))
+                                if (keys_stream_eq(eblob, blob) == 1) {
+                                    dict_set(res, `status`, `match`)
+                                    dict_set(res, `blob`, eblob)
+                                    return res
+                                }
+                                dict_set(res, `status`, `mismatch`)
+                                dict_set(res, `blob`, eblob)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // mismatch 优先于 absent 保留（若循环中出现过 mismatch 已写入 status）
+    return res
+}
+
+// TOFU 追加一行（hostpattern \t keytype \t base64 \t myssh-tofu）
+function keys_known_hosts_add(path, host, port, keytype, blob) :
+{
+    var string line = keys_host_pattern(host, port) + ` ` + keytype + ` ` + base64_encode(blob)
+    line = line + ` myssh-tofu` + keys_nl()
+    file_append(path, line)
+    return 0
+}
+
+// ~/.ssh/known_hosts 路径
+function keys_known_hosts_path() :
+{
+    return keys_ssh_dir() + `/known_hosts`
+}

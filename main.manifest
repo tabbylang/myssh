@@ -1,0 +1,14 @@
+name=myssh
+package=com.tabbyprojects.myssh
+appid=
+version=1.0
+author=linex
+icon=
+main=main
+mod=main
+mod=ssh_wire
+mod=ssh_crypto
+mod=ssh_transport
+mod=ssh_auth
+mod=ssh_channel
+mod=ssh_keys

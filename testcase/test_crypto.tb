@@ -1,0 +1,240 @@
+// test_crypto.tb — ssh_crypto 单元测试（M1 可测部分）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_crypto.tb
+//
+// 覆盖：能力探测 / 提议构造 / KEX 数学往返 / exchange hash / 密钥推导 / 三后端整包加解密往返。
+
+use ssh_wire as w
+use ssh_crypto as c
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function in_list(lst, name) :
+{
+    var int i = 0
+    var int n = list_size(lst)
+    while (i < n) {
+        if (to_string(list_get(lst, i)) == name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ==================== 1. 能力探测 ====================
+print(`== crypto_probe ==`)
+c.crypto_probe()
+check(`cap csprng`, to_bool(dict_get(c.CAPS, `csprng`)))
+check(`cap sha256`, to_bool(dict_get(c.CAPS, `sha256`)))
+check(`cap aes256gcm`, to_bool(dict_get(c.CAPS, `aes256gcm`)))
+check(`cap aes256ctr`, to_bool(dict_get(c.CAPS, `aes256ctr`)))
+check(`cap hmac_sha256`, to_bool(dict_get(c.CAPS, `hmac_sha256`)))
+check(`cap x25519`, to_bool(dict_get(c.CAPS, `x25519`)))
+check(`cap ecdh_p256`, to_bool(dict_get(c.CAPS, `ecdh_p256`)))
+
+// ==================== 2. 提议构造 ====================
+print(`== proposals ==`)
+var list kex = c.crypto_kex_proposals()
+check(`kex 首选 curve25519-sha256`, to_string(list_get(kex, 0)) == `curve25519-sha256`)
+check(`kex 含 ecdh-sha2-nistp256`, in_list(kex, `ecdh-sha2-nistp256`))
+var list hk = c.crypto_hostkey_proposals()
+check(`hostkey 首选 ssh-ed25519`, to_string(list_get(hk, 0)) == `ssh-ed25519`)
+check(`hostkey 含 rsa-sha2-256`, in_list(hk, `rsa-sha2-256`))
+var list cip = c.crypto_cipher_proposals()
+check(`cipher 首选 aes256-gcm`, to_string(list_get(cip, 0)) == `aes256-gcm@openssh.com`)
+check(`cipher 含 aes256-ctr`, in_list(cip, `aes256-ctr`))
+var list mac = c.crypto_mac_proposals()
+check(`mac 首选 etm`, to_string(list_get(mac, 0)) == `hmac-sha2-256-etm@openssh.com`)
+check(`mac 禁用 hmac-sha1`, in_list(mac, `hmac-sha1`) == false)
+var list comp = c.crypto_compression_proposals()
+check(`compression 仅 none`, list_size(comp) == 1 && to_string(list_get(comp, 0)) == `none`)
+
+// ==================== 3. KEX 数学往返 ====================
+print(`== kex math ==`)
+var dict a25 = c.crypto_kex_keypair(`curve25519-sha256`)
+var dict b25 = c.crypto_kex_keypair(`curve25519-sha256@libssh.org`)
+var stream s1 = c.crypto_kex_shared(`curve25519-sha256`, dict_get(a25, `private`), dict_get(b25, `public`))
+var stream s2 = c.crypto_kex_shared(`curve25519-sha256`, dict_get(b25, `private`), dict_get(a25, `public`))
+check(`curve25519 共享密钥一致`, stream_to_hexstr(s1) == stream_to_hexstr(s2))
+check(`curve25519 共享密钥 32B`, stream_size(s1) == 32)
+
+var dict ap = c.crypto_kex_keypair(`ecdh-sha2-nistp256`)
+var dict bp = c.crypto_kex_keypair(`ecdh-sha2-nistp256`)
+var stream p1 = c.crypto_kex_shared(`ecdh-sha2-nistp256`, dict_get(ap, `private`), dict_get(bp, `public`))
+var stream p2 = c.crypto_kex_shared(`ecdh-sha2-nistp256`, dict_get(bp, `private`), dict_get(ap, `public`))
+check(`nistp256 共享密钥一致`, stream_to_hexstr(p1) == stream_to_hexstr(p2))
+check(`nistp256 共享密钥 32B`, stream_size(p1) == 32)
+check(`nistp256 公钥 65B`, stream_size(dict_get(ap, `public`)) == 65)
+
+// ==================== 4. exchange hash ====================
+print(`== exchange hash ==`)
+var stream h1 = c.crypto_exchange_hash(`SSH-2.0-A`, `SSH-2.0-B`, str_to_stream(`ic`), str_to_stream(`is`),
+                                       str_to_stream(`ks`), s1, s2, s1)
+var stream h2 = c.crypto_exchange_hash(`SSH-2.0-A`, `SSH-2.0-B`, str_to_stream(`ic`), str_to_stream(`is`),
+                                       str_to_stream(`ks`), s1, s2, s1)
+check(`exchange hash 32B`, stream_size(h1) == 32)
+check(`exchange hash 确定性`, stream_to_hexstr(h1) == stream_to_hexstr(h2))
+var stream h3 = c.crypto_exchange_hash(`SSH-2.0-A`, `SSH-2.0-C`, str_to_stream(`ic`), str_to_stream(`is`),
+                                       str_to_stream(`ks`), s1, s2, s1)
+check(`exchange hash 输入敏感`, stream_to_hexstr(h1) != stream_to_hexstr(h3))
+
+// ==================== 5. 密钥推导 ====================
+print(`== kdf ==`)
+var stream kraw = hexstr_to_stream(`000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f`)
+var stream hh = hexstr_to_stream(`a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf`)
+var stream sid = hexstr_to_stream(`c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf`)
+
+var dict kgcm = c.crypto_kdf_derive(kraw, hh, sid, `aes256-gcm@openssh.com`)
+check(`gcm iv_c2s 12B`, stream_size(dict_get(kgcm, `iv_c2s`)) == 12)
+check(`gcm key_c2s 32B`, stream_size(dict_get(kgcm, `key_c2s`)) == 32)
+check(`gcm 无 mac_c2s`, dict_has(kgcm, `mac_c2s`) == false)
+check(`gcm mac_len 16`, dict_get(kgcm, `mac_len`) == 16)
+
+var dict kctr = c.crypto_kdf_derive(kraw, hh, sid, `aes256-ctr`)
+check(`ctr iv_c2s 16B`, stream_size(dict_get(kctr, `iv_c2s`)) == 16)
+check(`ctr key_c2s 32B`, stream_size(dict_get(kctr, `key_c2s`)) == 32)
+check(`ctr mac_c2s 32B`, stream_size(dict_get(kctr, `mac_c2s`)) == 32)
+check(`kdf 确定性`, stream_to_hexstr(dict_get(kctr, `key_c2s`)) == stream_to_hexstr(dict_get(c.crypto_kdf_derive(kraw, hh, sid, `aes256-ctr`), `key_c2s`)))
+check(`六方向字母互异`, stream_to_hexstr(dict_get(kctr, `iv_c2s`)) != stream_to_hexstr(dict_get(kctr, `iv_s2c`)))
+print(`  [golden] ctr key_c2s=` + stream_to_hexstr(dict_get(kctr, `key_c2s`)))
+
+// ==================== 6. 整包加解密往返（三后端）====================
+print(`== packet cipher roundtrip ==`)
+
+// 用同一份 c2s 材料初始化 C2S 与 S2C，构成回环：seal(c2s) ↔ open(s2c)
+function roundtrip_gcm() :
+{
+    var dict kd = c.crypto_kdf_derive(kraw, hh, sid, `aes256-gcm@openssh.com`)
+    c.crypto_init_dir(c.C2S, `aes256-gcm@openssh.com`, ``, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), c.crypto_nf())
+    c.crypto_init_dir(c.S2C, `aes256-gcm@openssh.com`, ``, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), c.crypto_nf())
+    var int seq = 0
+    var int i = 0
+    var bool allok = true
+    while (i < 3) {
+        var stream body = stream_concat(str_to_stream(`pad` + to_string(i)), crypto_random_bytes(20))
+        var int pl = stream_size(body)
+        var stream wire = c.crypto_seal(`c2s`, seq, pl, body)
+        var int peek = c.crypto_peek_len(`s2c`, wire)
+        var any opened = c.crypto_open(`s2c`, seq, pl, wire)
+        if (type_of(opened) == `notfound`) {
+            allok = false
+        } else {
+            if (peek != pl) {
+                allok = false
+            }
+            if (stream_to_hexstr(opened) != stream_to_hexstr(body)) {
+                allok = false
+            }
+        }
+        seq = seq + 1
+        i = i + 1
+    }
+    check(`gcm 多包往返（含 counter 递增）`, allok)
+}
+
+function roundtrip_ctr_etm() :
+{
+    var dict kd = c.crypto_kdf_derive(kraw, hh, sid, `aes256-ctr`)
+    var string macn = `hmac-sha2-256-etm@openssh.com`
+    c.crypto_init_dir(c.C2S, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    c.crypto_init_dir(c.S2C, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    var int seq = 100
+    var int i = 0
+    var bool allok = true
+    while (i < 3) {
+        // body 长度取 12 mod 16 之外的任意值（etm 下 body 非块对齐，验证句柄跨包延续）
+        var stream body = crypto_random_bytes(13 + i * 7)
+        var int pl = stream_size(body)
+        var stream wire = c.crypto_seal(`c2s`, seq, pl, body)
+        var int peek = c.crypto_peek_len(`s2c`, wire)
+        var any opened = c.crypto_open(`s2c`, seq, pl, wire)
+        if (type_of(opened) == `notfound`) {
+            allok = false
+        } else {
+            if (peek != pl) {
+                allok = false
+            }
+            if (stream_to_hexstr(opened) != stream_to_hexstr(body)) {
+                allok = false
+            }
+        }
+        seq = seq + 1
+        i = i + 1
+    }
+    check(`ctr+etm 多包往返（句柄延续）`, allok)
+}
+
+function roundtrip_ctr_nonetm() :
+{
+    var dict kd = c.crypto_kdf_derive(kraw, hh, sid, `aes256-ctr`)
+    var string macn = `hmac-sha2-256`
+    c.crypto_init_dir(c.C2S, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    c.crypto_init_dir(c.S2C, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    var int seq = 7
+    var int i = 0
+    var bool allok = true
+    while (i < 3) {
+        // 非 etm：整包 4+pl 须为 16 的倍数 → body(pl) 取 12 mod 16
+        var int pl = 12 + i * 16
+        var stream body = crypto_random_bytes(pl)
+        var stream wire = c.crypto_seal(`c2s`, seq, pl, body)
+        var int whole = c.crypto_whole_packet_len(`c2s`, pl)
+        var int peek = c.crypto_peek_len(`s2c`, wire)
+        var any opened = c.crypto_open(`s2c`, seq, pl, wire)
+        if (type_of(opened) == `notfound`) {
+            allok = false
+        } else {
+            if (peek != pl) {
+                allok = false
+            }
+            if (whole != stream_size(wire)) {
+                allok = false
+            }
+            if (stream_to_hexstr(opened) != stream_to_hexstr(body)) {
+                allok = false
+            }
+        }
+        seq = seq + 1
+        i = i + 1
+    }
+    check(`ctr+非etm 多包往返（无状态计数器 + length 窥视）`, allok)
+}
+
+function roundtrip_tamper() :
+{
+    var dict kd = c.crypto_kdf_derive(kraw, hh, sid, `aes256-ctr`)
+    var string macn = `hmac-sha2-256-etm@openssh.com`
+    c.crypto_init_dir(c.C2S, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    c.crypto_init_dir(c.S2C, `aes256-ctr`, macn, dict_get(kd, `iv_c2s`), dict_get(kd, `key_c2s`), dict_get(kd, `mac_c2s`))
+    var stream body = crypto_random_bytes(24)
+    var int pl = stream_size(body)
+    var stream wire = c.crypto_seal(`c2s`, 0, pl, body)
+    // 篡改密文一个字节（第 5 字节，位于 enc 区）
+    var list wb = list_new()
+    list_extend(wb, wire)
+    list_set(wb, 5, bit_xor(list_get(wb, 5), 0xFF))
+    var any opened = c.crypto_open(`s2c`, 0, pl, list_to_stream(wb))
+    check(`ctr+etm 篡改密文 → 验签失败 notfound`, type_of(opened) == `notfound`)
+}
+
+roundtrip_gcm()
+roundtrip_ctr_etm()
+roundtrip_ctr_nonetm()
+roundtrip_tamper()
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

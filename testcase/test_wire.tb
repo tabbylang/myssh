@@ -1,0 +1,215 @@
+// test_wire.tb — ssh_wire RFC 4251 编解码单元测试（M0）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; vm.exe testcase\test_wire.tb
+// 或：vm.exe testcase/test_wire.tb（TABBY_PATH 指向根，令 use ssh_wire 可解析）
+
+use ssh_wire as w
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function eqhex(name, got, want) :
+{
+    check(name + `  got=` + got + ` want=` + want, got == want)
+}
+
+// buf(list 0-255) → 小写 hex
+function hexof(buf) :
+{
+    return stream_to_hexstr(list_to_stream(buf))
+}
+
+print(`== u32 ==`)
+var list b1 = list_new()
+w.wire_put_u32(b1, 0x12345678)
+eqhex(`put_u32 0x12345678`, hexof(b1), `12345678`)
+var list b1z = list_new()
+w.wire_put_u32(b1z, 0)
+eqhex(`put_u32 0`, hexof(b1z), `00000000`)
+
+var stream d1 = hexstr_to_stream(`12345678`)
+var list r1 = w.wire_take_u32(d1, 0)
+check(`take_u32 value`, list_get(r1, 0) == 0x12345678)
+check(`take_u32 newpos`, list_get(r1, 1) == 4)
+
+print(`== u64 ==`)
+var list b2 = list_new()
+w.wire_put_u64(b2, 0x0102030405060708)
+eqhex(`put_u64 0x0102..08`, hexof(b2), `0102030405060708`)
+var list b2f = list_new()
+w.wire_put_u64(b2f, -1)
+eqhex(`put_u64 all-ones`, hexof(b2f), `ffffffffffffffff`)
+
+var stream d2 = hexstr_to_stream(`0102030405060708`)
+var list r2 = w.wire_take_u64(d2, 0)
+check(`take_u64 value`, list_get(r2, 0) == 0x0102030405060708)
+check(`take_u64 newpos`, list_get(r2, 1) == 8)
+
+print(`== bool ==`)
+var list b3 = list_new()
+w.wire_put_bool(b3, true)
+w.wire_put_bool(b3, false)
+eqhex(`put_bool true,false`, hexof(b3), `0100`)
+var stream d3 = hexstr_to_stream(`01`)
+var list r3 = w.wire_take_bool(d3, 0)
+check(`take_bool 1`, list_get(r3, 0) == 1)
+
+print(`== string（含 NUL 往返）==`)
+var list b4 = list_new()
+w.wire_put_string(b4, `abcd`)
+eqhex(`put_string abcd`, hexof(b4), `0000000461626364`)
+// 含 NUL：a \0 b
+var string nul = `a` + chr(0) + `b`
+var list b4n = list_new()
+w.wire_put_string(b4n, nul)
+eqhex(`put_string a\\0b`, hexof(b4n), `00000003610062`)
+var stream d4n = hexstr_to_stream(`00000003610062`)
+var list r4n = w.wire_take_string(d4n, 0)
+var any v4n = list_get(r4n, 0)
+check(`take_string a\\0b bytes`, stream_to_hexstr(v4n) == `610062`)
+check(`take_string newpos`, list_get(r4n, 1) == 7)
+
+print(`== mpint32（RFC 4251 §5）==`)
+// 0x80 → 00 00 00 02 00 80
+var list m80 = list_new()
+w.wire_put_mpint32(m80, hexstr_to_stream(`80`))
+eqhex(`put_mpint32 0x80`, hexof(m80), `000000020080`)
+// 0x1234 → 00 00 00 02 12 34
+var list m1234 = list_new()
+w.wire_put_mpint32(m1234, hexstr_to_stream(`1234`))
+eqhex(`put_mpint32 0x1234`, hexof(m1234), `000000021234`)
+// 全零 32B → 空 mpint（长度 0）
+var list mz = list_new()
+w.wire_put_mpint32(mz, hexstr_to_stream(`0000000000000000`))
+eqhex(`put_mpint32 all-zero`, hexof(mz), `00000000`)
+
+// 32B 定值往返（K 坐标场景）：编码后 take_mpint32 还原为 32B
+var string k32hex = `00000000000000000000000000000000aabbccddeeff00112233445566778899`
+var stream k32 = hexstr_to_stream(k32hex)
+var list mk = list_new()
+w.wire_put_mpint32(mk, k32)
+var stream enc = list_to_stream(mk)
+var list rk = w.wire_take_mpint32(enc, 0)
+var any kv = list_get(rk, 0)
+check(`mpint32 round-trip 32B`, stream_to_hexstr(kv) == k32hex)
+
+// 高位为 1 的 32B（需前置 00，编码体 33B）往返
+var string hi32hex = `ff00000000000000000000000000000000000000000000000000000000000001`
+var list mh = list_new()
+w.wire_put_mpint32(mh, hexstr_to_stream(hi32hex))
+var stream ench = list_to_stream(mh)
+// 编码体长度字段应为 33
+var list lenr = w.wire_take_u32(ench, 0)
+check(`mpint32 hi-bit len==33`, list_get(lenr, 0) == 33)
+var list rh = w.wire_take_mpint32(ench, 0)
+var any hv = list_get(rh, 0)
+check(`mpint32 hi-bit round-trip`, stream_to_hexstr(hv) == hi32hex)
+
+print(`== namelist ==`)
+var list items = list_new()
+list_push(items, `ecdh-sha2-nistp256`)
+list_push(items, `curve25519-sha256`)
+var list bn = list_new()
+w.wire_put_namelist(bn, items)
+var stream dn = list_to_stream(bn)
+var list rn = w.wire_take_namelist(dn, 0)
+var any nlv = list_get(rn, 0)
+check(`namelist size 2`, list_size(nlv) == 2)
+check(`namelist item0`, list_get(nlv, 0) == `ecdh-sha2-nistp256`)
+check(`namelist item1`, list_get(nlv, 1) == `curve25519-sha256`)
+// 空 namelist
+var list be = list_new()
+w.wire_put_namelist(be, list_new())
+eqhex(`put_namelist empty`, hexof(be), `00000000`)
+var list re = w.wire_take_namelist(list_to_stream(be), 0)
+check(`take_namelist empty size 0`, list_size(list_get(re, 0)) == 0)
+
+print(`== 越界 → notfound ==`)
+var stream short = hexstr_to_stream(`1234`)
+var list ro = w.wire_take_u32(short, 0)
+check(`take_u32 out-of-range notfound`, type_of(list_get(ro, 0)) == `notfound`)
+var stream trunc = hexstr_to_stream(`000000ff61`)  // 声称 255 字节但只有 1
+var list rt = w.wire_take_string(trunc, 0)
+check(`take_string length-overflow notfound`, type_of(list_get(rt, 0)) == `notfound`)
+
+print(`== pad_to_block ==`)
+var list bp = list_new()
+list_push(bp, 20)  // 1 字节 payload
+w.wire_put_string(bp, `xyz`)  // +4+3 = 8 → 总 payload n=9
+var int block = 16
+var int p = w.wire_pad_to_block(bp, block)
+var int total = 5 + list_size(bp)  // 4(len)+1(padlen)+payload+padding == 5+n+p
+check(`pad aligns to block(` + to_string(block) + `)`, total % block == 0)
+check(`pad >= 4`, p >= 4)
+
+print(``)
+print(`== wire_read_kexinit ==`)
+// 构造一个 KEXINIT 载荷并解析回来
+var list kb = list_new()
+list_push(kb, 20)
+var stream ck = crypto_random_bytes(16)
+list_extend(kb, ck)
+var list one = list_new()
+list_push(one, `x`)
+w.wire_put_namelist(kb, one)   // kex
+w.wire_put_namelist(kb, one)   // hostkey
+w.wire_put_namelist(kb, one)   // enc_c2s
+w.wire_put_namelist(kb, one)   // enc_s2c
+w.wire_put_namelist(kb, one)   // mac_c2s
+w.wire_put_namelist(kb, one)   // mac_s2c
+w.wire_put_namelist(kb, list_new())  // comp_c2s (empty)
+w.wire_put_namelist(kb, list_new())  // comp_s2c
+w.wire_put_namelist(kb, list_new())  // lang_c2s
+w.wire_put_namelist(kb, list_new())  // lang_s2c
+w.wire_put_bool(kb, false)
+w.wire_put_u32(kb, 0)
+var stream kdata = list_to_stream(kb)
+var dict kd = w.wire_read_kexinit(kdata)
+check(`kexinit msg==20`, dict_get(kd, `msg`) == 20)
+check(`kexinit no error`, dict_has(kd, `error`) == false)
+check(`kexinit kex list`, list_size(dict_get(kd, `kex`)) == 1)
+check(`kexinit first_kex_follows==0`, dict_get(kd, `first_kex_follows`) == 0)
+check(`kexinit cookie 16B`, stream_size(dict_get(kd, `cookie`)) == 16)
+
+print(``)
+print(`== hostkey/sig blob ==`)
+// ecdsa hostkey blob: string algo, string curve, string Q(65B)
+var list hb = list_new()
+w.wire_put_string(hb, `ecdsa-sha2-nistp256`)
+w.wire_put_string(hb, `nistp256`)
+var stream q = crypto_random_bytes(65)
+w.wire_put_string(hb, q)
+var dict hd = w.wire_read_hostkey_blob(list_to_stream(hb))
+check(`hostkey algo`, dict_get(hd, `algo`) == `ecdsa-sha2-nistp256`)
+check(`hostkey curve`, dict_get(hd, `curve`) == `nistp256`)
+check(`hostkey q 65B`, stream_size(dict_get(hd, `q`)) == 65)
+
+// ecdsa sig blob: string algo, string( string(r) ‖ string(s) )
+var list inner = list_new()
+w.wire_put_mpint32(inner, crypto_random_bytes(32))
+w.wire_put_mpint32(inner, crypto_random_bytes(32))
+var list sb = list_new()
+w.wire_put_string(sb, `ecdsa-sha2-nistp256`)
+w.wire_put_string(sb, list_to_stream(inner))
+var dict sd = w.wire_read_sig_blob(list_to_stream(sb))
+check(`sig algo`, dict_get(sd, `algo`) == `ecdsa-sha2-nistp256`)
+check(`sig raw64`, stream_size(dict_get(sd, `sig`)) == 64)
+
+print(``)
+print(`=================================`)
+print(`PASS=` + to_string(__pass) + `  FAIL=` + to_string(__fail))
+if (__fail == 0) {
+    print(`ALL WIRE TESTS PASSED`)
+} else {
+    print(`SOME TESTS FAILED`)
+}

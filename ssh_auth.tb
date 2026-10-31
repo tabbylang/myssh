@@ -1,0 +1,368 @@
+// ssh_auth.tb — L1 用户认证（RFC 4252）：USERAUTH 状态机
+//
+// 设计依据 docs/01-SSH协议层设计.md §9。依赖：ssh_wire（编解码）、ssh_transport（收发）、
+// ssh_crypto（签名 / session_id）。私钥文件解析（ssh_keys）尚未接入：publickey 路径接受
+// 「已加载的密钥材料 dict」（algo/blob/priv），待 ssh_keys 落地后由其填充。
+//
+// 认证前置（RFC 4252 §5）：NEWKEYS 后必须先发 SERVICE_REQUEST(service=`ssh-userauth`) 并等
+// SERVICE_ACCEPT(6)，才能发起首个 USERAUTH_REQUEST；USERAUTH_REQUEST 的 service 字段恒为
+// `ssh-connection`（认证成功后要启动的服务）。
+//
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块跨行、无 [] 下标、
+// 注释仅 //、notfound 经 type_of 判定、无三元）。
+
+use ssh_wire as w
+use ssh_transport as t
+use ssh_crypto as c
+
+// ==================== 消息号常量（RFC 4252 §4）====================
+
+var int SSH_MSG_SERVICE_REQUEST  = 5
+var int SSH_MSG_SERVICE_ACCEPT   = 6
+var int SSH_MSG_USERAUTH_REQUEST = 50
+var int SSH_MSG_USERAUTH_FAILURE = 51
+var int SSH_MSG_USERAUTH_SUCCESS = 52
+var int SSH_MSG_USERAUTH_BANNER  = 53
+var int SSH_MSG_USERAUTH_PK_OK   = 60
+
+var string USERAUTH_SERVICE = `ssh-userauth`    // SERVICE_REQUEST 请求的服务名
+var string AUTH_SERVICE     = `ssh-connection`  // USERAUTH_REQUEST 的 service 字段
+var int AUTH_MAX_TRIES      = 6                 // 对齐 OpenSSH MaxAuthTries 默认
+
+var dict AUTH = dict_new()            // {user, methods, tries, authenticated, error_code}
+var dict __AUTH_NF_SRC = dict_new()   // notfound 哨兵来源
+
+function auth_nf() :
+{
+    return dict_get(__AUTH_NF_SRC, `__auth_missing__`)
+}
+
+// 供调用方表达「无 publickey」：返回 notfound 哨兵
+function auth_nokey() :
+{
+    return auth_nf()
+}
+
+// ==================== 报文构造（纯函数，可单测）====================
+
+// SERVICE_REQUEST(5)：请求 ssh-userauth 服务
+function auth_build_service_request() :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_SERVICE_REQUEST)
+    w.wire_put_string(buf, USERAUTH_SERVICE)
+    return list_to_stream(buf)
+}
+
+// USERAUTH_REQUEST(50) method=none：探测服务端允许的认证方法
+function auth_build_none(user) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_USERAUTH_REQUEST)
+    w.wire_put_string(buf, user)
+    w.wire_put_string(buf, AUTH_SERVICE)
+    w.wire_put_string(buf, `none`)
+    return list_to_stream(buf)
+}
+
+// USERAUTH_REQUEST(50) method=password（不请求改密）
+function auth_build_password(user, password) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_USERAUTH_REQUEST)
+    w.wire_put_string(buf, user)
+    w.wire_put_string(buf, AUTH_SERVICE)
+    w.wire_put_string(buf, `password`)
+    w.wire_put_bool(buf, false)
+    w.wire_put_string(buf, password)
+    return list_to_stream(buf)
+}
+
+// USERAUTH_REQUEST(50) method=publickey 第一步（查询，sig_flag=FALSE）
+function auth_build_pk_query(user, algo, blob) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_USERAUTH_REQUEST)
+    w.wire_put_string(buf, user)
+    w.wire_put_string(buf, AUTH_SERVICE)
+    w.wire_put_string(buf, `publickey`)
+    w.wire_put_bool(buf, false)
+    w.wire_put_string(buf, algo)
+    w.wire_put_string(buf, blob)
+    return list_to_stream(buf)
+}
+
+// publickey 第二步「签名前缀」：sig_flag=TRUE，到 pubkey blob 为止（不含 signature）
+function auth_build_pk_sign_prefix(user, algo, blob) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_USERAUTH_REQUEST)
+    w.wire_put_string(buf, user)
+    w.wire_put_string(buf, AUTH_SERVICE)
+    w.wire_put_string(buf, `publickey`)
+    w.wire_put_bool(buf, true)
+    w.wire_put_string(buf, algo)
+    w.wire_put_string(buf, blob)
+    return list_to_stream(buf)
+}
+
+// 被签数据（RFC 4252 §7）：string(session_id) ‖ 请求报文副本（byte(50) 起到 signature 之前）
+function auth_sig_msg(session_id, prefix) :
+{
+    var list buf = list_new()
+    w.wire_put_string(buf, session_id)
+    list_extend(buf, prefix)
+    return list_to_stream(buf)
+}
+
+// 完整 publickey 签名请求 = 前缀 ‖ string(signature)
+function auth_build_pk_sign_full(prefix, signature) :
+{
+    var list buf = list_new()
+    list_extend(buf, prefix)
+    w.wire_put_string(buf, signature)
+    return list_to_stream(buf)
+}
+
+// ==================== 响应解析（纯函数）====================
+
+// payload 首字节消息号
+function auth_msg_type(payload) :
+{
+    return list_get(payload, 0)
+}
+
+// USERAUTH_FAILURE(51) → dict {methods: list[string], partial: 0|1} | nf
+// payload = byte(51) ‖ string(methods namelist) ‖ boolean(partial_success) ‖ string(lang)
+function auth_parse_failure(payload) :
+{
+    var list rm = w.wire_take_namelist(payload, 1)
+    var any mv = list_get(rm, 0)
+    if (type_of(mv) == `notfound`) {
+        return auth_nf()
+    }
+    var int pos = list_get(rm, 1)
+    var list rp = w.wire_take_bool(payload, pos)
+    var any pv = list_get(rp, 0)
+    if (type_of(pv) == `notfound`) {
+        return auth_nf()
+    }
+    var dict d = dict_new()
+    dict_set(d, `methods`, mv)
+    dict_set(d, `partial`, pv)
+    return d
+}
+
+// name-list 是否含某方法
+function auth_methods_has(methods, name) :
+{
+    var int i = 0
+    while (i < list_size(methods)) {
+        if (to_string(list_get(methods, i)) == name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 把一条响应归类为 dict {result: success|failure|unexpected[, methods, partial, msg]} | nf
+function auth_classify(m) :
+{
+    var int msg = list_get(m, 0)
+    var dict d = dict_new()
+    if (msg == SSH_MSG_USERAUTH_SUCCESS) {
+        dict_set(d, `result`, `success`)
+        return d
+    }
+    if (msg == SSH_MSG_USERAUTH_FAILURE) {
+        var any f = auth_parse_failure(m)
+        if (type_of(f) == `notfound`) {
+            return auth_nf()
+        }
+        dict_set(d, `result`, `failure`)
+        dict_set(d, `methods`, dict_get(f, `methods`))
+        dict_set(d, `partial`, dict_get(f, `partial`))
+        return d
+    }
+    dict_set(d, `result`, `unexpected`)
+    dict_set(d, `msg`, msg)
+    return d
+}
+
+// ==================== 网络编排（依赖 transport 收发）====================
+
+// 取一条非 BANNER 的响应（USERAUTH_BANNER(53) 可在任意时刻到达，跳过后继续等）
+function auth_recv_response(timeout_ms) :
+{
+    var int remain = timeout_ms
+    while (remain > 0) {
+        var any m = t.transport_recv_msg(remain)
+        if (type_of(m) == `notfound`) {
+            return auth_nf()
+        }
+        if (list_get(m, 0) != SSH_MSG_USERAUTH_BANNER) {
+            return m
+        }
+        remain = remain - 100
+    }
+    return auth_nf()
+}
+
+// 发 SERVICE_REQUEST(ssh-userauth) 并等 SERVICE_ACCEPT(6)。→ 0 | nf
+function auth_start_service(timeout_ms) :
+{
+    var int rc = t.transport_send_packet(auth_build_service_request())
+    if (rc < 0) {
+        return auth_nf()
+    }
+    var any m = auth_recv_response(timeout_ms)
+    if (type_of(m) == `notfound`) {
+        return auth_nf()
+    }
+    if (list_get(m, 0) != SSH_MSG_SERVICE_ACCEPT) {
+        return auth_nf()
+    }
+    return 0
+}
+
+// method=none 探测 → auth_classify 结果 | nf
+function auth_try_none(user, timeout_ms) :
+{
+    var int rc = t.transport_send_packet(auth_build_none(user))
+    if (rc < 0) {
+        return auth_nf()
+    }
+    var any m = auth_recv_response(timeout_ms)
+    if (type_of(m) == `notfound`) {
+        return auth_nf()
+    }
+    return auth_classify(m)
+}
+
+// method=password → auth_classify 结果 | nf
+function auth_try_password(user, password, timeout_ms) :
+{
+    var int rc = t.transport_send_packet(auth_build_password(user, password))
+    if (rc < 0) {
+        return auth_nf()
+    }
+    var any m = auth_recv_response(timeout_ms)
+    if (type_of(m) == `notfound`) {
+        return auth_nf()
+    }
+    return auth_classify(m)
+}
+
+// method=publickey 两步（查询 → 签名）→ auth_classify 结果 | nf
+// key = dict {algo: 签名算法名, blob: 公钥 blob, priv: 私钥材料}
+function auth_try_publickey(user, key, timeout_ms) :
+{
+    var string algo = to_string(dict_get(key, `algo`))
+    var stream blob = dict_get(key, `blob`)
+    // 第一步：查询（无签名）
+    var int rc = t.transport_send_packet(auth_build_pk_query(user, algo, blob))
+    if (rc < 0) {
+        return auth_nf()
+    }
+    var any m = auth_recv_response(timeout_ms)
+    if (type_of(m) == `notfound`) {
+        return auth_nf()
+    }
+    var int msg = list_get(m, 0)
+    if (msg != SSH_MSG_USERAUTH_PK_OK) {
+        // SUCCESS（极少见）或 FAILURE（密钥不被接受）→ 直接归类返回
+        return auth_classify(m)
+    }
+    // 第二步：签名（被签数据 = string(session_id) ‖ 签名前缀）
+    var stream prefix = auth_build_pk_sign_prefix(user, algo, blob)
+    var stream sid = c.crypto_session_id()
+    var stream sig = c.crypto_sign(algo, dict_get(key, `priv`), auth_sig_msg(sid, prefix))
+    if (type_of(sig) == `notfound`) {
+        return auth_nf()
+    }
+    var int rc2 = t.transport_send_packet(auth_build_pk_sign_full(prefix, sig))
+    if (rc2 < 0) {
+        return auth_nf()
+    }
+    var any m2 = auth_recv_response(timeout_ms)
+    if (type_of(m2) == `notfound`) {
+        return auth_nf()
+    }
+    return auth_classify(m2)
+}
+
+// 认证主编排：service_request → none 探测 → publickey（若有密钥且允许）→ password（若有口令且允许）
+//   password：空串表示不提供；key：auth_nokey() 表示不提供。
+//   → dict AUTH（authenticated=1 成功；否则见 error_code）| nf（协议/传输错误）
+function auth_run(user, password, key, timeout_ms) :
+{
+    dict_set(AUTH, `user`, user)
+    dict_set(AUTH, `tries`, 0)
+    dict_set(AUTH, `authenticated`, 0)
+    dict_set(AUTH, `methods`, list_new())
+    dict_set(AUTH, `error_code`, ``)
+
+    // 1. SERVICE_REQUEST(ssh-userauth) → SERVICE_ACCEPT
+    if (type_of(auth_start_service(timeout_ms)) == `notfound`) {
+        dict_set(AUTH, `error_code`, `service_request_failed`)
+        return AUTH
+    }
+
+    // 2. none 探测，拿到允许的方法列表
+    var any r = auth_try_none(user, timeout_ms)
+    dict_set(AUTH, `tries`, dict_get(AUTH, `tries`) + 1)
+    if (type_of(r) == `notfound`) {
+        dict_set(AUTH, `error_code`, `no_response`)
+        return AUTH
+    }
+    if (to_string(dict_get(r, `result`)) == `success`) {
+        dict_set(AUTH, `authenticated`, 1)
+        return AUTH
+    }
+    var list methods = list_new()
+    if (to_string(dict_get(r, `result`)) == `failure`) {
+        methods = dict_get(r, `methods`)
+    }
+    dict_set(AUTH, `methods`, methods)
+
+    // 3. publickey（若提供密钥且服务端允许）
+    if (type_of(key) != `notfound`) {
+        if (auth_methods_has(methods, `publickey`)) {
+            var any rp = auth_try_publickey(user, key, timeout_ms)
+            dict_set(AUTH, `tries`, dict_get(AUTH, `tries`) + 1)
+            if (type_of(rp) != `notfound`) {
+                if (to_string(dict_get(rp, `result`)) == `success`) {
+                    dict_set(AUTH, `authenticated`, 1)
+                    return AUTH
+                }
+                if (to_string(dict_get(rp, `result`)) == `failure`) {
+                    methods = dict_get(rp, `methods`)
+                    dict_set(AUTH, `methods`, methods)
+                }
+            }
+        }
+    }
+
+    // 4. password（若提供口令且服务端允许）
+    if (str_byte_len(to_string(password)) > 0) {
+        if (auth_methods_has(methods, `password`)) {
+            var any rw = auth_try_password(user, password, timeout_ms)
+            dict_set(AUTH, `tries`, dict_get(AUTH, `tries`) + 1)
+            if (type_of(rw) != `notfound`) {
+                if (to_string(dict_get(rw, `result`)) == `success`) {
+                    dict_set(AUTH, `authenticated`, 1)
+                    return AUTH
+                }
+            }
+        }
+    }
+
+    // 5. 失败
+    if (dict_get(AUTH, `tries`) >= AUTH_MAX_TRIES) {
+        dict_set(AUTH, `error_code`, `too_many_tries`)
+    } else {
+        dict_set(AUTH, `error_code`, `auth_failed`)
+    }
+    return AUTH
+}

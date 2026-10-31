@@ -1,0 +1,186 @@
+// test_keys.tb — ssh_keys 单测（M2 可离线部分）
+// 运行：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_keys.tb
+//
+// 覆盖：openssh-key-v1 序列化↔解析往返（ed25519/ecdsa，cipher=none 与有口令）、口令正/误/空、
+//       从文件加载、公钥 blob 解析、SHA256 指纹、签名↔验签往返、known_hosts 匹配/撤销/TOFU。
+// 会在 testcase/ 下写两个临时文件（每次运行覆盖）。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_keys as k
+
+var int __pass = 0
+var int __fail = 0
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function has_err(d) :
+{
+    return dict_has(d, `error`)
+}
+
+// 从 SSH signature blob 取内层原始签名（string(algo)‖string(inner) → inner）
+function sig_inner(sig) :
+{
+    var list r1 = w.wire_take_string(sig, 0)
+    var list r2 = w.wire_take_string(sig, list_get(r1, 1))
+    return list_get(r2, 0)
+}
+
+var stream MSG = str_to_stream(`myssh keys roundtrip message`)
+
+// ==================== 1. ed25519 往返（cipher=none）====================
+print(`== ed25519 roundtrip (none) ==`)
+var dict g1 = k.keys_generate(`ssh-ed25519`, `myssh@ed25519`)
+check(`ed25519 keygen 无错`, has_err(g1) == false)
+var stream blob1 = dict_get(g1, `blob`)
+var stream seed1 = dict_get(g1, `priv`)
+var stream pk1 = dict_get(g1, `pub`)
+
+var string pem1 = k.keys_serialize_pem(g1, ``)
+check(`PEM 含 BEGIN 标记`, str_contains(pem1, `-----BEGIN OPENSSH PRIVATE KEY-----`) == 1)
+check(`PEM 含 END 标记`, str_contains(pem1, `-----END OPENSSH PRIVATE KEY-----`) == 1)
+
+var string body1 = k.keys_pem_body(pem1)
+check(`pem_body 非空`, str_byte_len(body1) > 0)
+check(`pem_body 已清洗(仅 b64)`, str_byte_len(k.keys_b64_clean(body1)) == str_byte_len(body1))
+
+var dict p1 = k.keys_parse_pem(pem1, ``)
+check(`解析无错`, has_err(p1) == false)
+check(`keytype=ssh-ed25519`, to_string(dict_get(p1, `keytype`)) == `ssh-ed25519`)
+check(`algo=ssh-ed25519`, to_string(dict_get(p1, `algo`)) == `ssh-ed25519`)
+check(`blob 往返一致`, k.keys_stream_eq(dict_get(p1, `blob`), blob1) == 1)
+check(`priv(seed) 往返一致`, k.keys_stream_eq(dict_get(p1, `priv`), seed1) == 1)
+check(`pub(pk) 往返一致`, k.keys_stream_eq(dict_get(p1, `pub`), pk1) == 1)
+check(`comment 往返一致`, to_string(dict_get(p1, `comment`)) == `myssh@ed25519`)
+
+// 公钥 blob 解析
+var dict pb1 = k.keys_parse_public_blob(blob1)
+check(`parse_public_blob algo`, to_string(dict_get(pb1, `algo`)) == `ssh-ed25519`)
+check(`parse_public_blob pub==pk`, k.keys_stream_eq(dict_get(pb1, `pub`), pk1) == 1)
+
+// 指纹
+var string fp1 = k.keys_fingerprint(blob1)
+check(`指纹前缀 SHA256:`, str_starts_with(fp1, `SHA256:`) == 1)
+check(`指纹无 base64 填充=`, str_contains(fp1, `=`) == 0)
+var string fp1b = k.keys_fingerprint(blob1)
+check(`指纹确定性(同 blob 同指纹)`, fp1 == fp1b)
+
+// 签名↔验签往返（ed25519 内层为 raw 64B）
+var stream sig1 = c.crypto_sign(`ssh-ed25519`, dict_get(p1, `priv`), MSG)
+check(`crypto_sign 产出非空`, type_of(sig1) != `notfound` && stream_size(sig1) > 0)
+var stream inner1 = sig_inner(sig1)
+check(`ed25519 验签通过`, ed25519_verify(pk1, MSG, inner1) == true)
+
+// authorized_keys 行
+var string line1 = k.keys_pubkey_line(g1)
+check(`pubkey_line 以 keytype 开头`, str_starts_with(line1, `ssh-ed25519 `) == 1)
+check(`pubkey_line 含 comment`, str_contains(line1, `myssh@ed25519`) == 1)
+
+// ==================== 2. ed25519 有口令往返 ====================
+print(`== ed25519 roundtrip (passphrase) ==`)
+var string PASS = `s3cret-passphrase`
+var string pem2 = k.keys_serialize_pem(g1, PASS)
+check(`加密 PEM 含 BEGIN`, str_contains(pem2, `-----BEGIN OPENSSH PRIVATE KEY-----`) == 1)
+var dict p2 = k.keys_parse_pem(pem2, PASS)
+check(`正确口令解析无错`, has_err(p2) == false)
+check(`正确口令 priv 一致`, k.keys_stream_eq(dict_get(p2, `priv`), seed1) == 1)
+check(`正确口令 blob 一致`, k.keys_stream_eq(dict_get(p2, `blob`), blob1) == 1)
+
+var dict p2w = k.keys_parse_pem(pem2, `wrong-passphrase`)
+check(`错误口令 → passphrase_mismatch`, has_err(p2w) && to_string(dict_get(p2w, `error`)) == `passphrase_mismatch`)
+var dict p2e = k.keys_parse_pem(pem2, ``)
+check(`加密钥空口令 → passphrase_required`, has_err(p2e) && to_string(dict_get(p2e, `error`)) == `passphrase_required`)
+
+// ==================== 3. ecdsa-sha2-nistp256 往返 ====================
+print(`== ecdsa roundtrip ==`)
+var dict g3 = k.keys_generate(`ecdsa-sha2-nistp256`, `myssh@ecdsa`)
+check(`ecdsa keygen 无错`, has_err(g3) == false)
+var stream blob3 = dict_get(g3, `blob`)
+var stream q3 = dict_get(g3, `pub`)
+var string pem3 = k.keys_serialize_pem(g3, ``)
+var dict p3 = k.keys_parse_pem(pem3, ``)
+check(`ecdsa 解析无错`, has_err(p3) == false)
+check(`ecdsa keytype`, to_string(dict_get(p3, `keytype`)) == `ecdsa-sha2-nistp256`)
+check(`ecdsa algo`, to_string(dict_get(p3, `algo`)) == `ecdsa-sha2-nistp256`)
+check(`ecdsa blob 往返一致`, k.keys_stream_eq(dict_get(p3, `blob`), blob3) == 1)
+check(`ecdsa pub(Q) 往返一致`, k.keys_stream_eq(dict_get(p3, `pub`), q3) == 1)
+var dict pb3 = k.keys_parse_public_blob(blob3)
+check(`ecdsa parse_public_blob algo`, to_string(dict_get(pb3, `algo`)) == `ecdsa-sha2-nistp256`)
+check(`ecdsa parse_public_blob curve`, to_string(dict_get(dict_get(pb3, `pub`), `curve`)) == `nistp256`)
+// 签名↔验签（ecdsa 内层 = string(r mpint)‖string(s mpint)，拆回 raw 64B）
+var stream sig3 = c.crypto_sign(`ecdsa-sha2-nistp256`, dict_get(p3, `priv`), MSG)
+var stream inner3 = sig_inner(sig3)
+var list rr = w.wire_take_mpint32(inner3, 0)
+var list ss = w.wire_take_mpint32(inner3, list_get(rr, 1))
+var stream raw3 = stream_concat(list_get(rr, 0), list_get(ss, 0))
+check(`ecdsa raw sig=64B`, stream_size(raw3) == 64)
+check(`ecdsa 验签通过`, ec_p256_verify(q3, MSG, raw3) == true)
+
+// ==================== 4. 从文件加载 ====================
+print(`== load from file ==`)
+var string pempath = `testcase/tmp_keys_test.pem`
+file_write(pempath, pem1)
+var dict lf = k.keys_load_private(pempath, ``)
+check(`文件加载无错`, has_err(lf) == false)
+check(`文件加载 blob 一致`, k.keys_stream_eq(dict_get(lf, `blob`), blob1) == 1)
+var dict lmiss = k.keys_load_private(`testcase/__no_such_key__.pem`, ``)
+check(`缺失文件 → no_file`, has_err(lmiss) && to_string(dict_get(lmiss, `error`)) == `no_file`)
+
+// ==================== 5. known_hosts ====================
+print(`== known_hosts ==`)
+check(`host_pattern port22=host`, k.keys_host_pattern(`h1`, 22) == `h1`)
+check(`host_pattern 非22=[host]:port`, k.keys_host_pattern(`h1`, 2222) == `[h1]:2222`)
+check(`glob * 命中`, k.keys_glob_match(`*`, `anything`) == 1)
+check(`glob 精确命中`, k.keys_glob_match(`h1`, `h1`) == 1)
+check(`glob 不等不命中`, k.keys_glob_match(`h1`, `h2`) == 0)
+check(`glob 前缀通配`, k.keys_glob_match(`*.example.com`, `a.example.com`) == 1)
+check(`pattern 逗号列表命中`, k.keys_pattern_match(`h1,h2,h3`, `h2`) == 1)
+check(`pattern 取反命中→否`, k.keys_pattern_match(`h1,!h2`, `h2`) == 0)
+check(`pattern 取反不影响其他`, k.keys_pattern_match(`h1,!h2`, `h1`) == 1)
+
+var string khpath = `testcase/tmp_known_hosts`
+var string b64_1 = base64_encode(blob1)
+var string nl = k.keys_nl()
+var string kh = `# 注释行` + nl
+kh = kh + `` + nl
+kh = kh + `testhost ssh-ed25519 ` + b64_1 + nl
+kh = kh + `@revoked badhost ssh-ed25519 ` + b64_1 + nl
+kh = kh + `[phost]:2222 ssh-ed25519 ` + b64_1 + nl
+file_write(khpath, kh)
+
+var dict m1 = k.keys_known_hosts_lookup(khpath, `testhost`, 22, `ssh-ed25519`, blob1)
+check(`known_hosts 命中 match`, to_string(dict_get(m1, `status`)) == `match`)
+
+var dict g2 = k.keys_generate(`ssh-ed25519`, `other`)
+var dict m2 = k.keys_known_hosts_lookup(khpath, `testhost`, 22, `ssh-ed25519`, dict_get(g2, `blob`))
+check(`known_hosts blob 不等 → mismatch`, to_string(dict_get(m2, `status`)) == `mismatch`)
+
+var dict m3 = k.keys_known_hosts_lookup(khpath, `nothere`, 22, `ssh-ed25519`, blob1)
+check(`known_hosts 未命中 → absent`, to_string(dict_get(m3, `status`)) == `absent`)
+
+var dict m4 = k.keys_known_hosts_lookup(khpath, `badhost`, 22, `ssh-ed25519`, blob1)
+check(`known_hosts @revoked → revoked`, to_string(dict_get(m4, `status`)) == `revoked`)
+
+var dict m5 = k.keys_known_hosts_lookup(khpath, `phost`, 2222, `ssh-ed25519`, blob1)
+check(`known_hosts [host]:port 命中`, to_string(dict_get(m5, `status`)) == `match`)
+
+// TOFU 追加后应命中
+var dict before = k.keys_known_hosts_lookup(khpath, `newhost`, 22, `ssh-ed25519`, blob1)
+check(`TOFU 前 absent`, to_string(dict_get(before, `status`)) == `absent`)
+k.keys_known_hosts_add(khpath, `newhost`, 22, `ssh-ed25519`, blob1)
+var dict after = k.keys_known_hosts_lookup(khpath, `newhost`, 22, `ssh-ed25519`, blob1)
+check(`TOFU 追加后 match`, to_string(dict_get(after, `status`)) == `match`)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

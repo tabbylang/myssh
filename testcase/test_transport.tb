@@ -1,0 +1,217 @@
+// test_transport.tb — ssh_transport 纯函数单元测试（M1 可测部分）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_transport.tb
+//
+// 覆盖：banner 解析各分支 / BPP 填充与明文分帧往返 / KEXINIT 构造往返 /
+//       算法协商 first-common / KEX_ECDH_REPLY 解析。
+// 网络路径（握手、读泵）需真实 sshd，属 M1 验收步骤，不在此单测。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_transport as t
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function stream_of_list(lst) :
+{
+    return list_to_stream(lst)
+}
+
+// ==================== 1. banner 解析（RFC 4253 §4）====================
+print(`== parse_version_line ==`)
+var dict v1 = t.transport_parse_version_line(`SSH-2.0-OpenSSH_8.9`)
+check(`2.0 ok`, dict_has(v1, `ok`) && to_bool(dict_get(v1, `ok`)))
+check(`2.0 protver`, to_string(dict_get(v1, `protver`)) == `2.0`)
+check(`2.0 software`, to_string(dict_get(v1, `software`)) == `OpenSSH_8.9`)
+check(`2.0 raw 保留`, to_string(dict_get(v1, `raw`)) == `SSH-2.0-OpenSSH_8.9`)
+
+var dict v2 = t.transport_parse_version_line(`SSH-2.0-OpenSSH_8.9 Ubuntu-3 comment here`)
+check(`带空格 comments ok`, to_bool(dict_get(v2, `ok`)))
+check(`software 截到首空格`, to_string(dict_get(v2, `software`)) == `OpenSSH_8.9`)
+check(`comments 保留余下`, to_string(dict_get(v2, `comments`)) == `Ubuntu-3 comment here`)
+
+var dict v3 = t.transport_parse_version_line(`SSH-1.99-OpenSSH_7.4`)
+check(`1.99 视作 ok`, to_bool(dict_get(v3, `ok`)))
+
+var dict v4 = t.transport_parse_version_line(`SSH-1.5-ancient`)
+check(`1.x → ssh1_not_supported`, to_string(dict_get(v4, `error`)) == `ssh1_not_supported`)
+
+var dict v5 = t.transport_parse_version_line(`SSH-3.0-future`)
+check(`未知大版本 → banner_bad_version`, to_string(dict_get(v5, `error`)) == `banner_bad_version`)
+
+var dict v6 = t.transport_parse_version_line(`Welcome to the server`)
+check(`非 SSH- 前缀 → skip`, dict_has(v6, `skip`) && to_bool(dict_get(v6, `skip`)))
+
+var dict v7 = t.transport_parse_version_line(`SSH-2.0nodash`)
+check(`缺分隔横线 → banner_malformed`, to_string(dict_get(v7, `error`)) == `banner_malformed`)
+
+// ==================== 2. BPP 填充长度（RFC 4253 §6）====================
+print(`== pad_len ==`)
+// 明文阶段 block=8 prefix=4：(4+1+n+p) 须为 8 的倍数，p>=4
+var int i = 0
+var bool align8 = true
+while (i < 40) {
+    var int p = t.transport_pad_len(i, 8, 4, 4)
+    if ((5 + i + p) % 8 != 0) {
+        align8 = false
+    }
+    if (p < 4) {
+        align8 = false
+    }
+    i = i + 1
+}
+check(`block=8 prefix=4 对齐且 p>=4`, align8)
+
+// aes256-ctr block=16 prefix=4：(4+1+n+p) 须为 16 的倍数，p>=16
+var int j = 0
+var bool align16 = true
+while (j < 40) {
+    var int p16 = t.transport_pad_len(j, 16, 16, 4)
+    if ((5 + j + p16) % 16 != 0) {
+        align16 = false
+    }
+    if (p16 < 16) {
+        align16 = false
+    }
+    j = j + 1
+}
+check(`block=16 prefix=4 对齐且 p>=16（ctr）`, align16)
+
+// aes256-gcm block=16 prefix=0：仅 body(1+n+p)=packet_length 须为 16 的倍数（RFC 5647 §7.1）
+var int g = 0
+var bool alignGcm = true
+while (g < 40) {
+    var int pg = t.transport_pad_len(g, 16, 16, 0)
+    if ((1 + g + pg) % 16 != 0) {
+        alignGcm = false
+    }
+    if (pg < 16) {
+        alignGcm = false
+    }
+    g = g + 1
+}
+check(`block=16 prefix=0 仅 body 对齐（gcm，OpenSSH len%16==0）`, alignGcm)
+
+// ==================== 3. 明文分帧往返 ====================
+print(`== plaintext packet roundtrip ==`)
+function roundtrip_plain(n) :
+{
+    var list payload = list_new()
+    var int k = 0
+    while (k < n) {
+        list_push(payload, bit_and(k * 7 + 3, 255))
+        k = k + 1
+    }
+    var stream wire = t.transport_build_plaintext_packet(payload)
+    // 整包长 = 4 + packet_length，且为 8 的倍数
+    if (stream_size(wire) % 8 != 0) {
+        check(`明文整包 8 对齐 n=` + to_string(n), false)
+        return 0
+    }
+    var any back = t.transport_parse_plaintext_packet(wire)
+    if (type_of(back) == `notfound`) {
+        check(`明文往返 n=` + to_string(n), false)
+        return 0
+    }
+    check(`明文往返 n=` + to_string(n), stream_to_hexstr(back) == stream_to_hexstr(stream_of_list(payload)))
+    return 0
+}
+roundtrip_plain(1)
+roundtrip_plain(5)
+roundtrip_plain(16)
+roundtrip_plain(37)
+
+// 非法分帧 → notfound
+var list tiny = list_new()
+list_push(tiny, 0)
+list_push(tiny, 0)
+check(`过短明文包 → notfound`, type_of(t.transport_parse_plaintext_packet(stream_of_list(tiny))) == `notfound`)
+
+// ==================== 4. KEXINIT 构造往返（RFC 4253 §7.1）====================
+print(`== kexinit roundtrip ==`)
+c.crypto_probe()
+var stream ck = crypto_random_bytes(16)
+var stream ki = t.transport_build_kexinit(ck)
+var dict ski = w.wire_read_kexinit(ki)
+check(`KEXINIT 无解析错误`, dict_has(ski, `error`) == false)
+check(`KEXINIT msg=20`, dict_get(ski, `msg`) == 20)
+check(`KEXINIT cookie 16B`, stream_size(dict_get(ski, `cookie`)) == 16)
+check(`KEXINIT cookie 原样`, stream_to_hexstr(dict_get(ski, `cookie`)) == stream_to_hexstr(ck))
+check(`first_kex_follows = FALSE`, to_bool(dict_get(ski, `first_kex_follows`)) == false)
+check(`reserved = 0`, dict_get(ski, `reserved`) == 0)
+
+// namelist 与 ssh_crypto 提议一致
+function same_namelist(got, expect) :
+{
+    if (list_size(got) != list_size(expect)) {
+        return false
+    }
+    var int q = 0
+    while (q < list_size(got)) {
+        if (to_string(list_get(got, q)) != to_string(list_get(expect, q))) {
+            return false
+        }
+        q = q + 1
+    }
+    return true
+}
+check(`kex namelist 一致`, same_namelist(dict_get(ski, `kex`), c.crypto_kex_proposals()))
+check(`hostkey namelist 一致`, same_namelist(dict_get(ski, `hostkey`), c.crypto_hostkey_proposals()))
+check(`enc_c2s namelist 一致`, same_namelist(dict_get(ski, `enc_c2s`), c.crypto_cipher_proposals()))
+check(`enc_s2c namelist 一致`, same_namelist(dict_get(ski, `enc_s2c`), c.crypto_cipher_proposals()))
+check(`mac_c2s namelist 一致`, same_namelist(dict_get(ski, `mac_c2s`), c.crypto_mac_proposals()))
+check(`comp_c2s 仅 none`, same_namelist(dict_get(ski, `comp_c2s`), c.crypto_compression_proposals()))
+check(`lang_c2s 恒空`, list_size(dict_get(ski, `lang_c2s`)) == 0)
+check(`lang_s2c 恒空`, list_size(dict_get(ski, `lang_s2c`)) == 0)
+
+// ==================== 5. 算法协商 first-common ====================
+print(`== negotiate ==`)
+function mklist(a, b, cc) :
+{
+    var list l = list_new()
+    list_push(l, a)
+    list_push(l, b)
+    list_push(l, cc)
+    return l
+}
+var any n1 = t.transport_negotiate(mklist(`x`, `y`, `z`), mklist(`p`, `y`, `q`))
+check(`first-common 取客户端首个出现在服务端的项`, type_of(n1) != `notfound` && to_string(n1) == `y`)
+var any n2 = t.transport_negotiate(mklist(`a`, `b`, `c`), mklist(`c`, `b`, `f`))
+check(`客户端优先序：b 先于 c（即便 c 在服务端更前）`, to_string(n2) == `b`)
+var any n3 = t.transport_negotiate(mklist(`a`, `b`, `c`), mklist(`d`, `e`, `f`))
+check(`无交集 → notfound`, type_of(n3) == `notfound`)
+
+// ==================== 6. KEX_ECDH_REPLY 解析 ====================
+print(`== parse_ecdh_reply ==`)
+var list rb = list_new()
+list_push(rb, 31)
+w.wire_put_string(rb, str_to_stream(`hostkey-blob`))
+w.wire_put_string(rb, str_to_stream(`Q_S-pubkey`))
+w.wire_put_string(rb, str_to_stream(`signature-blob`))
+var dict rp = t.transport_parse_ecdh_reply(stream_of_list(rb))
+check(`ecdh_reply 无错误`, dict_has(rp, `error`) == false)
+check(`k_s 解析`, stream_to_str(dict_get(rp, `k_s`)) == `hostkey-blob`)
+check(`q_s 解析`, stream_to_str(dict_get(rp, `q_s`)) == `Q_S-pubkey`)
+check(`h_sig 解析`, stream_to_str(dict_get(rp, `h_sig`)) == `signature-blob`)
+
+// 非 31 首字节 → error
+var list bad = list_new()
+list_push(bad, 30)
+var dict rp2 = t.transport_parse_ecdh_reply(stream_of_list(bad))
+check(`非 KEX_ECDH_REPLY → error`, dict_has(rp2, `error`))
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

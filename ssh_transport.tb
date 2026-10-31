@@ -1,0 +1,705 @@
+// ssh_transport.tb — L1 传输层（BPP / banner / 读泵 / 发送 / KEX 状态机 / rekey）
+//
+// 设计依据 docs/01-SSH协议层设计.md §4、§5、§7。加密全部经 ssh_crypto（直用内置纯 C 原语）。
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : { ... }、块跨行、
+// 注释仅 //、无 [] 下标、notfound 经 type_of 判定）。
+//
+// 三铁律：单读者（socket 收只由读泵独占）、发送走 MX_TX 串行化、seq 每方向独立递增。
+
+use ssh_wire as w
+use ssh_crypto as c
+
+// ==================== 常量 ====================
+
+const string CLIENT_BANNER = `SSH-2.0-TabbyMySSH_1.0`
+const int MAX_PACKET = 33792          // 32768 + 1024
+
+const int SSH_MSG_DISCONNECT = 1
+const int SSH_MSG_SERVICE_REQUEST = 5
+const int SSH_MSG_SERVICE_ACCEPT = 6
+const int SSH_MSG_KEXINIT = 20
+const int SSH_MSG_NEWKEYS = 21
+const int SSH_MSG_KEX_ECDH_INIT = 30
+const int SSH_MSG_KEX_ECDH_REPLY = 31
+const int SSH_MSG_GLOBAL_REQUEST = 80
+
+// ==================== 连接状态 ====================
+
+var dict CONN = dict_new()            // sock/state/rxbuf/rxpos/seq_in/seq_out/v_c/v_s/i_c/i_s/algos/kex_priv…
+var dict __TP_NF_SRC = dict_new()     // notfound 哨兵来源
+var int MX_TX = mutex_create()
+var int MX_RX = mutex_create()
+
+function transport_nf() :
+{
+    return dict_get(__TP_NF_SRC, `__tp_missing__`)
+}
+
+function transport_fail(code, msg) :
+{
+    dict_set(CONN, `alive`, 0)
+    dict_set(CONN, `error_code`, code)
+    dict_set(CONN, `error_msg`, msg)
+    throw `transport[` + to_string(code) + `]: ` + to_string(msg)
+}
+
+// list/stream 通用切片 → stream
+function transport_slice(data, start, len) :
+{
+    if (type_of(data) == `stream`) {
+        return stream_slice(data, start, len)
+    }
+    return list_to_stream(list_slice(data, start, len))
+}
+
+// ==================== banner（RFC 4253 §4）====================
+
+// 我方 banner 字节（含 CRLF）
+function transport_client_banner_bytes() :
+{
+    return str_to_stream(CLIENT_BANNER + `\r\n`)
+}
+
+// 解析单行版本串（line 已去除行尾 CR/LF）→ dict
+//   非 SSH- 前缀：{skip:true}（服务端启动横幅，跳过）
+//   合法：{ok:true, protver, software, comments, raw}
+//   非法：{error:`ssh1_not_supported`|`banner_bad_version`|`banner_malformed`|`banner_line_too_long`, raw}
+function transport_parse_version_line(line) :
+{
+    var dict d = dict_new()
+    dict_set(d, `raw`, line)
+    if (str_byte_len(line) > 255) {
+        dict_set(d, `error`, `banner_line_too_long`)
+        return d
+    }
+    if (str_sub(line, 0, 4) != `SSH-`) {
+        dict_set(d, `skip`, true)
+        return d
+    }
+    var string rest = str_sub(line, 4, str_len(line) - 4)
+    var int dash = str_find(rest, `-`)
+    if (dash <= 0) {
+        dict_set(d, `error`, `banner_malformed`)
+        return d
+    }
+    var string protver = str_sub(rest, 0, dash)
+    var string after = str_sub(rest, dash + 1, str_len(rest) - dash - 1)
+    dict_set(d, `protver`, protver)
+    var int sp = str_find(after, ` `)
+    if (sp < 0) {
+        dict_set(d, `software`, after)
+        dict_set(d, `comments`, ``)
+    } else {
+        dict_set(d, `software`, str_sub(after, 0, sp))
+        dict_set(d, `comments`, str_sub(after, sp + 1, str_len(after) - sp - 1))
+    }
+    if (protver == `2.0`) {
+        dict_set(d, `ok`, true)
+        return d
+    }
+    if (protver == `1.99`) {
+        dict_set(d, `ok`, true)
+        return d
+    }
+    if (str_sub(protver, 0, 2) == `1.`) {
+        dict_set(d, `error`, `ssh1_not_supported`)
+        return d
+    }
+    dict_set(d, `error`, `banner_bad_version`)
+    return d
+}
+
+// ==================== BPP 分帧（RFC 4253 §6）====================
+
+// 填充长度 p：使 (prefix + 1 + payload_len + p) 为 block 倍数，p ≥ minpad（且 ≥4）
+//   prefix = 与 body 一同对齐、但不计入 payload_len 的前缀字节数：
+//     明文阶段 / aes256-ctr：prefix=4（length 字段被加密，属对齐区）
+//     aes256-gcm@openssh.com：prefix=0（length 字段是 AAD 不加密，仅 body 对齐，RFC 5647 §7.1）
+function transport_pad_len(payload_len, block, minpad, prefix) :
+{
+    var int p = block - ((prefix + 1 + payload_len) % block)
+    var int floor = minpad
+    if (floor < 4) {
+        floor = 4
+    }
+    if (p < floor) {
+        p = p + block
+    }
+    return p
+}
+
+// 明文阶段整包（KEX 前，block=8，无 MAC）：be32(packet_length) || padding_length || payload || padding
+function transport_build_plaintext_packet(payload) :
+{
+    var int n = list_size(payload)
+    var int p = transport_pad_len(n, 8, 4, 4)
+    var int packet_length = 1 + n + p
+    var list buf = list_new()
+    w.wire_put_u32(buf, packet_length)
+    list_push(buf, p)
+    list_extend(buf, payload)
+    list_extend(buf, crypto_random_bytes(p))
+    return list_to_stream(buf)
+}
+
+// 明文整包 → payload（padding_length||… 去掉，返回 msg 起的载荷）| notfound
+function transport_parse_plaintext_packet(wire) :
+{
+    var int size = list_size(wire)
+    if (size < 6) {
+        return transport_nf()
+    }
+    var int pl = bit_and(list_read_be32(wire, 0), 0xFFFFFFFF)
+    if (pl < 2 || 4 + pl > size) {
+        return transport_nf()
+    }
+    var int padlen = list_get(wire, 4)
+    var int payload_len = pl - 1 - padlen
+    if (payload_len < 1 || 5 + payload_len > size) {
+        return transport_nf()
+    }
+    return transport_slice(wire, 5, payload_len)
+}
+
+// 加密阶段：组 body(padding_length||payload||padding，block 对齐) → ssh_crypto.seal → wire
+function transport_seal(dir, seq, payload) :
+{
+    var string cipher_name = to_string(dict_get(CONN, `cipher_c2s`))
+    var int block = c.crypto_block_size(cipher_name)
+    // GCM：length 字段是 AAD（不加密），仅 body 需 16 对齐（RFC 5647 §7.1 / OpenSSH cipher.c）；
+    // CTR：length 一并加密，(4+packet_length) 对齐。
+    var int prefix = 4
+    if (c.crypto_backend_of(cipher_name) == `aes256gcm`) {
+        prefix = 0
+    }
+    var int n = list_size(payload)
+    var int p = transport_pad_len(n, block, block, prefix)
+    var int packet_length = 1 + n + p
+    var list body = list_new()
+    list_push(body, p)
+    list_extend(body, payload)
+    list_extend(body, crypto_random_bytes(p))
+    return c.crypto_seal(dir, seq, packet_length, list_to_stream(body))
+}
+
+// 加密整包 → payload | notfound（MAC/tag 失败或分帧非法）
+function transport_open(dir, seq, packet_length, wire) :
+{
+    var any body = c.crypto_open(dir, seq, packet_length, wire)
+    if (type_of(body) == `notfound`) {
+        return transport_nf()
+    }
+    var int blen = stream_size(body)
+    if (blen < 2) {
+        return transport_nf()
+    }
+    var int padlen = stream_get(body, 0)
+    var int payload_len = blen - 1 - padlen
+    if (payload_len < 1 || 1 + payload_len > blen) {
+        return transport_nf()
+    }
+    return stream_slice(body, 1, payload_len)
+}
+
+// ==================== KEXINIT 构造与协商（RFC 4253 §7.1）====================
+
+// → stream：msg(20) || cookie(16) || 10×name-list || follows(FALSE) || reserved(0)
+function transport_build_kexinit(ck) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_KEXINIT)
+    list_extend(buf, ck)
+    w.wire_put_namelist(buf, c.crypto_kex_proposals())
+    w.wire_put_namelist(buf, c.crypto_hostkey_proposals())
+    w.wire_put_namelist(buf, c.crypto_cipher_proposals())
+    w.wire_put_namelist(buf, c.crypto_cipher_proposals())
+    w.wire_put_namelist(buf, c.crypto_mac_proposals())
+    w.wire_put_namelist(buf, c.crypto_mac_proposals())
+    w.wire_put_namelist(buf, c.crypto_compression_proposals())
+    w.wire_put_namelist(buf, c.crypto_compression_proposals())
+    w.wire_put_namelist(buf, list_new())
+    w.wire_put_namelist(buf, list_new())
+    w.wire_put_bool(buf, false)
+    w.wire_put_u32(buf, 0)
+    return list_to_stream(buf)
+}
+
+// first-common（客户端优先序）→ string | notfound
+function transport_negotiate(client_list, server_list) :
+{
+    var int i = 0
+    var int n = list_size(client_list)
+    while (i < n) {
+        var string name = to_string(list_get(client_list, i))
+        var int j = 0
+        var int m = list_size(server_list)
+        while (j < m) {
+            if (to_string(list_get(server_list, j)) == name) {
+                return name
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return transport_nf()
+}
+
+function transport_neg_one(cat, client_list, server_list) :
+{
+    var any r = transport_negotiate(client_list, server_list)
+    if (type_of(r) == `notfound`) {
+        transport_fail(`no_common_algo`, `无共同 ` + cat + ` 算法`)
+    }
+    dict_set(CONN, cat, to_string(r))
+    return to_string(r)
+}
+
+// 从对端 KEXINIT dict（w.wire_read_kexinit 产物）协商全部类别，结果写入 CONN
+function transport_negotiate_all(ski) :
+{
+    transport_neg_one(`kex_algo`, c.crypto_kex_proposals(), dict_get(ski, `kex`))
+    transport_neg_one(`hostkey_algo`, c.crypto_hostkey_proposals(), dict_get(ski, `hostkey`))
+    transport_neg_one(`cipher_c2s`, c.crypto_cipher_proposals(), dict_get(ski, `enc_c2s`))
+    transport_neg_one(`cipher_s2c`, c.crypto_cipher_proposals(), dict_get(ski, `enc_s2c`))
+    transport_neg_one(`mac_c2s`, c.crypto_mac_proposals(), dict_get(ski, `mac_c2s`))
+    transport_neg_one(`mac_s2c`, c.crypto_mac_proposals(), dict_get(ski, `mac_s2c`))
+    var string comp_c2s = transport_neg_one(`comp_c2s`, c.crypto_compression_proposals(), dict_get(ski, `comp_c2s`))
+    transport_neg_one(`comp_s2c`, c.crypto_compression_proposals(), dict_get(ski, `comp_s2c`))
+    if (comp_c2s != `none`) {
+        transport_fail(`compression_unsupported`, `v1 仅支持 none 压缩，协商到 ` + comp_c2s)
+    }
+    if (to_string(dict_get(CONN, `cipher_c2s`)) != to_string(dict_get(CONN, `cipher_s2c`))) {
+        transport_fail(`asymmetric_cipher`, `v1 要求两方向同 cipher`)
+    }
+    return 0
+}
+
+// ==================== 握手期同步收发（明文）====================
+
+function transport_send_raw(bytes) :
+{
+    var int rc = tcp_send_bytes(dict_get(CONN, `sock`), bytes)
+    if (rc < 0) {
+        transport_fail(`send_failed`, `tcp_send_bytes 返回 ` + to_string(rc))
+    }
+    return rc
+}
+
+function transport_send_cleartext(payload) :
+{
+    var int rc = transport_send_raw(transport_build_plaintext_packet(payload))
+    // RFC 4253 §6.4：seq 计入每一个二进制包（含明文阶段），NEVER 于 NEWKEYS 重置。
+    // banner 非二进制包，不计（走 transport_send_raw）。
+    dict_set(CONN, `seq_out`, dict_get(CONN, `seq_out`) + 1)
+    return rc
+}
+
+// 从 rxbuf 丢弃前 n 字节（重建 + 游标归零；握手期包数少，O(n) 可接受）
+function transport_drop(n) :
+{
+    var list rxbuf = dict_get(CONN, `rxbuf`)
+    var int rxpos = dict_get(CONN, `rxpos`)
+    var int start = rxpos + n
+    var int total = list_size(rxbuf)
+    if (start >= total) {
+        dict_set(CONN, `rxbuf`, list_new())
+        dict_set(CONN, `rxpos`, 0)
+        return 0
+    }
+    dict_set(CONN, `rxbuf`, list_slice(rxbuf, start, total - start))
+    dict_set(CONN, `rxpos`, 0)
+    return 0
+}
+
+// 在 rxbuf[from:] 中找 LF(0x0A) 的位置（绝对下标），无则 -1
+function transport_find_lf(rxbuf, from) :
+{
+    var int i = from
+    var int n = list_size(rxbuf)
+    while (i < n) {
+        if (list_get(rxbuf, i) == 10) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// 读对端 banner（跳过非 SSH- 前缀行，含防恶意流上限）→ 版本行 dict
+function transport_read_banner() :
+{
+    var int skipped = 0
+    var int line_start = 0
+    while (1) {
+        var list rxbuf = dict_get(CONN, `rxbuf`)
+        var int lf = transport_find_lf(rxbuf, line_start)
+        if (lf >= 0) {
+            var stream lstream = list_to_stream(list_slice(rxbuf, line_start, lf - line_start))
+            var string line = stream_to_str(lstream)
+            if (str_len(line) > 0) {
+                if (str_sub(line, str_len(line) - 1, 1) == `\r`) {
+                    line = str_sub(line, 0, str_len(line) - 1)
+                }
+            }
+            var int consumed = lf + 1
+            var dict p = transport_parse_version_line(line)
+            if (dict_has(p, `skip`)) {
+                skipped = skipped + 1
+                if (skipped > 64) {
+                    transport_fail(`banner_too_many_lines`, `版本行前跳过超过 64 行`)
+                }
+                line_start = consumed
+            } else {
+                transport_drop(consumed)
+                if (dict_has(p, `error`)) {
+                    transport_fail(to_string(dict_get(p, `error`)), `banner: ` + line)
+                }
+                return p
+            }
+        } else {
+            if (list_size(rxbuf) > 8192) {
+                transport_fail(`banner_too_large`, `banner 区超过 8KB`)
+            }
+            var any chunk = tcp_recv_bytes(dict_get(CONN, `sock`), 1000)
+            if (type_of(chunk) == `notfound`) {
+                transport_fail(`peer_closed`, `banner 阶段对端关闭`)
+            }
+            var stream s = chunk
+            if (stream_size(s) > 0) {
+                list_extend(rxbuf, s)
+            }
+        }
+    }
+}
+
+// 读一个明文整包（握手期）→ payload | notfound
+function transport_read_cleartext() :
+{
+    while (1) {
+        var list rxbuf = dict_get(CONN, `rxbuf`)
+        var int rxpos = dict_get(CONN, `rxpos`)
+        var int avail = list_size(rxbuf) - rxpos
+        if (avail >= 5) {
+            var int pl = bit_and(list_read_be32(rxbuf, rxpos), 0xFFFFFFFF)
+            if (pl < 2 || pl > MAX_PACKET) {
+                transport_fail(`bad_packet_len`, `明文包长度非法 ` + to_string(pl))
+            }
+            var int need = 4 + pl
+            if (avail >= need) {
+                var stream pkt = list_to_stream(list_slice(rxbuf, rxpos, need))
+                dict_set(CONN, `rxpos`, rxpos + need)
+                var any payload = transport_parse_plaintext_packet(pkt)
+                if (type_of(payload) == `notfound`) {
+                    transport_fail(`bad_frame`, `明文包分帧非法`)
+                }
+                // RFC 4253 §6.4：seq_in 同样计入明文阶段每个二进制包
+                dict_set(CONN, `seq_in`, dict_get(CONN, `seq_in`) + 1)
+                return payload
+            }
+        }
+        var any chunk = tcp_recv_bytes(dict_get(CONN, `sock`), 1000)
+        if (type_of(chunk) == `notfound`) {
+            transport_fail(`peer_closed`, `握手期对端关闭`)
+        }
+        var stream s = chunk
+        if (stream_size(s) > 0) {
+            list_extend(rxbuf, s)
+        }
+    }
+}
+
+// ==================== KEX 全流程（docs/01 §5）====================
+
+// 解析 KEX_ECDH_REPLY(31)：string K_S || string Q_S || string H_sig → dict
+function transport_parse_ecdh_reply(payload) :
+{
+    var dict d = dict_new()
+    if (list_size(payload) < 1 || list_get(payload, 0) != SSH_MSG_KEX_ECDH_REPLY) {
+        dict_set(d, `error`, `expected KEX_ECDH_REPLY`)
+        return d
+    }
+    var int pos = 1
+    var list rks = w.wire_take_string(payload, pos)
+    if (type_of(list_get(rks, 0)) == `notfound`) {
+        dict_set(d, `error`, `K_S truncated`)
+        return d
+    }
+    dict_set(d, `k_s`, list_get(rks, 0))
+    pos = list_get(rks, 1)
+    var list rqs = w.wire_take_string(payload, pos)
+    if (type_of(list_get(rqs, 0)) == `notfound`) {
+        dict_set(d, `error`, `Q_S truncated`)
+        return d
+    }
+    dict_set(d, `q_s`, list_get(rqs, 0))
+    pos = list_get(rqs, 1)
+    var list rsig = w.wire_take_string(payload, pos)
+    if (type_of(list_get(rsig, 0)) == `notfound`) {
+        dict_set(d, `error`, `H_sig truncated`)
+        return d
+    }
+    dict_set(d, `h_sig`, list_get(rsig, 0))
+    return d
+}
+
+// 完整握手：banner → KEXINIT → 协商 → ECDH → 验签 → NEWKEYS → 装密钥
+function transport_handshake() :
+{
+    // 1. banner 交换
+    transport_send_raw(transport_client_banner_bytes())
+    dict_set(CONN, `v_c`, CLIENT_BANNER)
+    var dict pv = transport_read_banner()
+    dict_set(CONN, `v_s`, to_string(dict_get(pv, `raw`)))
+
+    // 2. KEXINIT 交换
+    var stream ck = crypto_random_bytes(16)
+    var stream ic = transport_build_kexinit(ck)
+    dict_set(CONN, `i_c`, ic)
+    transport_send_cleartext(ic)
+    var stream is_ = transport_read_cleartext()
+    if (list_get(is_, 0) != SSH_MSG_KEXINIT) {
+        transport_fail(`expected_kexinit`, `首包非 KEXINIT`)
+    }
+    dict_set(CONN, `i_s`, is_)
+    var dict ski = w.wire_read_kexinit(is_)
+    if (dict_has(ski, `error`)) {
+        transport_fail(`bad_kexinit`, to_string(dict_get(ski, `error`)))
+    }
+
+    // 3. 协商
+    transport_negotiate_all(ski)
+
+    // 4. ECDH_INIT
+    var string kex_algo = to_string(dict_get(CONN, `kex_algo`))
+    var dict kp = c.crypto_kex_keypair(kex_algo)
+    var stream priv = dict_get(kp, `private`)
+    var stream qc = dict_get(kp, `public`)
+    dict_set(CONN, `q_c`, qc)
+    var list init = list_new()
+    list_push(init, SSH_MSG_KEX_ECDH_INIT)
+    w.wire_put_string(init, qc)
+    transport_send_cleartext(list_to_stream(init))
+
+    // 5. ECDH_REPLY + 验签
+    var stream reply = transport_read_cleartext()
+    var dict rp = transport_parse_ecdh_reply(reply)
+    if (dict_has(rp, `error`)) {
+        transport_fail(`bad_ecdh_reply`, to_string(dict_get(rp, `error`)))
+    }
+    var stream ks = dict_get(rp, `k_s`)
+    var stream qs = dict_get(rp, `q_s`)
+    var stream hsig = dict_get(rp, `h_sig`)
+    var stream K = c.crypto_kex_shared(kex_algo, priv, qs)
+    var stream H = c.crypto_exchange_hash(dict_get(CONN, `v_c`), dict_get(CONN, `v_s`),
+                                          ic, is_, ks, qc, qs, K)
+    var dict hkb = w.wire_read_hostkey_blob(ks)
+    if (dict_has(hkb, `error`)) {
+        transport_fail(`bad_hostkey_blob`, to_string(dict_get(hkb, `error`)))
+    }
+    var dict sigb = w.wire_read_sig_blob(hsig)
+    if (dict_has(sigb, `error`)) {
+        transport_fail(`bad_sig_blob`, to_string(dict_get(sigb, `error`)))
+    }
+    if (c.crypto_hostkey_verify(hkb, H, sigb) == false) {
+        transport_fail(`hostkey_verify_failed`, `主机签名验证失败`)
+    }
+
+    // 6. session_id（首轮 H）
+    c.crypto_set_session_id(H)
+    dict_set(CONN, `exchange_hash`, H)
+
+    // 7. NEWKEYS 交换
+    var list nk = list_new()
+    list_push(nk, SSH_MSG_NEWKEYS)
+    transport_send_cleartext(list_to_stream(nk))
+    var stream nk_payload = transport_read_cleartext()
+    if (list_get(nk_payload, 0) != SSH_MSG_NEWKEYS) {
+        transport_fail(`expected_newkeys`, `NEWKEYS 前收到非预期包`)
+    }
+
+    // 8. 装密钥（NEWKEYS 之后启用加密）
+    var string cipher_name = to_string(dict_get(CONN, `cipher_c2s`))
+    var dict kdf = c.crypto_kdf_derive(K, H, c.crypto_session_id(), cipher_name)
+    c.crypto_install_keys(kdf, to_string(dict_get(CONN, `mac_c2s`)))
+    dict_set(CONN, `state`, `ESTABLISHED`)
+    return 0
+}
+
+// ==================== 建立后的发送 / 读泵 ====================
+
+// 发送一个已加密整包（MX_TX 串行化 seq 分配 + 组包 + 写 socket）
+function transport_send_packet(payload) :
+{
+    mutex_lock(MX_TX)
+    var int seq = dict_get(CONN, `seq_out`)
+    var stream wire = transport_seal(`c2s`, seq, payload)
+    var int rc = tcp_send_bytes(dict_get(CONN, `sock`), wire)
+    if (rc >= 0) {
+        dict_set(CONN, `seq_out`, seq + 1)
+    }
+    mutex_unlock(MX_TX)
+    if (rc < 0) {
+        dict_set(CONN, `alive`, 0)
+    }
+    return rc
+}
+
+// transport_recv_msg：从 rxq 阻塞取下一条已解密消息（消费端；读泵单写、本函数单读消费）。
+//   轮询间隔 20ms；超时 timeout_ms 或连接死亡 → notfound。锁内只取不睡（避免阻读泵）。
+function transport_recv_msg(timeout_ms) :
+{
+    var int waited = 0
+    while (waited < timeout_ms) {
+        if (dict_get(CONN, `alive`) == 0) {
+            return transport_nf()
+        }
+        mutex_lock(MX_RX)
+        var list q = dict_get(CONN, `rxq`)
+        if (list_size(q) > 0) {
+            var any m = list_get(q, 0)
+            dict_set(CONN, `rxq`, list_slice(q, 1, list_size(q) - 1))
+            mutex_unlock(MX_RX)
+            return m
+        }
+        mutex_unlock(MX_RX)
+        sleep(20)
+        waited = waited + 20
+    }
+    return transport_nf()
+}
+
+// 派发一条已解密 payload（M1：处理 DISCONNECT / KEXINIT(rekey)，其余交上层队列，后续里程碑接入）
+function transport_dispatch(payload) :
+{
+    var int msg = list_get(payload, 0)
+    if (msg == SSH_MSG_DISCONNECT) {
+        dict_set(CONN, `alive`, 0)
+        return 0
+    }
+    if (msg == SSH_MSG_KEXINIT) {
+        // 对端发起 rekey：M1 记录，完整 rekey 子流程在后续里程碑接入（docs/01 §7）
+        dict_set(CONN, `rekey_requested`, 1)
+        return 0
+    }
+    // 其余消息推入上层接收队列（channel/auth/SFTP 在后续里程碑消费）
+    var list q = dict_get(CONN, `rxq`)
+    list_push(q, payload)
+    return 0
+}
+
+// 解出 rxbuf 中全部整包并派发（持 MX_RX 调用）
+function transport_pump_frames() :
+{
+    var int count = 0
+    while (1) {
+        var list rxbuf = dict_get(CONN, `rxbuf`)
+        var int rxpos = dict_get(CONN, `rxpos`)
+        var int avail = list_size(rxbuf) - rxpos
+        if (avail < 4) {
+            return count
+        }
+        var int peekn = 16
+        if (avail < peekn) {
+            peekn = avail
+        }
+        var any plv = c.crypto_peek_len(`s2c`, list_slice(rxbuf, rxpos, peekn))
+        if (type_of(plv) == `notfound`) {
+            return count
+        }
+        var int pl = plv
+        if (pl < 2 || pl > MAX_PACKET) {
+            transport_fail(`bad_packet_len`, `加密包长度非法 ` + to_string(pl))
+        }
+        var int whole = c.crypto_whole_packet_len(`s2c`, pl)
+        if (avail < whole) {
+            return count
+        }
+        var stream pkt = list_to_stream(list_slice(rxbuf, rxpos, whole))
+        var int seq = dict_get(CONN, `seq_in`)
+        var any payload = transport_open(`s2c`, seq, pl, pkt)
+        if (type_of(payload) == `notfound`) {
+            transport_fail(`bad_mac_or_decrypt`, `MAC/tag 校验失败或解密错误`)
+        }
+        dict_set(CONN, `rxpos`, rxpos + whole)
+        dict_set(CONN, `seq_in`, seq + 1)
+        transport_dispatch(payload)
+        count = count + 1
+        // 压实：rxpos 累计超 1MB 时丢弃已消费前缀 [0, rxpos)，rxpos 归零。
+        // transport_drop(n) 的语义是 start = rxpos + n（丢弃 [0, rxpos+n)），故压实须传 0；
+        // 若误传 rxpos 会连同 rxpos 个未消费字节一起丢弃 → 分帧失步（大流量才触发）。
+        if (dict_get(CONN, `rxpos`) > 1048576) {
+            transport_drop(0)
+        }
+        if (dict_get(CONN, `alive`) == 0) {
+            return count
+        }
+    }
+}
+
+// 单读者读泵（常驻 emit 任务，独占 socket 收）
+event transport_reader() :
+body:
+{
+    var int sock = dict_get(CONN, `sock`)
+    while (dict_get(CONN, `alive`) == 1) {
+        event_timeout_reset()
+        var any chunk = tcp_recv_bytes(sock, 1000)
+        if (type_of(chunk) == `notfound`) {
+            dict_set(CONN, `alive`, 0)
+            dict_set(CONN, `error_code`, `peer_closed`)
+        } else {
+            var stream s = chunk
+            if (stream_size(s) > 0) {
+                mutex_lock(MX_RX)
+                list_extend(dict_get(CONN, `rxbuf`), s)
+                transport_pump_frames()
+                mutex_unlock(MX_RX)
+            }
+        }
+    }
+}
+
+// ==================== 连接入口 ====================
+
+// 建立连接并完成 KEX 握手；成功后启动读泵。→ dict CONN（含 state/error_*）
+function transport_connect(host, port, timeout_ms) :
+{
+    // 先探测内置加密能力：CAPS 为空时 crypto_*_proposals() 会返回空 name-list，
+    // 导致协商必然失败（单测显式 probe 掩盖了此依赖）。
+    c.crypto_probe()
+    dict_set(CONN, `state`, `CONNECTING`)
+    dict_set(CONN, `alive`, 1)
+    dict_set(CONN, `rxbuf`, list_new())
+    dict_set(CONN, `rxpos`, 0)
+    dict_set(CONN, `seq_in`, 0)
+    dict_set(CONN, `seq_out`, 0)
+    dict_set(CONN, `rxq`, list_new())
+    dict_set(CONN, `rekey_requested`, 0)
+
+    var int sock = tcp_connect(host, port, timeout_ms)
+    if (sock <= 0) {
+        transport_fail(`connect_failed`, `tcp_connect 返回 ` + to_string(sock))
+    }
+    dict_set(CONN, `sock`, sock)
+    // 关 Nagle（keepalive 由 SSH 层应用级兜底，docs/01 §4.9）
+    try {
+        tcp_set_option(sock, `nodelay`, 1)
+    } catch (e) {
+        // 选项失败不致命，继续
+        print(`warn: tcp_set_option nodelay 失败：` + to_string(e))
+    }
+
+    transport_handshake()
+    emit transport_reader()
+    return CONN
+}
+
+// 断开
+function transport_close() :
+{
+    dict_set(CONN, `alive`, 0)
+    if (dict_has(CONN, `sock`)) {
+        tcp_close(dict_get(CONN, `sock`))
+    }
+    return 0
+}

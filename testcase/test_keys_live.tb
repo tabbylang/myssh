@@ -1,0 +1,182 @@
+// test_keys_live.tb — M2 publickey 真机登录验收（连真实 sshd）
+// 运行（项目根目录，分两个进程各建一条连接）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   # 阶段1（装公钥）：
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_keys_live.tb <host> <port> <user> <password> install
+//   # 阶段2（免密登录）：
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_keys_live.tb <host> <port> <user> <password> login
+//
+// 验收（docs/00 §7 M2）：publickey 认证。两阶段各自独立进程、各建一条连接——
+//   install：本地 keygen ed25519 → 私钥存盘 PEM → password 登录 → exec 把公钥追加进 authorized_keys；
+//   login：从盘读回私钥 → 仅用 publickey 认证 → exec 一条命令取回输出，验证免密登录成功。
+// 分两进程是为规避「同进程内第二次连接」的僵尸 reader/fd 复用问题（真实 CLI 每次调用仅一条连接）。
+// 口令仅经命令行参数传入，不硬编码、不入库。私钥临时文件 testcase/tmp_live_id_ed25519 每次 install 覆盖。
+
+use ssh_wire as w
+use ssh_crypto as c
+use ssh_transport as t
+use ssh_auth as a
+use ssh_channel as ch
+use ssh_keys as k
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+var string PHASE = `install`
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+if (arg_count() >= 5) {
+    PHASE = to_string(list_get(args(), 4))
+}
+
+var string KEYPATH = `testcase/tmp_live_id_ed25519`
+
+var int __pass = 0
+var int __fail = 0
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function cget(kk) :
+{
+    return dict_get(t.CONN, kk)
+}
+
+function summary_exit() :
+{
+    t.transport_close()
+    print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+    if (__fail != 0) {
+        process_exit(1)
+    }
+    process_exit(0)
+}
+
+// ==================== 阶段 install：keygen + 存盘 + password 装公钥 ====================
+if (PHASE == `install`) {
+    print(`== [install] @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+    if (str_byte_len(PASS) == 0) {
+        print(`  [SKIP] 未提供口令参数（args[3]）。`)
+        process_exit(2)
+    }
+    var dict KEY = k.keys_generate(`ssh-ed25519`, `myssh-live-key`)
+    if (dict_has(KEY, `error`)) {
+        print(`  [FAIL] keygen 失败：` + to_string(dict_get(KEY, `error`)))
+        process_exit(1)
+    }
+    print(`  生成公钥：` + k.keys_fingerprint(dict_get(KEY, `blob`)))
+    // 私钥存盘（cipher=none，PEM 为纯 ASCII，file_write 安全）
+    var string pem = k.keys_serialize_pem(KEY, ``)
+    file_write(KEYPATH, pem)
+    check(`私钥 PEM 已写盘`, file_exists(KEYPATH) == 1)
+    var dict reload = k.keys_load_private(KEYPATH, ``)
+    check(`存盘私钥可读回`, dict_has(reload, `error`) == false)
+    check(`读回 blob 与生成一致`, k.keys_stream_eq(dict_get(reload, `blob`), dict_get(KEY, `blob`)) == 1)
+
+    var string PUBLINE = k.keys_pubkey_line(KEY)
+    try {
+        t.transport_connect(HOST, PORT, 15000)
+    } catch (e) {
+        print(`  transport_connect 抛错：` + to_string(e))
+    }
+    if (to_string(cget(`state`)) != `ESTABLISHED`) {
+        print(`  [FAIL] 握手未达 ESTABLISHED：` + to_string(cget(`error_code`)))
+        t.transport_close()
+        process_exit(1)
+    }
+    var dict au = a.auth_run(USER, PASS, a.auth_nokey(), 15000)
+    if (dict_get(au, `authenticated`) != 1) {
+        print(`  [FAIL] password 认证失败：` + to_string(dict_get(au, `error_code`)))
+        t.transport_close()
+        process_exit(1)
+    }
+    print(`  password 认证成功`)
+
+    var string install = `mkdir -p ~/.ssh; chmod 700 ~/.ssh; printf '%s\n' '`
+    install = install + PUBLINE
+    install = install + `' >> ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; echo INSTALL_OK`
+    var any id1 = ch.chan_open_session(15000)
+    if (type_of(id1) == `notfound`) {
+        print(`  [FAIL] chan_open_session 失败`)
+        t.transport_close()
+        process_exit(1)
+    }
+    var any rq1 = ch.chan_request_exec(id1, install, 15000)
+    check(`安装 exec 请求被接受`, type_of(rq1) != `notfound`)
+    var dict r1 = ch.chan_collect(id1, 20000)
+    var stream so1 = dict_get(r1, `stdout`)
+    print(`  安装 stdout=` + stream_to_str(so1) + `  exit=` + to_string(dict_get(r1, `exit_status`)))
+    check(`安装命令输出 INSTALL_OK`, str_contains(stream_to_str(so1), `INSTALL_OK`) == 1)
+    check(`安装退出码=0`, dict_get(r1, `exit_status`) == 0)
+    ch.chan_close(id1)
+    summary_exit()
+}
+
+// ==================== 阶段 login：读盘私钥 + publickey 免密登录 ====================
+if (PHASE == `login`) {
+    print(`== [login] publickey @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+    if (file_exists(KEYPATH) == 0) {
+        print(`  [FAIL] 未找到私钥文件 ` + KEYPATH + `（请先跑 install 阶段）`)
+        process_exit(1)
+    }
+    var dict KEY = k.keys_load_private(KEYPATH, ``)
+    if (dict_has(KEY, `error`)) {
+        print(`  [FAIL] 读盘私钥失败：` + to_string(dict_get(KEY, `error`)))
+        process_exit(1)
+    }
+    print(`  载入私钥：` + k.keys_fingerprint(dict_get(KEY, `blob`)))
+    try {
+        t.transport_connect(HOST, PORT, 15000)
+    } catch (e) {
+        print(`  transport_connect 抛错：` + to_string(e))
+    }
+    if (to_string(cget(`state`)) != `ESTABLISHED`) {
+        print(`  [FAIL] 握手未达 ESTABLISHED：` + to_string(cget(`error_code`)))
+        t.transport_close()
+        process_exit(1)
+    }
+    // 口令传空串，仅提供密钥 → auth_run 只走 publickey 路径
+    var dict au = a.auth_run(USER, ``, KEY, 15000)
+    check(`publickey 认证成功`, dict_get(au, `authenticated`) == 1)
+    if (dict_get(au, `authenticated`) != 1) {
+        print(`  [FAIL] publickey 认证失败：auth_err=` + to_string(dict_get(au, `error_code`)) + ` transport_err=` + to_string(cget(`error_code`)))
+        summary_exit()
+    }
+    print(`  publickey 认证成功（免密）`)
+
+    var any id2 = ch.chan_open_session(15000)
+    if (type_of(id2) == `notfound`) {
+        print(`  [FAIL] chan_open_session 失败`)
+        summary_exit()
+    }
+    var any rq2 = ch.chan_request_exec(id2, `printf myssh-pubkey-ok`, 15000)
+    check(`exec 请求被接受`, type_of(rq2) != `notfound`)
+    var dict r2 = ch.chan_collect(id2, 20000)
+    var stream so2 = dict_get(r2, `stdout`)
+    print(`  stdout=` + stream_to_str(so2) + `  exit=` + to_string(dict_get(r2, `exit_status`)))
+    check(`exec 输出精确`, stream_to_str(so2) == `myssh-pubkey-ok`)
+    check(`exec 退出码=0`, dict_get(r2, `exit_status`) == 0)
+    ch.chan_close(id2)
+    summary_exit()
+}
+
+print(`未知 phase：` + PHASE + `（应为 install 或 login）`)
+process_exit(2)

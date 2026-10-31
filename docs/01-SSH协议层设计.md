@@ -1,8 +1,8 @@
 # 01 SSH 协议层设计（L1）
 
-> 本文是 L1 SSH 协议层的详细设计，展开到函数签名级。代码片段为**示意**（函数签名、帧格式、常量、状态机伪码），遵守 Tabby 真实语法（反引号字符串、`var` 声明、`function f(a, b) : { ... }`、无三元、注释仅 `//`、块必须跨行），**不是实现**。总览见 [00-总览与架构.md](00-总览与架构.md)；残余加密原语的 extern 系统库适配规格见 [04-插件规格.md](04-插件规格.md)（系统库适配层设计；终端 API 与 CSPRNG/ECDH-P256/ECDSA-P256 自 2026-09/10 起改用 Tabby 内置 `term_*`/`crypto_random_bytes`/`ec_p256_*`，不再走 extern）；语言能力缺口见 [05-Tabby需求说明.md](05-Tabby需求说明.md)。
+> 本文是 L1 SSH 协议层的详细设计，展开到函数签名级。代码片段为**示意**（函数签名、帧格式、常量、状态机伪码），遵守 Tabby 真实语法（反引号字符串、`var` 声明、`function f(a, b) : { ... }`、无三元、注释仅 `//`、块必须跨行），**不是实现**。总览见 [00-总览与架构.md](00-总览与架构.md)；**加密全部直接消费 Tabby v1.0.0 内置纯 C 原语（无 extern、无适配层）**，原系统库适配规格见 [04-插件规格.md](04-插件规格.md)（**已整卷归档**）；语言能力缺口见 [05-Tabby需求说明.md](05-Tabby需求说明.md)。
 
-**RFC 依据**：RFC 4251（通用 wire 类型）、RFC 4253（transport/KEX/认证）、RFC 4252（用户认证）、RFC 4254（连接协议/channel/转发）、RFC 5656（ECDH-P256 KEX 与 ECDSA 签名）、RFC 8332（RSA-SHA2-256 签名）、RFC 8731（curve25519-sha256 KEX，仅 Linux 提议）、RFC 8709（ssh-ed25519 签名，仅 Linux 提议）、RFC 5647（AES-GCM for SSH）、draft-ietf-secsh-filexfer-02（SFTPv3）。
+**RFC 依据**：RFC 4251（通用 wire 类型）、RFC 4253（transport/KEX/认证）、RFC 4252（用户认证）、RFC 4254（连接协议/channel/转发）、RFC 5656（ECDH-P256 KEX 与 ECDSA 签名）、RFC 8332（RSA-SHA2-256 签名）、RFC 8731（curve25519-sha256 KEX）、RFC 8709（ssh-ed25519 签名）、RFC 5647（AES-GCM for SSH）、draft-ietf-secsh-filexfer-02（SFTPv3）。
 
 ## 目录
 
@@ -62,9 +62,9 @@ L1 的每个设计都对应一条已核验的语言事实（证据：`.claude/sk
 | 接收缓冲 RXBUF | `list`（元素 int 0–255） | `tcp_recv_bytes` 返回 stream，`list_extend(rxbuf, chunk)` 为 C 级单次操作；`list_read_be32` 直接可用（pgsql 先例） |
 | 发送帧构造 | `list`（int 0–255），发送前视需转 stream/string | `list_push`/`list_extend` 原地追加；`tcp_send_bytes` 接受三种字节表示 |
 | 文件块 / channel 数据 payload | `stream` | `file_read_chunk`/`tcp_recv_bytes` 产出 stream；`tcp_send_bytes`/`file_append_stream` 零拷贝消费 |
-| `crypto_shim` 产出二进制（密钥/密文/签名） | `string`（NUL 安全字节串） | extern 仅标量返回；二进制经「系统库 base64 编码 → `mem_read_string` 读回 → 内置 `base64_decode` 还原」出入桥（[04](04-插件规格.md) §2.4）；Tabby string 可无损携带任意字节（`language/strings.md`「NUL 是一个码点」）；`ssh_crypto` 封装层按需 `str_to_stream` |
+| 内置加密原语产出二进制（密钥/密文/签名） | `stream`（或 byte list） | 内置函数直接返回 stream（如 `crypto_random_bytes`/`aes_ctr_crypt`/`hmac_sha256_bytes`/ECDH 共享密钥），零拷贝、NUL 安全；`ssh_crypto` 封装层按需 `stream_to_str`/`str_to_stream` 转换 |
 | wire 字符串字段（算法名、路径） | `string` / `stream` | 协议字段按字节处理，UTF-8 语义由上层解释 |
-| hex 摘要 | `string` | `crypto_shim` 与内置哈希均产小写 hex |
+| hex 摘要 | `string` | 内置哈希（`sha256`/`sha512`/`hmac_*`）均产小写 hex |
 
 mpint 编码注意：Tabby 无 bigint，wire 层只实现「定长 32 字节场景」的 mpint 编解码（§2.3）。
 
@@ -110,7 +110,7 @@ take 系列的「不拷贝推进」语义：函数不改 `data` 本身，只返�
 
 SSH 协议中 myssh 实际遇到的 mpint 均为 32 字节定长场景：
 
-- ECDH 共享密钥 K——ecdh-sha2-nistp256 的 K 为公共 x 坐标（RFC 5656 §4，32 字节）；curve25519-sha256（仅 Linux）的 K 同为 32 字节（RFC 8731 §3：K 以 mpint 编码进 exchange hash）；
+- ECDH 共享密钥 K——ecdh-sha2-nistp256 的 K 为公共 x 坐标（RFC 5656 §4，32 字节）；curve25519-sha256 的 K 同为 32 字节（RFC 8731 §3：K 以 mpint 编码进 exchange hash）；
 - ECDSA 签名的 r / s——ecdsa-sha2-nistp256 的签名 blob 为 `string(r mpint) ‖ string(s mpint)`（RFC 5656 §3.1.2），P-256 下 r、s 各 32 字节定长。内置 `ec_p256_sign`/`ec_p256_verify` 产出/接收 **raw 64B（r‖s）**，wire 侧 `raw 64B ↔ string(mpint r)‖string(mpint s)` 的转换由 `wire_put_mpint32`/`wire_take_mpint32` 承担；
 - 私钥标量 D——openssh-key-v1 的 ECDSA 私钥段以 mpint 编码 D（§8.1），同为 32 字节定长场景，`wire_take_mpint32` 兼收。
 
@@ -154,64 +154,66 @@ function wire_put_mpint32(buf, b32) :
 
 ### 3.1 启动能力探测与 KEXINIT 提议构造
 
-全项目 L1 内**唯一直接调用 `crypto_shim.tb` 导出函数**的模块（`crypto_shim` 自身是系统加密库 extern 声明的唯一持有者，见 [00](00-总览与架构.md) §5.2）。`main` 启动时（连接前）调用 `crypto_probe()`：
+全项目 L1 内**唯一直接消费 Tabby 内置加密原语**的模块（无 extern、无适配层、无系统库加载，见 [00](00-总览与架构.md) §5.2）。`main` 启动时（连接前）调用 `crypto_probe()`：
 
 ```tabby
-// crypto_shim 为普通模块（main.manifest mod=crypto_shim），无 plugin_load；
-// 模块顶层即完成 extern 声明（Windows: bcrypt.dll / crypt32.dll；Linux: libcrypto 多 SONAME 候选——libcrypto.so.3 / libcrypto.so.1.1 / libcrypto.so 三套声明按序探测，[04] §2.5）
+// ssh_crypto 直接消费 Tabby v1.0.0 内置加密原语（纯 C、跨平台一致），无 extern、无系统库加载；
+// crypto_probe() 逐一自测内置可用性（对应 testcase/probe.tb），任一必备项异常则拒绝启动。
 
 var dict CAPS = dict_new()                // token → true
 
 function crypto_probe() :
 {
-    var list caps = crypto_shim.crypto_capabilities()  // 运行时探测本机系统库能力面（残余 12 函数，见 04 §2.2）；ecdh-sha2-nistp256/ecdsa-sha2-nistp256 由内置 ec_p256_* 提供、恒可用，不经此探测
-    var int i = 0
-    while (i < list_size(caps)) {
-        dict_set(CAPS, list_get(caps, i), 1)
-        i = i + 1
-    }
-    // 必备项检查：ecdh-sha2-nistp256 由内置 ec_p256_* 恒可用（不查 CAPS）；无任一 cipher（aes256-gcm、aes256-ctr）→ 拒绝启动并给指引
-    // （extern 加载系统库失败本身已在 crypto_shim 内部拦截，见 00 §降级路径）
+    // 逐一自测内置原语可用性（try/catch），置位 CAPS：
+    //   aes_256_gcm_encrypt/decrypt、aes_ctr_crypt、sha512、hmac_sha256_bytes、hmac_sha512_bytes、
+    //   hkdf_sha256、ec_p256_keygen/ecdh/sign/verify、x25519_keygen/ecdh、ed25519_keygen/sign/verify、
+    //   rsa_verify、bcrypt_pbkdf、zlib_compress/uncompress、crypto_random_bytes
+    // 必备项检查：无任一 cipher（aes256-gcm、aes256-ctr）→ 拒绝启动并给指引。
+    // 注意：hmac_sha1/hmac_sha1_bytes 实测为 HMAC-SHA-512（VM 缺陷），禁用 hmac-sha1。
 }
 ```
 
-提议列表构造（偏好顺序表 ∩ 能力，静态偏好顺序见 [00](00-总览与架构.md) §6.2）：
+提议列表构造（平台无关的静态偏好顺序，见 [00](00-总览与架构.md) §6.2）：
 
-| 类别 | 静态偏好顺序（按平台分列） | 生成的提议 |
+| 类别 | 静态偏好顺序（平台无关） | 生成的提议 |
 |---|---|---|
-| kex（Linux） | `ecdh-sha2-nistp256`，`curve25519-sha256`（，`curve25519-sha256@libssh.org` 别名仅作为服务端匹配兜底，不主动提议） | ∩ CAPS |
-| kex（Windows） | `ecdh-sha2-nistp256` | ∩ CAPS |
-| host key（Linux） | `ecdsa-sha2-nistp256`，`ssh-ed25519`，`rsa-sha2-256` | ∩ CAPS |
-| host key（Windows） | `ecdsa-sha2-nistp256`，`rsa-sha2-256`（CNG 无 Ed25519/X25519） | ∩ CAPS |
-| cipher（双平台） | `aes256-gcm@openssh.com`，`aes256-ctr` | ∩ CAPS |
-| mac | `hmac-sha2-256-etm@openssh.com`，`hmac-sha2-256` | 恒两项（内置 hmac_sha256，不依赖 CAPS） |
-| compression | `none` | 恒一项 |
+| kex | `curve25519-sha256`（，`curve25519-sha256@libssh.org` 别名作服务端匹配兜底），`ecdh-sha2-nistp256` | ∩ CAPS |
+| host key | `ssh-ed25519`，`ecdsa-sha2-nistp256`，`rsa-sha2-256` | ∩ CAPS |
+| cipher | `aes256-gcm@openssh.com`，`aes256-ctr` | ∩ CAPS |
+| mac | `hmac-sha2-256-etm@openssh.com`，`hmac-sha2-256` | 恒两项（内置 hmac_sha256；**禁用 hmac-sha1**，因 VM 缺陷） |
+| compression | `none`（v1 仅提议 `none`；zlib 能力已内置，`zlib@openssh.com` 压缩路径留待后续里程碑） | 恒 `none` |
 
 ```tabby
-// 平台分支经内置 get_os()（`builtins/env.md`：返回 `windows` / `macos` / `linux`；v1 仅 windows/linux 有效，macOS 待 extern 支持后加入）；
+// 内置原语跨平台恒同，提议列表为平台无关的静态偏好顺序（无需 get_os() 分支）；
 // 白名单顺序表为模块级常量 list，构造 = 按序过滤 dict_has(CAPS, name)
 
 function crypto_cipher_proposals() : { ... }        // → list[string]（恒两项 ∩ CAPS）
-function crypto_kex_proposals() : { ... }           // 按平台：Linux 两项 / Windows 一项（∩ CAPS）
-function crypto_hostkey_proposals() : { ... }       // 按平台：Linux 三项 / Windows 两项（∩ CAPS）
-function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_sha256，不查 CAPS）
+function crypto_kex_proposals() : { ... }           // 恒两项：curve25519-sha256, ecdh-sha2-nistp256（∩ CAPS）
+function crypto_hostkey_proposals() : { ... }       // 恒三项：ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256（∩ CAPS）
+function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_sha256，禁用 hmac-sha1）
 ```
 
-### 3.2 内置优先原则（不经过 crypto_shim 的路径）
+### 3.2 内置原语一览（全部计算路径）
 
-ecdh-sha2-nistp256 与 curve25519-sha256 套件的哈希均为 SHA-256，HMAC-SHA-256 也是 MAC 算法——两者 Tabby **内置已有**（`sha256_bytes` / `hmac_sha256_bytes`，`.claude/skills/tabby/builtins/crypto.md`），且是零拷贝批量消费者。自 2026-09/10 起 Tabby 更内置纯 C 的 **CSPRNG（`crypto_random_bytes`）、ECDH-P256（`ec_p256_keygen`/`ec_p256_ecdh`）、ECDSA-P256（`ec_p256_sign`/`ec_p256_verify`）**（[05](05-Tabby需求说明.md) 第 5 条已解决），这三类原语**完全脱离 crypto_shim extern**、双平台恒可用。因此：
+全部加密计算均由 Tabby v1.0.0 内置纯 C 原语承担（跨平台一致、零拷贝批量消费 stream/byte list，无 extern、无 base64 桥）：
 
 | 计算 | 实现 | 说明 |
 |---|---|---|
 | exchange hash H | 内置 `sha256_bytes` | RFC 5656 §4 与 RFC 8731 §3 均指定 SHA-256 |
 | 密钥推导 K1/K2…（§6） | 内置 `sha256_bytes` | 同上 |
 | MAC（etm/非 etm） | 内置 `hmac_sha256_bytes` | 32 字节摘要直接作 tag |
-| CSPRNG（cookie/padding/临时密钥） | 内置 `crypto_random_bytes` | 跨平台纯 C，不经 CNG/libcrypto（[05](05-Tabby需求说明.md) 第 5 条） |
-| ECDH-P256（KEX 密钥对/共享） | 内置 `ec_p256_keygen` / `ec_p256_ecdh` | 跨平台纯 C，双平台恒可用 |
-| ECDSA-P256（主机密钥验签/用户密钥签名） | 内置 `ec_p256_sign` / `ec_p256_verify` | 语义即 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4），与 SSH ecdsa-sha2-nistp256 完全一致；产出 raw 64B r‖s，wire mpint32 转换见 §2.3 |
-| `crypto_shim.sha512` / `hmac_sha512` | 保留不用于 v1 协议路径 | 供未来 `hmac-sha2-512` / `rsa-sha2-512` 扩展（[05](05-Tabby需求说明.md) 第 7 条）预留 |
+| CSPRNG（cookie/padding/临时密钥） | 内置 `crypto_random_bytes` | 跨平台纯 C |
+| ECDH-P256（KEX 密钥对/共享） | 内置 `ec_p256_keygen` / `ec_p256_ecdh` | 跨平台纯 C，恒可用 |
+| X25519（curve25519 KEX） | 内置 `x25519_keygen` / `x25519_ecdh` | 跨平台纯 C，恒可用 |
+| ECDSA-P256（主机密钥验签/用户密钥签名） | 内置 `ec_p256_sign` / `ec_p256_verify` | 语义即 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4），与 SSH ecdsa-sha2-nistp256 一致；产出 raw 64B r‖s，wire mpint32 转换见 §2.3 |
+| Ed25519（主机密钥验签/用户密钥签名） | 内置 `ed25519_keygen` / `ed25519_sign` / `ed25519_verify` | 跨平台纯 C，恒可用 |
+| RSA-SHA2-256（主机密钥验签） | 内置 `rsa_verify`（+`rsa_import_pkcs8`） | 跨平台纯 C |
+| AES-256-GCM / AES-256-CTR | 内置 `aes_256_gcm_encrypt/decrypt` / `aes_ctr_crypt` | 见 §3.4 |
+| SHA-512 / HMAC-SHA-512 / HKDF | 内置 `sha512` / `hmac_sha512_bytes` / `hkdf_sha256` | 供密钥推导与未来 `hmac-sha2-512`/`rsa-sha2-512` 扩展 |
+| bcrypt_pbkdf（有口令私钥 KDF） | 内置 `bcrypt_pbkdf` | openssh-key-v1 有口令私钥解密，见 §8.2 |
+| zlib 压缩（能力备用） | 内置 `zlib_compress` / `zlib_uncompress` | 能力已具备；v1 仅提议 `none`，`zlib@openssh.com` 压缩路径留待后续里程碑（§4.5 KEXINIT compression 字段） |
 
-这样 gcm/ctr 后端之外，「协商到 aes256-ctr + hmac」时 MAC 性能与 extern 无关，且少一次 extern 往返。
+> **禁用**：内置 `hmac_sha1`/`hmac_sha1_bytes` 实测为 HMAC-**SHA-512**（VM 缺陷，64B/RFC2202 不匹配），不得用于 `hmac-sha1` MAC 或 hashed known_hosts。
 
 ### 3.3 KEX 数学
 
@@ -220,15 +222,14 @@ ecdh-sha2-nistp256 与 curve25519-sha256 套件的哈希均为 SHA-256，HMAC-SH
 ```tabby
 function kex_keypair(kex_algo) : { ... }
     // → dict {priv, pub}
-    // nistp256：内置 ec_p256_keygen()（跨平台纯 C，不经 extern）
+    // nistp256：内置 ec_p256_keygen()
     //           → dict{private:32B, public:65B}；pub = 65B 非压缩点（0x04 || X || Y，RFC 5656 §3.1 紧凑格式）
-    // curve25519（仅 Linux）：priv = crypto_random_bytes(32)（clamp 在 crypto_shim 内部）
-    //           pub = crypto_shim.x25519_pubkey(priv)（32B）
+    // curve25519：内置 x25519_keygen()（clamp 在内置完成）→ dict{private:32B, public:32B}
 
 function kex_shared(kex_algo, priv, peer_pub) : { ... }
     // → string K(32B)
-    // nistp256：内置 ec_p256_ecdh(priv, peer_pub) —— 取共享点 x 坐标 32B（RFC 5656 §4），跨平台纯 C
-    // curve25519：crypto_shim.x25519_shared(priv, peer_pub32)（仅 Linux）
+    // nistp256：内置 ec_p256_ecdh(priv, peer_pub) —— 取共享点 x 坐标 32B（RFC 5656 §4）
+    // curve25519：内置 x25519_ecdh(priv, peer_pub32) → 32B（RFC 8731）
 
 function kex_exchange_hash(vc, vs, ic, is_, ks, qc, qs, k_mpint) : { ... }
                                               // → string(32B)，拼接见 §5.2，用内置 sha256_bytes
@@ -236,8 +237,8 @@ function kex_exchange_hash(vc, vs, ic, is_, ks, qc, qs, k_mpint) : { ... }
 function hostkey_verify(algo, pub, msg, sig) : { ... }
     // → bool：按协商主机密钥算法分派验签
     //   ecdsa-sha2-nistp256：内置 ec_p256_verify(Q65, msg=H, sig64)   // sig64 = r(32)‖s(32) raw；语义 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4）；wire mpint32↔raw64 见 §2.3
-    //   ssh-ed25519（仅 Linux）：crypto_shim.ed25519_verify(pub32, msg, sig64)
-    //   rsa-sha2-256：crypto_shim.rsa_sha256_verify(n, e, msg, sig)
+    //   ssh-ed25519：内置 ed25519_verify(pub32, msg, sig64)
+    //   rsa-sha2-256：内置 rsa_verify(key, msg, sig, `sha256`)
 ```
 
 ### 3.4 按包加解密门面（两后端）
@@ -262,17 +263,19 @@ function whole_packet_len(dir, rxbuf) : { ... }  // → int（含 MAC 的整包�
 密钥材料：key 32B + IV 12B（均 §6 推导；`IV = HASH(...) 前 12 字节`）。
 
 ```
-IV 拆分：fixed(4B，推导所得) || invocation_counter(8B BE，初值 0，每包 +1)
+IV 拆分：fixed(4B) || invocation_counter(8B BE)   // RFC 5647 §7.1
+         初值 = 完整 12 字节派生 IV（字母 A/B）：fixed = iv[0:4]，
+         invocation_counter = iv[4:12]（派生所得，非 0），每包 +1
 AAD      = 明文 packet_length（4 字节）          // RFC 5647 §7.2
 tag      = 16 字节，附于密文之后（占 MAC 槽位）
 整包     = packet_length(4, 明文) || enc_content(m) || tag(16)
 enc_content = AES-256-GCM(key, iv, aad) 作用于 padding_length || payload || padding
 ```
 
-- 加解密经 `crypto_shim.aes256gcm_encrypt/decrypt`（Windows CNG `BCRYPT_AES_ALGORITHM` + `BCRYPT_CHAIN_MODE_GCM` / Linux `EVP_aes_256_gcm`；一次 extern 调用处理整包）；
+- 加解密经内置 `aes_256_gcm_encrypt` / `aes_256_gcm_decrypt`（一次调用处理整包，零拷贝）；
 - padding 对齐块大小 16（AES 块长；以 M1 互通实测复核，见 [00](00-总览与架构.md) R13）；
-- 首包 invocation counter 从 0 还是 1 开始存在实现分歧（RFC 5647 §7 已知问题）：**采用从 0 开始**，M1 与 OpenSSH 实测核对，若不符按抓包修正；
-- 每方向独立计数器（C2S/S2C 各自从 0），nonce 永不重用；
+- **invocation_counter 初值 = 派生 IV 的后 8 字节（非 0）**：RFC 5647 §5.1 将 Initial IV 定为 `HASH(K‖H‖"A"/"B"‖session_id)` 的 12 字节，§7.1 将其拆为 4 字节 fixed + 8 字节 invocation counter，计数器从派生值起算、每包 +1（与 OpenSSH `crypt_gcm` 一致）。~~早期草稿曾误记「初值 0 / 0-or-1 分歧」~~——该分歧不存在，已于 2026-10-31 依 RFC 5647 原文与 OpenSSH 实现校正；
+- 每方向独立 nonce（C2S 用字母 A 的 12B IV、S2C 用字母 B），永不重用；
 - GCM 模式下 MAC name-list 协商结果被忽略（无独立 MAC，RFC 5647 §3）。
 
 #### 3.4.2 后端二：`aes256-ctr` + `hmac-sha2-256(-etm)`
@@ -281,14 +284,14 @@ enc_content = AES-256-GCM(key, iv, aad) 作用于 padding_length || payload || p
 
 ```
 CTR 计数器（每方向）：128-bit 大端，初值 = 推导 IV，按「已加密块数」推进。
-实现分工：crypto_shim.aes256_ctr_crypt(key, iv16, data) 每次调用以给定 iv 为起始计数器
-加密整段 data（Windows CNG BCRYPT_CHAIN_MODE_CTR / Linux EVP_aes_256_ctr）；
+实现分工：内置 aes_ctr_crypt(key, iv16, data) 每次调用以给定 iv 为起始计数器
+加密整段 data（跨平台纯 C，零拷贝）；亦可用流式 aes_ctr_new/update/close 按方向维持计数器；
 .tb 侧维护 CTR 状态并按包推进：
 
   ctr = [w0, w1, w2, w3]（4 个 32-bit 字，模块级 dict 存放）
   发/收一包：
     iv16 = 编码(ctr)
-    密文 = aes256_ctr_crypt(key, iv16, data)
+    密文 = aes_ctr_crypt(key, iv16, data)
     ctr += ceil(len(data) / 16)          // 32-bit 进位链（低位字 +1，溢出向高位进位）
 
 两种包布局（MAC 输入不同，方向决定先后）：
@@ -376,12 +379,17 @@ C. aes256-ctr + hmac-sha2-256（非 etm）
 | cipher | 块大小（padding 对齐） | MAC/tag 长度 | 每方向密钥材料 |
 |---|---|---|---|
 | 明文（KEX 前） | 8 | 0 | — |
-| `aes256-gcm@openssh.com` | 16（M1 互通复核） | 16 | 32B key + 12B IV |
-| `aes256-ctr`（+任一 MAC） | 16 | 32 | 32B key + 16B IV + 32B mac_key |
+| `aes256-gcm@openssh.com` | 16（仅 body 对齐，length 为 AAD） | 16 | 32B key + 12B IV |
+| `aes256-ctr`（+任一 MAC） | 16（`4+packet_length` 对齐） | 32 | 32B key + 16B IV + 32B mac_key |
 
-padding 规则（RFC 4253 §6）：`4 + 1 + n + p` 为块大小倍数；`p ∈ [4, 255]`；加密阶段的包 `p ≥ 块大小`；**NEWKEYS 之后的首包 `p ≥ 16`**（加大首包熵，对抗已知明文分析）。随机填充字节来自 `crypto_random_bytes`。
+padding 规则（RFC 4253 §6 / RFC 5647 §7.1，**两后端口径不同**）：
 
-seq number：每方向独立的 32-bit 计数，从 0 起，每发/收一包 +1（密文包与 MAC 都依赖它）；rekey 不清零（RFC 4253 §6.4）。
+- **明文阶段 / `aes256-ctr`**：`4 + 1 + n + p` 为块大小倍数（length 字段被加密，计入对齐区）；
+- **`aes256-gcm@openssh.com`**：`1 + n + p`（= `packet_length`，即被加密的 body）为块大小（16）倍数——length 字段是 AAD 不加密，不参与对齐。RFC 5647 §7.1「the data to be encrypted MUST be padded out to a multiple of the block size」，OpenSSH `cipher.c` 对 GCM 强制 `len % block_size == 0`（`len` 即 body）；
+- 通用：`p ∈ [4, 255]`；加密阶段的包 `p ≥ 块大小`（加大熵，对抗已知明文分析）；随机填充字节来自 `crypto_random_bytes`。
+- 已于 2026-10-31 连真实 OpenSSH 8.9p1 实测校正：早期实现误将 GCM 也按 `4+packet_length` 对齐，body 非 16 倍数被服务端 `SSH_ERR_INVALID_ARGUMENT` 拒绝断连。
+
+seq number：每方向独立的 32-bit 计数，**从第一个二进制包（明文 KEXINIT）起从 0 计数**，每发/收一包 +1；banner 非二进制包不计；**NEWKEYS 不重置**（含首轮），rekey 亦不清零（RFC 4253 §6.4）。GCM 的 nonce 独立于 seq（见 §3.4.1）；seq 仅 CTR+HMAC 的 MAC 输入用到。
 
 最大包长：接受上限 `MAX_PACKET = 32768 + 1024`（payload ≤ 32KB + 余量；超过即协议错误断开，防内存放大攻击）。
 
@@ -482,7 +490,7 @@ name-list encryption_algorithms_client_to_server
 name-list encryption_algorithms_server_to_client
 name-list mac_algorithms_client_to_server      // AEAD cipher 时忽略（仍需协商成功）
 name-list mac_algorithms_server_to_client
-name-list compression_algorithms_client_to_server      // 恒 `none`
+name-list compression_algorithms_client_to_server      // v1 仅提议 `none`（zlib 能力已内置，压缩路径留待后续里程碑）
 name-list compression_algorithms_server_to_client
 name-list languages_client_to_server           // 恒空
 name-list languages_server_to_client           // 恒空
@@ -490,7 +498,7 @@ boolean first_kex_packet_follows
 uint32  0（保留）
 ```
 
-协商算法（RFC 4253 §7.1）：**每一类取「客户端列表中第一个也出现在服务端列表中」的名字**（客户端列表优先序）。无交集 → 协商失败，按 [00](00-总览与架构.md) §6.4 的格式输出双方算法清单后断开。压缩协商到 `none` 之外 → 失败（v1 不支持 zlib，[05](05-Tabby需求说明.md) 第 8 条）。
+协商算法（RFC 4253 §7.1）：**每一类取「客户端列表中第一个也出现在服务端列表中」的名字**（客户端列表优先序）。无交集 → 协商失败，按 [00](00-总览与架构.md) §6.4 的格式输出双方算法清单后断开。压缩协商到 `none` 之外 → 失败（v1 仅提议 `none`，未启用 zlib 压缩路径；zlib 能力已内置，见 [05](05-Tabby需求说明.md) 第 8 条）。
 
 `first_kex_packet_follows`：若对端为 TRUE 且其猜测的 KEX 算法 ≠ 实际协商结果（如对端猜了 DH-group14 而协商到 ecdh-sha2-nistp256），其首个 KEX 包**必须丢弃**（长度按其猜测算法解析或直接按「未知包丢弃到 NEWKEYS」处理——实现上：解析失败即丢弃该包并等待对端 KEX_REPLY；stock OpenSSH 客户端对我们不会走到此分支，服务端不会发 first_kex_follows，此逻辑为完备性实现）。我方恒发 FALSE（我们不做猜测优化）。
 
@@ -535,7 +543,7 @@ ESTABLISHED ──流量/时间触发 rekey────────────�
 
 主循环每 30 秒发送 `SSH_MSG_GLOBAL_REQUEST`（80）：string `keepalive@openssh.com`、boolean want_reply=TRUE（req_id 记入关联表 §11.2）。响应（REQUEST_SUCCESS 81 / REQUEST_FAILURE 82）到达即清零计数；**连续 3 次无响应判死线** → `mark_dead(`keepalive_timeout`)` → 走 §11.3 断线流程。空闲 TCP 无数据的场景由此兜底（`SO_KEEPALIVE` 不可用，[05](05-Tabby需求说明.md) 第 1 条）。
 
-## 5. KEX 全流程（ecdh-sha2-nistp256 主选 / curve25519-sha256 仅 Linux；RFC 5656 / RFC 8731 / RFC 4253 §8）
+## 5. KEX 全流程（curve25519-sha256 首选 / ecdh-sha2-nistp256 备选；RFC 8731 / RFC 5656 / RFC 4253 §8）
 
 ### 5.1 报文序列
 
@@ -544,7 +552,7 @@ C → S  SSH_MSG_KEXINIT                         （§4.5，双方）
 S → C  SSH_MSG_KEXINIT
 C → S  SSH_MSG_KEX_ECDH_INIT(30)  : string Q_C  // 我方 ECDH 公钥
                                       // nistp256：65B 非压缩点（0x04‖X‖Y，RFC 5656 §3.1）
-                                      // curve25519（仅 Linux）：32B 原始字节（RFC 8731 §3）
+                                      // curve25519：32B 原始字节（RFC 8731 §3）
 S → C  SSH_MSG_KEX_ECDH_REPLY(31) : string K_S  // 服务端主机公钥 blob
                                       string Q_S  // 服务端 ECDH 公钥（同 Q_C 形态规则）
                                       string H_sig // 签名 blob
@@ -558,7 +566,7 @@ S → C  SSH_MSG_NEWKEYS(21)
 ```
 K = ECDH(priv_C, Q_S)                      // 32 字节：
                                            //   nistp256：共享点 x 坐标（内置 ec_p256_ecdh）
-                                           //   curve25519：X25519 输出（crypto_shim.x25519_shared，仅 Linux）
+                                           //   curve25519：X25519 输出（内置 x25519_ecdh，跨平台纯 C）
 
 H = SHA-256( string(V_C) || string(V_S) ||
              string(I_C) || string(I_S) ||
@@ -575,11 +583,11 @@ H = SHA-256( string(V_C) || string(V_S) ||
 
 K_S 与 H_sig 均为「string(algo) || string(算法相关负载)」结构，algo ∈ 白名单三种之一：
 
-| algo（协商结果） | K_S 负载 | H_sig 负载 | 验签（ecdsa 内置 / ed25519·rsa 经 crypto_shim） |
+| algo（协商结果） | K_S 负载 | H_sig 负载 | 验签（ecdsa / ed25519 / rsa 全部内置，跨平台纯 C） |
 |---|---|---|---|
 | `ecdsa-sha2-nistp256` | string(`nistp256`) ‖ string(Q 65B 非压缩点) | string(r mpint) ‖ string(s mpint)（RFC 5656 §3.1.2，无 DER 包裹） | 内置 `ec_p256_verify(Q65, msg=H, sig64)`（跨平台纯 C；语义 ECDSA(SHA-256(H))，RFC 5656 §6.2.1/§4；wire 侧 raw 64B r‖s ↔ mpint 转换见 §2.3） |
-| `ssh-ed25519`（仅 Linux） | pub 32B | sig 64B = r‖s（RFC 8709） | `ed25519_verify(pub32, msg=H, sig64)` |
-| `rsa-sha2-256` | string(e mpint) ‖ string(n mpint)（RFC 4253 §6.6 ssh-rsa 布局） | PKCS#1 v1.5 签名（RFC 8332 §3，SHA-256） | `rsa_sha256_verify(e, n, msg=H, sig)` |
+| `ssh-ed25519` | pub 32B | sig 64B = r‖s（RFC 8709） | 内置 `ed25519_verify(pub32, msg=H, sig64)`（跨平台纯 C） |
+| `rsa-sha2-256` | string(e mpint) ‖ string(n mpint)（RFC 4253 §6.6 ssh-rsa 布局） | PKCS#1 v1.5 签名（RFC 8332 §3，SHA-256） | 内置 `rsa_verify(key, msg=H, sig, `sha256`)`（跨平台纯 C） |
 
 统一流程：
 
@@ -637,6 +645,8 @@ function kdf_derive(k_mpint, h, session_id, cipher_name) :
 
 ## 8. `ssh_keys.tb` — 私钥 / known_hosts / 公钥 blob
 
+> **实现现状（M2，2026-10）**：`ssh_keys.tb` 已实现并通过单测（`testcase/test_keys.tb` 56 项全绿）与真机 publickey 免密登录验收（`testcase/test_keys_live.tb`）：openssh-key-v1 解析/序列化（cipher=none 与 aes256-ctr+bcrypt 有口令）、ed25519/ecdsa-sha2-nistp256 keygen（RSA 无内置 keygen，仅支持导入解析）、公钥 blob 解析、SHA256 指纹、known_hosts 匹配/@revoked/[host]:port/TOFU 追加、authorized_keys 行生成。产出密钥 dict `{keytype, algo, blob, priv, pub, comment}` 交 `ssh_auth.auth_run` 消费。
+
 ### 8.1 openssh-key-v1 私钥格式逐字段（openssh-key-v1，OpenSSH PROTOCOL.key）
 
 ```
@@ -644,12 +654,12 @@ function kdf_derive(k_mpint, h, session_id, cipher_name) :
 <base64 行，解码后：>
 偏移  字段                类型        校验/说明
 0     "openssh-key-v1\0"  magic+0     14 字符 + NUL，共 15 字节；不符 → 拒绝
-15    ciphername          string      v1 白名单：仅 `none`；其他（aes256-ctr 等）→ §8.2 有口令拒绝
-      kdfname             string      v1 白名单：仅 `none`；`bcrypt` → §8.2 有口令拒绝
-      kdfoptions          string      none：空
+15    ciphername          string      白名单：`none`（明文）/ `aes256-ctr`（有口令，§8.2）；其他 → 拒绝
+      kdfname             string      白名单：`none`（对应 cipher=none）/ `bcrypt`（对应有口令，§8.2）；其他 → 拒绝
+      kdfoptions          string      none：空；bcrypt：`{ salt string, rounds u32 }`
       number_of_keys      u32         v1 仅接受 1（多 key 文件取第一个并警告）
       pubkey              string      公钥 blob（§8.4 解析校验）
-      encrypted_section   string      cipher=none 时即明文私钥段，见下
+      encrypted_section   string      cipher=none 时即明文私钥段；cipher=aes256-ctr 时为密文，解密后同构（§8.2）
 -----END OPENSSH PRIVATE KEY-----
 
 明文私钥段内部（cipher=none，结构随 keytype 分三形）：
@@ -676,28 +686,29 @@ function kdf_derive(k_mpint, h, session_id, cipher_name) :
 
       — keytype = ssh-rsa —
       n / e / d / iqmp / p / q  mpint  各为字节串（无 bigint 运算需求——签名与验签
-                                        全部下沉系统库，.tb 只做搬运与组装）
+                                        全部交内置 rsa_sign/rsa_verify，.tb 只做搬运与组装）
       comment             string      保留显示
       padding             1,2,3,…     逐字节递增至对齐 8
 ```
 
-### 8.2 私钥形态支持范围与有口令拒绝（v1 限制）
+### 8.2 私钥形态支持范围（含有口令）
 
 **支持形态**：
 
 1. openssh-key-v1 `cipher=none`（上节，三种 keytype）；
-2. 明文 PEM：`-----BEGIN RSA PRIVATE KEY-----`（PKCS#1）与 `-----BEGIN EC PRIVATE KEY-----`（SEC1，P-256）——DER/ASN.1 解析在 `.tb` 内实现（TLV 结构定长解析，仅搬运字节、无数学运算；RSA 材料交 `crypto_shim` 做 rsa-sha2-256 签名，EC 材料转 openssh 内部形态后交内置 `ec_p256_sign`）。PKCS#8（`BEGIN PRIVATE KEY`）列后续版本。
+2. **openssh-key-v1 `cipher=aes256-ctr` + `kdf=bcrypt`（有口令）**——用内置 `bcrypt_pbkdf(口令, salt, rounds, 48)` 派生：前 32 字节 = AES-256 密钥、后 16 字节 = CTR 初始计数器；`aes_ctr_crypt(key, ctr_iv, encrypted_section)` 解出私钥段，开头两个 4 字节 `checkint` 相等说明口令正确（与 OpenSSH 逐字节一致，`rounds` 取自 kdfoptions，`ssh-keygen -a` 默认 16）；
+3. 明文 PEM：`-----BEGIN RSA PRIVATE KEY-----`（PKCS#1）与 `-----BEGIN EC PRIVATE KEY-----`（SEC1，P-256）——DER/ASN.1 解析在 `.tb` 内实现（TLV 结构定长解析，仅搬运字节、无数学运算；RSA 材料交内置 `rsa_sign` 做 rsa-sha2-256 签名，EC 材料转 openssh 内部形态后交内置 `ec_p256_sign`）。PKCS#8（`BEGIN PRIVATE KEY`）可经内置 `rsa_import_pkcs8` 导入，列后续版本。
 
-**有口令拒绝**（openssh-key-v1 cipher≠none，或 PEM 头带 `Proc-Type: 4,ENCRYPTED`）：
+**口令错误处理**（解密后 checkint 不一致）：
 
 ```
-→ 报「有口令私钥暂不支持：请用 ssh-keygen -p 去除口令后重试，或换用无口令密钥」
-→ 错误码 `encrypted_key_unsupported`；不静默跳过、不尝试任何降级解密
+→ 报「私钥口令错误」，错误码 `passphrase_mismatch`
+→ 不静默跳过、不尝试任何降级；可提示用户重试
 ```
 
-原因：解密需 `bcrypt_pbkdf`（Blowfish 基础 KDF）——CNG 无 Blowfish、OpenSSL 3.x 将 bcrypt 系移入默认禁用的 legacy provider、零 C 代码无从 vendored（[00](00-总览与架构.md) §3 缺口行；[05](05-Tabby需求说明.md) 第 18 条关联）。列入需求说明与后续版本。
+> 历史：旧版本曾因无 `bcrypt_pbkdf`（CNG 无 Blowfish、OpenSSL 3.x legacy provider 默认禁用）而拒绝有口令私钥；现 Tabby v1.0.0 已内置 `bcrypt_pbkdf`（`testcase/probe.tb` 实测 OK），该限制已解除（[05](05-Tabby需求说明.md) 第 18 条已解决）。
 
-任何一步解析失败 → 明确错误码（格式损坏 / 不支持类型 / 有口令），**不静默跳过**。加载成功的密钥在内存中保留原始材料（string）；不落盘缓存任何派生材料。
+任何一步解析失败 → 明确错误码（格式损坏 / 不支持类型 / 口令错误），**不静默跳过**。加载成功的密钥在内存中保留原始材料（string）；不落盘缓存任何派生材料。
 
 ### 8.3 known_hosts 行格式与 TOFU（RFC 4251 §4.3 之外的 OpenSSH 惯例）
 
@@ -719,7 +730,7 @@ v1 处理规则（明确的降级矩阵，见 [00](00-总览与架构.md) R6）�
 | 普通行、其他 keytype | 不匹配（白名单外算法；我方协商不会产生） |
 | `@revoked` 行命中 | **拒绝连接**，报「主机密钥已被撤销」 |
 | `@cert-authority` 行 | 忽略（v1 不支持证书主机密钥） |
-| hashed `|1|` 行 | 跳过并警告一次（验证需 HMAC-SHA1，内置无；[05](05-Tabby需求说明.md) 第 7 条关联） |
+| hashed `|1|` 行 | 跳过并警告一次（验证需真 HMAC-SHA1，但内置 `hmac_sha1` 实测为 HMAC-SHA-512（VM 缺陷）；[05](05-Tabby需求说明.md) 第 7 条关联） |
 
 TOFU（Trust On First Use）流程：
 
@@ -764,7 +775,7 @@ function keys_fingerprint(blob) :
 
 ```
 （NEWKEYS 后）SERVICE_REQUEST 前置态（RFC 4252 §5）
-   │ SSH_MSG_SERVICE_REQUEST(5)（service=`ssh-connection`）
+   │ SSH_MSG_SERVICE_REQUEST(5)（service=`ssh-userauth`）
    ▼
  SERVICE_ACCEPT(6) ──→ 进入认证流程（以下）
    │（其他响应 → 协议错误断开）
@@ -785,7 +796,9 @@ AUTH_PASSWORD（若服务端允许且用户已提供口令）
 失败重试上限 6 次（对齐 OpenSSH MaxAuthTries 默认）→ 断开并报「认证失败次数超限」
 ```
 
-NEWKEYS 后**必须先发 SSH_MSG_SERVICE_REQUEST(5)（service=`ssh-connection`）并等待 SSH_MSG_SERVICE_ACCEPT(6)**，才能发起首个 USERAUTH_REQUEST（RFC 4252 §5：认证协议以 service request 为前置；服务端在 USERAUTH 之前收到其他消息应回 SERVICE_ACCEPT 或断开）。
+NEWKEYS 后**必须先发 SSH_MSG_SERVICE_REQUEST(5)（service=`ssh-userauth`）并等待 SSH_MSG_SERVICE_ACCEPT(6)**，才能发起首个 USERAUTH_REQUEST（RFC 4252 §5：认证协议以 service request 为前置；服务端在 USERAUTH 之前收到其他消息应回 SERVICE_ACCEPT 或断开）。
+
+> **两个 service 字段勿混淆（2026-10-31 校正，真实 OpenSSH 8.9p1 实测）**：`SSH_MSG_SERVICE_REQUEST(5)` 携带的是**要请求的服务名 `ssh-userauth`**（请求进入认证子系统）；而 `SSH_MSG_USERAUTH_REQUEST(50)` 内的 `service` 字段携带的是**认证成功后要启动的下一个服务 `ssh-connection`**。早期本卷两处曾误将 SERVICE_REQUEST 的 service 写作 `ssh-connection`，已更正。
 
 `partial_success=TRUE` 的 FAILURE：视为「当前方法通过但还需更多」（v1 场景为密钥+口令双因素）；按 name-list 继续下一方法，状态机不变。
 
@@ -799,7 +812,7 @@ string user
 string service = `ssh-connection`
 string method  = `publickey`
 boolean FALSE                    // sig_flag：本包不含签名
-string  algo                    // 按用户密钥类型：`ecdsa-sha2-nistp256` / `ssh-ed25519`（仅 Linux 客户端）
+string  algo                    // 按用户密钥类型：`ecdsa-sha2-nistp256` / `ssh-ed25519`
                                 //               / `rsa-sha2-256`（RSA 密钥统一按 RFC 8332 提议 rsa-sha2-256）
 string  pubkey_blob
 → SSH_MSG_USERAUTH_PK_OK(60)     // 服务端接受该密钥（或同名 USERAUTH_SUCCESS）
@@ -821,10 +834,10 @@ string  signature                // = string(algo) || string(算法相关签名)
 被签数据（RFC 4252 §7）：
   sig_msg = string(session_id) || 上述报文从 byte(50) 起到 signature 字段之前的全部字节
             （即「请求报文副本」，不含最后的 signature string）
-签名按 algo 分派（ecdsa 内置 / ed25519·rsa 经 crypto_shim）：
+签名按 algo 分派（ecdsa / ed25519 / rsa 全部内置，跨平台纯 C）：
   ecdsa-sha2-nistp256 → 内置 ec_p256_sign(d, msg)    // 产出 raw 64B r‖s；签名 blob = string(r mpint) || string(s mpint)（§2.3 转换）
-  ssh-ed25519         → ed25519_sign(seed32, msg)     // 签名 blob = sig64（r||s）
-  rsa-sha2-256        → rsa_sha256_sign(n, e, d, …, msg)  // PKCS#1 v1.5 + SHA-256（RFC 8332 §3）
+  ssh-ed25519         → 内置 ed25519_sign(seed32, msg)     // 签名 blob = sig64（r||s）
+  rsa-sha2-256        → 内置 rsa_sign(key, msg, `sha256`)  // PKCS#1 v1.5 + SHA-256（RFC 8332 §3）；私钥经 rsa_import_pkcs8 载入
 ```
 
 签名内容包含 session_id 保证签名绑定到当前连接（防重放）。
@@ -978,6 +991,8 @@ CHANNEL_DATA(94)：u32 recipient + string data；EXTENDED_DATA(95)：多一个 u
 1. 关闭 socket（`tcp_close`）、停读泵（TRANSPORT_ALIVE=0）、清 channel/请求表、上层收 `conn_down`；
 2. 自动重连（v1 单连接策略）：退避 1s → 2s → 4s → … 上限 60s；每次重连完整重跑 banner→KEX→auth（初始 TCP 连接用 `tcp_connect(host, port, timeout_ms)` 带超时，避免黑洞地址卡在系统默认 connect 超时 Win~21s/Linux~127s，[05](05-Tabby需求说明.md) 第 14 条已解决）；成功后通知上层「会话已重建」（channel 全部失效，shell tab 提示重开；files/ports/agent 的任务标记为 `interrupted`）；
 3. 用户任意按键可中止重连循环。
+
+> **实现现状（M2，2026-10）**：`ssh_transport` 已验证单进程内建立**一条**连接完整可用（KEX→auth→channel/exec→10MB 无撕帧、publickey 免密登录均真机通过）。但**同进程内建立第二条连接必现失败**：第二次 `transport_connect` 的 KEX 能到 `ESTABLISHED`，而发出 NEWKEYS 后首个加密包（SERVICE_REQUEST）后服务端 EOF，reader 置 `peer_closed`、`alive=0`。已排除 publickey 逻辑、服务端限流、crypto 密钥残留（两次连接 seq/cipher/mac 完全一致、hostkey 验签成功证明 KEX 正确）；根因指向连接生命周期——旧 reader 事件与 socket fd 复用/未彻底释放。故本节的**自动重连（第 2 条）尚未可用**，须待 `ssh_conn` 落地时先修复：保证旧 reader 已退出且旧 fd 不被新连接复用后再 `connect`（并让 `transport_connect` 复位 `error_code` 等残留字段）。当前 publickey 真机验收（`testcase/test_keys_live.tb`）以**独立进程各建一条连接**（install / login 两阶段）规避此限制，契合真实 CLI 每次调用仅一条连接的形态。
 
 ### 11.4 v1 单连接单实例
 
@@ -1171,21 +1186,21 @@ function fwd_drain(ready) :
 
 ## 15. 性能预算表（回环预估基线，非承诺）
 
-每环节解释器语句数估算（不含 extern 调用与系统库内部耗时）：
+每环节解释器语句数估算（不含内置原语 C 内部耗时；加解密/哈希/签名均为单次内置调用，零拷贝、无 base64 桥）：
 
 | 环节 | 操作序列 | 语句数量级 |
 |---|---|---|
-| 读泵收 1 包（32KB DATA） | recv 1 + extend 1 + peek len 1 + open_packet 1（extern 直调系统库）+ 派发分派 ~10 + rxq push ~5 | ~20 条/包 |
+| 读泵收 1 包（32KB DATA） | recv 1 + extend 1 + peek len 1 + open_packet 1（内置 aes_256_gcm_decrypt/aes_ctr_crypt 直调）+ 派发分派 ~10 + rxq push ~5 | ~20 条/包 |
 | SFTP 每 32KB 块（下载） | 上述 + PENDING 匹配 ~5 + 重组池 set ~3 + flush append（C）+ 补发 READ ~10 | ~40 条/32KB |
 | SFTP 每 32KB 块（上传） | read_chunk（C）+ WRITE 组包 ~10（put 系列各 O(1) 次 C 调用）+ send | ~30 条/32KB |
-| 发送 1 包 | seal（extern 直调系统库）+ send + 锁 | ~8 条 |
-| KEX 全程 | 一次性，数百条（ECDH 句柄链在 crypto_shim 内，.tb 侧仅数次调用） | 无所谓 |
+| 发送 1 包 | seal（内置 aes_256_gcm_encrypt/aes_ctr_crypt 直调）+ send + 锁 | ~8 条 |
+| KEX 全程 | 一次性，数百条（ECDH/签名/哈希均为内置纯 C，.tb 侧仅数次调用） | 无所谓 |
 | TUI 渲染 1 帧 | 行 diff 比较（C 级 `==`）+ 变化行重绘 | O(变化行数)×~15 |
 
-吞吐估算（回环、gcm/ctr 经 extern 直调系统库；base64 出入桥开销见 [04](04-插件规格.md) §5）：
+吞吐估算（回环、gcm/ctr 经内置纯 C 原语零拷贝批量消费 stream）：
 
-- 100MB 下载 = 3200 块 × 40 条 ≈ 13 万条语句 ≈ **0.13 秒解释开销**（1 µs/条）；加解密在系统库内（C 速度），每包出入桥增加一次 mem 往返 + 1.33× base64 编解码 + 数次 extern 调用固定开销（单包 32KB 级别下为亚毫秒量级，回环远非瓶颈）→ 预期瓶颈为 recv 分块节拍与磁盘 I/O，**≥10 MB/s 量级可达**（验收基线，见 [00](00-总览与架构.md) §8.3.1）；
-- 若实测显著低于此，先查：① in-flight 窗口是否真维持 64（补发逻辑 bug）；② chan_consumed 是否漏报导致对端停发；③ RXPOS 压缩阈值是否触发频繁重建；④ base64 出入桥是否被意外拆成多次小调用（应整包一次，[04](04-插件规格.md) §5）——按本表逐项定位，不先怀疑解释器。
+- 100MB 下载 = 3200 块 × 40 条 ≈ 13 万条语句 ≈ **0.13 秒解释开销**（1 µs/条）；加解密在内置 C 原语内（C 速度），且内置批量消费 stream 零拷贝、无 base64 出入桥、无 extern 调用开销（单包 32KB 级别下为亚毫秒量级，回环远非瓶颈）→ 预期瓶颈为 recv 分块节拍与磁盘 I/O，**≥10 MB/s 量级可达**（验收基线，见 [00](00-总览与架构.md) §8.3.1）；
+- 若实测显著低于此，先查：① in-flight 窗口是否真维持 64（补发逻辑 bug）；② chan_consumed 是否漏报导致对端停发；③ RXPOS 压缩阈值是否触发频繁重建；④ 是否将内置批量调用意外拆成多次小调用（应整包一次）——按本表逐项定位，不先怀疑解释器。
 
 ## 16. 测试要点（协议层特有）
 
