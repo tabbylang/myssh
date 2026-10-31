@@ -960,6 +960,34 @@ function sftp_refill_reads(tr) :
     return 0
 }
 
+// 补发一段 READ（短读后填补 [off, off+len) 空洞）。correctness 优先：不计 max_outstanding 上限，
+//   空洞必须补齐否则 flush_ordered 永久停滞。非 reading / 取消 / 暂停 / len<=0 时跳过。
+function sftp_reread(tr, off, len) :
+{
+    if (dict_get(tr, `state`) != `reading`) {
+        return 0
+    }
+    if (dict_get(tr, `cancel`) == 1 || dict_get(tr, `paused`) == 1) {
+        return 0
+    }
+    if (len <= 0) {
+        return 0
+    }
+    var int id = sftp_next_id()
+    var list body = list_new()
+    list_push(body, SSH_FXP_READ)
+    w.wire_put_u32(body, id)
+    w.wire_put_string(body, dict_get(tr, `handle`))
+    w.wire_put_u64(body, off)
+    w.wire_put_u32(body, len)
+    if (sftp_issue(tr, `read`, id, body, off, len) != 0) {
+        dict_set(tr, `blocked`, 1)
+        return 0
+    }
+    dict_set(tr, `outstanding`, dict_get(tr, `outstanding`) + 1)
+    return 0
+}
+
 // 从 flushed 指针起把连续的重组块依次写盘（首块 write_stream 截断，后续 append_stream）
 function sftp_flush_ordered(tr) :
 {
@@ -1406,13 +1434,15 @@ function sftp_on_response(pend, pkt) :
             var stream data = dict_get(pkt, `data`)
             var int off = dict_get(pend, `offset`)
             var int ds = stream_size(data)
-            if (ds < dict_get(pend, `len`)) {
-                dict_set(tr, `size`, off + ds)
-                dict_set(tr, `size_known`, 1)
-                dict_set(tr, `eof`, 1)
-            }
             if (ds > 0) {
                 dict_set(dict_get(tr, `rcvpool`), to_string(off), data)
+            }
+            // 短读（ds < 请求长度）不是 EOF：SFTPv3 允许服务端中途只返回部分字节。必须补发
+            //   [off+ds, off+len) 的 READ 填补空洞，否则 flush_ordered 在此永久停滞、文件被静默
+            //   截断、两端哈希不一致。仅 STATUS=SSH_FX_EOF 才是读取结束信号。
+            var int want = dict_get(pend, `len`)
+            if (ds > 0 && ds < want) {
+                sftp_reread(tr, off + ds, want - ds)
             }
             sftp_flush_ordered(tr)
             sftp_refill_reads(tr)

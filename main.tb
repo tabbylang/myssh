@@ -19,7 +19,7 @@ use view_tasks
 use view_ports
 use view_agent
 
-const string MYSSH_VERSION = `0.3.0-m3`
+const string MYSSH_VERSION = `0.4.0-m4`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
