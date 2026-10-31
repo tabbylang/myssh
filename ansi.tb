@@ -1,0 +1,90 @@
+// ansi.tb — L2 ANSI/VT 转义序列常量表（docs/02 §3）
+//
+// 全项目 ANSI/VT 转义序列的唯一出处（反引号字符串 `\xHH` 构造）。零依赖。
+// 配色纪律：只用 8 色 + bright 共 16 色（SGR 30–37/90–97/40–47），不用 256 色/真彩色。
+
+// ==================== 转义序列常量 ====================
+
+const string ESC_CSI      = `\x1b[`                                    // CSI 前缀
+const string CLEAR_SCREEN = `\x1b[2J`                                  // 全清
+const string CLEAR_LINE   = `\x1b[2K`                                  // 清整行（配光标定位）
+const string CURSOR_HOME  = `\x1b[H`                                   // 光标到 (1,1)
+const string CURSOR_HIDE  = `\x1b[?25l`
+const string CURSOR_SHOW  = `\x1b[?25h`
+const string ALT_ON       = `\x1b[?1049h`                              // 备用屏幕缓冲（框架模式）
+const string ALT_OFF      = `\x1b[?1049l`
+const string MOUSE_OFF    = `\x1b[?1000l\x1b[?1002l\x1b[?1006l`       // 防外部残留设置
+const string RESET_SGR    = `\x1b[0m`
+
+// 滚动区域 DECSTBM：`\x1b[<top>;<bot>r`（1 基，含端点）——view_shell 透传二级防护
+function scroll_region(top1, bot1) :
+{
+    return ESC_CSI + to_string(top1) + `;` + to_string(bot1) + `r`
+}
+
+// ==================== SGR 构造 ====================
+
+// sgr(codes)：list[int] → `\x1b[<c1>;<c2>m`；空列表 → RESET_SGR
+function sgr(codes) :
+{
+    var int n = list_size(codes)
+    if (n == 0) {
+        return RESET_SGR
+    }
+    var string body = ``
+    var int i = 0
+    while (i < n) {
+        if (i > 0) {
+            body = body + `;`
+        }
+        body = body + to_string(list_get(codes, i))
+        i = i + 1
+    }
+    return ESC_CSI + body + `m`
+}
+
+// ansi_clamp：把颜色索引夹到 [0,15]
+function ansi_clamp(color) :
+{
+    if (color < 0) {
+        return 0
+    }
+    if (color > 15) {
+        return 15
+    }
+    return color
+}
+
+// fg(color)：前景色。0–7 → 30–37；8–15 → 90–97（bright）
+function fg(color) :
+{
+    var int c = ansi_clamp(color)
+    if (c < 8) {
+        return ESC_CSI + to_string(30 + c) + `m`
+    }
+    return ESC_CSI + to_string(90 + (c - 8)) + `m`
+}
+
+// bg(color)：背景色。0–7 → 40–47；8–15 → 100–107（bright）
+function bg(color) :
+{
+    var int c = ansi_clamp(color)
+    if (c < 8) {
+        return ESC_CSI + to_string(40 + c) + `m`
+    }
+    return ESC_CSI + to_string(100 + (c - 8)) + `m`
+}
+
+// ==================== 光标定位 / 标题 ====================
+
+// cursor_to(row0, col0)：0 基输入 → `\x1b[<r>;<c>H`（1 基输出）
+function cursor_to(row0, col0) :
+{
+    return ESC_CSI + to_string(row0 + 1) + `;` + to_string(col0 + 1) + `H`
+}
+
+// osc_title(s)：终端标题 → `\x1b]0;` + s + `\x07`
+function osc_title(s) :
+{
+    return `\x1b]0;` + to_string(s) + `\x07`
+}

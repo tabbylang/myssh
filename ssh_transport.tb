@@ -568,6 +568,26 @@ function transport_recv_msg(timeout_ms) :
     return transport_nf()
 }
 
+// transport_poll_msg：非阻塞取 rxq 一条已解密消息（主循环唯一消费方经 ssh_conn.drain_events 调用）。
+//   检查队列一次、不 sleep：alive==0 或队列为空 → notfound。与 transport_recv_msg 区别在于
+//   后者 timeout=0 时因 while(waited<0) 不检查队列，无法用于主循环轮询（docs/02 §11.2）。
+function transport_poll_msg() :
+{
+    if (dict_get(CONN, `alive`) == 0) {
+        return transport_nf()
+    }
+    mutex_lock(MX_RX)
+    var list q = dict_get(CONN, `rxq`)
+    if (list_size(q) > 0) {
+        var any m = list_get(q, 0)
+        dict_set(CONN, `rxq`, list_slice(q, 1, list_size(q) - 1))
+        mutex_unlock(MX_RX)
+        return m
+    }
+    mutex_unlock(MX_RX)
+    return transport_nf()
+}
+
 // 派发一条已解密 payload（M1：处理 DISCONNECT / KEXINIT(rekey)，其余交上层队列，后续里程碑接入）
 function transport_dispatch(payload) :
 {
@@ -675,6 +695,9 @@ function transport_connect(host, port, timeout_ms) :
     dict_set(CONN, `seq_out`, 0)
     dict_set(CONN, `rxq`, list_new())
     dict_set(CONN, `rekey_requested`, 0)
+    // 复位错误字段，消除上一次连接残留的 peer_closed 噪声（docs/02 §11.2）
+    dict_set(CONN, `error_code`, ``)
+    dict_set(CONN, `error_msg`, ``)
 
     var int sock = tcp_connect(host, port, timeout_ms)
     if (sock <= 0) {

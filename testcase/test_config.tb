@@ -1,0 +1,148 @@
+// test_config.tb — config CLI 解析 / config.json 载入合并校验 / ~ 展开离线单测（docs/02 §14）
+// 运行：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_config.tb
+
+use config
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ==================== 1. ~ 展开 ====================
+print(`== expand ==`)
+var string home = config.config_home()
+check(`~ → home`, to_string(config.config_expand(`~`)) == home)
+check(`~/x → home/x`, to_string(config.config_expand(`~/x`)) == home + `/x`)
+check(`/abs 不变`, to_string(config.config_expand(`/abs/path`)) == `/abs/path`)
+check(`rel 不变`, to_string(config.config_expand(`rel/path`)) == `rel/path`)
+check(`escape_key ctrl+^→30`, config.config_escape_byte(`ctrl+^`) == 30)
+check(`escape_key ctrl+space→0`, config.config_escape_byte(`ctrl+space`) == 0)
+check(`escape_key 非法→-1`, config.config_escape_byte(`bogus`) == -1)
+
+// ==================== 2. CLI 解析 ====================
+print(`== cli parse ==`)
+var list av = list_new()
+list_push(av, `deploy@1.2.3.4`)
+list_push(av, `-p`)
+list_push(av, `2222`)
+list_push(av, `-i`)
+list_push(av, `~/.ssh/k`)
+list_push(av, `-v`)
+list_push(av, `-L`)
+list_push(av, `8080:localhost:80`)
+list_push(av, `-D`)
+list_push(av, `1080`)
+var dict cli = config.config_parse_cli(av)
+check(`target`, to_string(dict_get(cli, `target`)) == `deploy@1.2.3.4`)
+check(`port`, dict_get(cli, `port`) == 2222)
+check(`identity`, to_string(dict_get(cli, `identity`)) == `~/.ssh/k`)
+check(`verbose`, dict_get(cli, `verbose`) == 1)
+var list fwds = dict_get(cli, `forwards`)
+check(`forwards 2 条`, list_size(fwds) == 2)
+check(`fwd0 L`, to_string(dict_get(list_get(fwds, 0), `type`)) == `L`)
+check(`fwd0 spec`, to_string(dict_get(list_get(fwds, 0), `spec`)) == `8080:localhost:80`)
+check(`fwd1 D`, to_string(dict_get(list_get(fwds, 1), `type`)) == `D`)
+
+// ==================== 3. config.json 载入合并校验 ====================
+print(`== load file ==`)
+var string p1 = `testcase/tmp_cfg_main.json`
+var string js = `{"servers":{"ubuntu":{"host":"10.0.0.1","user":"u","port":2222}},"defaults":{"escape_key":"ctrl+^","ssh_keepalive_sec":45,"unknown_field":1},"top_unknown":2}`
+file_write(p1, js)
+// 别名解析
+var list a2 = list_new()
+list_push(a2, `ubuntu`)
+list_push(a2, `--config`)
+list_push(a2, p1)
+var dict c2 = config.config_load(a2)
+check(`别名 host`, to_string(dict_get(c2, `host`)) == `10.0.0.1`)
+check(`别名 user`, to_string(dict_get(c2, `user`)) == `u`)
+check(`别名 port`, dict_get(c2, `port`) == 2222)
+check(`别名 alias`, to_string(dict_get(c2, `alias`)) == `ubuntu`)
+check(`escape_key 合并`, to_string(dict_get(c2, `escape_key`)) == `ctrl+^`)
+check(`escape_byte=30`, dict_get(c2, `escape_byte`) == 30)
+check(`keepalive 合并=45`, dict_get(c2, `ssh_keepalive_sec`) == 45)
+// CLI 覆盖别名：user@ + -p
+var list a3 = list_new()
+list_push(a3, `deploy@ubuntu`)
+list_push(a3, `-p`)
+list_push(a3, `33`)
+list_push(a3, `--config`)
+list_push(a3, p1)
+var dict c3 = config.config_load(a3)
+check(`CLI user 覆盖`, to_string(dict_get(c3, `user`)) == `deploy`)
+check(`CLI host 仍走别名`, to_string(dict_get(c3, `host`)) == `10.0.0.1`)
+check(`CLI port 覆盖`, dict_get(c3, `port`) == 33)
+// 直连 host（非别名）
+var list a4 = list_new()
+list_push(a4, `1.2.3.4`)
+list_push(a4, `--config`)
+list_push(a4, p1)
+var dict c4 = config.config_load(a4)
+check(`直连 host`, to_string(dict_get(c4, `host`)) == `1.2.3.4`)
+check(`直连 alias 空`, to_string(dict_get(c4, `alias`)) == ``)
+check(`直连 port 默认 22`, dict_get(c4, `port`) == 22)
+check(`user 回退当前用户非空`, str_len(to_string(dict_get(c4, `user`))) > 0)
+
+// ==================== 4. 非法 escape_key 回退 ====================
+print(`== escape fallback ==`)
+var string p2 = `testcase/tmp_cfg_esc.json`
+file_write(p2, `{"defaults":{"escape_key":"bogus"}}`)
+var list a5 = list_new()
+list_push(a5, `h`)
+list_push(a5, `--config`)
+list_push(a5, p2)
+var dict c5 = config.config_load(a5)
+check(`非法 escape 回退 ctrl+]`, to_string(dict_get(c5, `escape_key`)) == `ctrl+]`)
+check(`非法 escape byte=29`, dict_get(c5, `escape_byte`) == 29)
+
+// ==================== 5. servers 缺 host 报错 ====================
+print(`== missing host ==`)
+var string p3 = `testcase/tmp_cfg_bad.json`
+file_write(p3, `{"servers":{"bad":{"user":"x"}}}`)
+var list a6 = list_new()
+list_push(a6, `bad`)
+list_push(a6, `--config`)
+list_push(a6, p3)
+var int threw = 0
+try {
+    config.config_load(a6)
+} catch (e) {
+    threw = 1
+}
+check(`别名缺 host 抛错`, threw == 1)
+// 缺目标 host
+var list a7 = list_new()
+list_push(a7, `--config`)
+list_push(a7, p1)
+var int threw2 = 0
+try {
+    config.config_load(a7)
+} catch (e) {
+    threw2 = 1
+}
+check(`无目标 host 抛错`, threw2 == 1)
+
+// ==================== 6. 首次运行写示例文件 ====================
+print(`== first run ==`)
+var string p4 = `testcase/tmp_cfg_example/config.json`
+var list a8 = list_new()
+list_push(a8, `h`)
+list_push(a8, `--config`)
+list_push(a8, p4)
+var dict c8 = config.config_load(a8)
+check(`示例文件已写出`, file_exists(p4) == 1)
+check(`示例载入后 host`, to_string(dict_get(c8, `host`)) == `h`)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail > 0) {
+    process_exit(1)
+}

@@ -1,0 +1,321 @@
+// ssh_conn.tb — L1 连接生命周期与多路复用派发（docs/01 §11、docs/02 §11.2）
+//
+// 单一事件抽取点：conn_drain_events() 是主循环唯一的 rxq 消费方——transport_poll_msg 非阻塞
+// 循环取包，CHANNEL_* 交 ssh_channel.chan_dispatch 并从 shell channel 收事件，其余组装为 conn 级
+// 事件。避免多读者（单读者铁律）。依赖 transport/auth/channel/keys/wire。
+//
+// 已知限制（docs/01 §11.3）：同进程内建立第二条连接必现失败——§11.3 自动重连 M3 不实现；
+// 真实 CLI 每次调用仅一条连接不受影响。
+
+use ssh_wire as w
+use ssh_transport as t
+use ssh_auth as a
+use ssh_channel as ch
+use ssh_keys as k
+
+const int SSH_MSG_DISCONNECT = 1
+const int SSH_MSG_GLOBAL_REQUEST = 80
+const int DISCONNECT_BY_APPLICATION = 11
+
+var dict C = dict_new()   // shell_id/connected/down_reported/cols/rows/keepalive_sec/last_keepalive_ms
+
+// conn_get：C 字段读取（缺省回退，避免未连接时 dict_get 返回 notfound）
+function conn_get(key, dflt) :
+{
+    if (dict_has(C, key)) {
+        return dict_get(C, key)
+    }
+    return dflt
+}
+
+function conn_is_connected() :
+{
+    return conn_get(`connected`, 0)
+}
+
+function conn_shell_id() :
+{
+    return conn_get(`shell_id`, -1)
+}
+
+// ==================== 连接建立 ====================
+
+// conn_connect(cfg) → dict {ok:1, channel:id} | {ok:0, error:msg}
+//   cfg: host/user/port/identity/password?/cols/rows/ssh_keepalive_sec?/timeout?
+function conn_connect(cfg) :
+{
+    var dict res = dict_new()
+    var string host = to_string(dict_get(cfg, `host`))
+    var int port = dict_get(cfg, `port`)
+    var string user = to_string(dict_get(cfg, `user`))
+    var int timeout = 15000
+    if (dict_has(cfg, `timeout`)) {
+        timeout = dict_get(cfg, `timeout`)
+    }
+    // 1. 传输层（内部 crypto_probe + KEX 握手 + 启动读泵）
+    try {
+        t.transport_connect(host, port, timeout)
+    } catch (e) {
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `连接失败: ` + to_string(e))
+        return res
+    }
+    // 2. 私钥（-i 存在才载入；失败退回无密钥）
+    var any key = a.auth_nokey()
+    var string idpath = to_string(dict_get(cfg, `identity`))
+    if (idpath != `` && file_exists(idpath) == 1) {
+        try {
+            var any loaded = k.keys_load_private(idpath, ``)
+            if (type_of(loaded) == `dict`) {
+                key = loaded
+            }
+        } catch (e) {
+            key = a.auth_nokey()
+        }
+    }
+    // 3. 认证（publickey 若密钥可用 → password 回退）
+    var string pw = ``
+    if (dict_has(cfg, `password`)) {
+        pw = to_string(dict_get(cfg, `password`))
+    }
+    var dict authres = a.auth_run(user, pw, key, timeout)
+    if (dict_get(authres, `authenticated`) != 1) {
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `认证失败: ` + to_string(dict_get(authres, `error_code`)))
+        return res
+    }
+    // 4. 开 session channel
+    var any sid = ch.chan_open_session(timeout)
+    if (type_of(sid) == `notfound`) {
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `无法打开 session channel`)
+        return res
+    }
+    // 5. pty-req（内容区尺寸）
+    var int cols = 80
+    var int rows = 24
+    if (dict_has(cfg, `cols`)) {
+        cols = dict_get(cfg, `cols`)
+    }
+    if (dict_has(cfg, `rows`)) {
+        rows = dict_get(cfg, `rows`)
+    }
+    var any pr = ch.chan_request_pty(sid, `xterm-256color`, cols, rows, timeout)
+    if (type_of(pr) == `notfound`) {
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `pty-req 失败`)
+        return res
+    }
+    // 6. shell
+    var any sr = ch.chan_request_shell(sid, timeout)
+    if (type_of(sr) == `notfound`) {
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `shell 请求失败`)
+        return res
+    }
+    // 记录连接态
+    var int ksec = 30
+    if (dict_has(cfg, `ssh_keepalive_sec`)) {
+        ksec = dict_get(cfg, `ssh_keepalive_sec`)
+    }
+    dict_set(C, `shell_id`, sid)
+    dict_set(C, `connected`, 1)
+    dict_set(C, `down_reported`, 0)
+    dict_set(C, `cols`, cols)
+    dict_set(C, `rows`, rows)
+    dict_set(C, `keepalive_sec`, ksec)
+    dict_set(C, `last_keepalive_ms`, timestamp_ms())
+    dict_set(res, `ok`, 1)
+    dict_set(res, `channel`, sid)
+    return res
+}
+
+// ==================== 事件抽取（主循环唯一 rxq 消费方）====================
+
+// conn_collect_channel_events：把 shell channel 已派发的事件翻译为 conn 级事件（§11.3）
+function conn_collect_channel_events(out) :
+{
+    var int sid = conn_get(`shell_id`, -1)
+    if (sid < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(sid)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var list q = dict_get(chv, `rxq`)
+    var int n = list_size(q)
+    var int i = 0
+    while (i < n) {
+        var dict e = list_get(q, i)
+        var string kind = to_string(dict_get(e, `kind`))
+        if (kind == `data`) {
+            var dict ev = dict_new()
+            dict_set(ev, `type`, `chan_data`)
+            dict_set(ev, `channel`, sid)
+            dict_set(ev, `data`, dict_get(e, `data`))
+            list_push(out, ev)
+        }
+        if (kind == `stderr`) {
+            var dict ev2 = dict_new()
+            dict_set(ev2, `type`, `chan_ext`)
+            dict_set(ev2, `channel`, sid)
+            dict_set(ev2, `data`, dict_get(e, `data`))
+            list_push(out, ev2)
+        }
+        if (kind == `eof`) {
+            var dict ev3 = dict_new()
+            dict_set(ev3, `type`, `chan_eof`)
+            dict_set(ev3, `channel`, sid)
+            list_push(out, ev3)
+        }
+        if (kind == `close`) {
+            var dict ev4 = dict_new()
+            dict_set(ev4, `type`, `chan_close`)
+            dict_set(ev4, `channel`, sid)
+            list_push(out, ev4)
+        }
+        if (kind == `exit_status`) {
+            var dict ev5 = dict_new()
+            dict_set(ev5, `type`, `exit_status`)
+            dict_set(ev5, `channel`, sid)
+            dict_set(ev5, `code`, dict_get(e, `code`))
+            list_push(out, ev5)
+        }
+        i = i + 1
+    }
+    if (n > 0) {
+        dict_set(chv, `rxq`, list_new())
+    }
+    return n
+}
+
+// conn_check_down：transport alive==0 且未报告过 → 组装 disconnect + conn_state=closed
+function conn_check_down(out) :
+{
+    if (conn_get(`connected`, 0) == 0) {
+        return 0
+    }
+    if (dict_get(t.CONN, `alive`) == 1) {
+        return 0
+    }
+    if (conn_get(`down_reported`, 0) == 1) {
+        return 0
+    }
+    dict_set(C, `down_reported`, 1)
+    dict_set(C, `connected`, 0)
+    var string code = ``
+    if (dict_has(t.CONN, `error_code`)) {
+        code = to_string(dict_get(t.CONN, `error_code`))
+    }
+    var dict ev = dict_new()
+    dict_set(ev, `type`, `disconnect`)
+    dict_set(ev, `reason`, code)
+    list_push(out, ev)
+    var dict ev2 = dict_new()
+    dict_set(ev2, `type`, `conn_state`)
+    dict_set(ev2, `state`, `closed`)
+    list_push(out, ev2)
+    return 1
+}
+
+// conn_drain_events() → list[conn 级事件 dict]（非阻塞：取空 rxq 为止）
+function conn_drain_events() :
+{
+    var list out = list_new()
+    var int guard = 0
+    while (guard < 100000) {
+        var any m = t.transport_poll_msg()
+        if (type_of(m) == `notfound`) {
+            conn_collect_channel_events(out)
+            conn_check_down(out)
+            return out
+        }
+        var int msg = list_get(m, 0)
+        if (msg >= 90 && msg <= 100) {
+            ch.chan_dispatch(m)
+        }
+        guard = guard + 1
+    }
+    conn_collect_channel_events(out)
+    conn_check_down(out)
+    return out
+}
+
+// ==================== 数据 / 窗口 / keepalive ====================
+
+// conn_send_data(data)：string/stream → 上发远端 shell channel
+function conn_send_data(data) :
+{
+    var int sid = conn_get(`shell_id`, -1)
+    if (sid < 0) {
+        return 0
+    }
+    var any s = data
+    if (type_of(data) == `string`) {
+        s = str_to_stream(data)
+    }
+    return ch.chan_send_data(sid, s)
+}
+
+// conn_window_change(cols, rows)：resize 时 fire-and-forget 上报内容区尺寸
+function conn_window_change(cols, rows) :
+{
+    var int sid = conn_get(`shell_id`, -1)
+    if (sid < 0) {
+        return 0
+    }
+    dict_set(C, `cols`, cols)
+    dict_set(C, `rows`, rows)
+    return ch.chan_request_window_change(sid, cols, rows)
+}
+
+// conn_keepalive_tick()：主循环每帧调用；≥ssh_keepalive_sec 发一次 keepalive@openssh.com（want_reply=FALSE）
+function conn_keepalive_tick() :
+{
+    if (conn_get(`connected`, 0) != 1) {
+        return 0
+    }
+    var int ksec = conn_get(`keepalive_sec`, 0)
+    if (ksec <= 0) {
+        return 0
+    }
+    var int now = timestamp_ms()
+    var int last = conn_get(`last_keepalive_ms`, now)
+    if (now - last >= ksec * 1000) {
+        dict_set(C, `last_keepalive_ms`, now)
+        var list buf = list_new()
+        list_push(buf, SSH_MSG_GLOBAL_REQUEST)
+        w.wire_put_string(buf, `keepalive@openssh.com`)
+        w.wire_put_bool(buf, false)
+        t.transport_send_packet(list_to_stream(buf))
+    }
+    return 1
+}
+
+// ==================== 关闭 ====================
+
+// conn_close()：关 channel + 发 DISCONNECT + 关传输 + 清表
+function conn_close() :
+{
+    var int sid = conn_get(`shell_id`, -1)
+    if (sid >= 0) {
+        ch.chan_close(sid)
+    }
+    if (dict_get(t.CONN, `alive`) == 1) {
+        try {
+            var list buf = list_new()
+            list_push(buf, SSH_MSG_DISCONNECT)
+            w.wire_put_u32(buf, DISCONNECT_BY_APPLICATION)
+            w.wire_put_string(buf, `closing by user`)
+            w.wire_put_string(buf, ``)
+            t.transport_send_packet(list_to_stream(buf))
+        } catch (e) {
+            // 发送失败不致命，继续关闭
+        }
+    }
+    t.transport_close()
+    dict_set(C, `connected`, 0)
+    dict_set(C, `shell_id`, -1)
+    return 1
+}

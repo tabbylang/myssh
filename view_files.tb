@@ -1,0 +1,35 @@
+// view_files.tb — L2 files tab 桩视图（docs/02 §6.2）
+//
+// M3 桩：仅满足切 tab 演示。真实 SFTP 浏览/传输逻辑属 M4。零依赖。
+
+// render：返回内容区占位行（main 经 tui_frame 补齐到内容区高度）
+function render() :
+{
+    var list lines = list_new()
+    list_push(lines, `files tab`)
+    list_push(lines, ``)
+    list_push(lines, `  M4 待实现：SFTP 远程目录浏览、上传/下载、传输队列。`)
+    list_push(lines, ``)
+    list_push(lines, `  当前里程碑（M3）仅提供切 tab 演示。`)
+    return lines
+}
+
+function on_key(keyname) :
+{
+    return 0
+}
+
+function on_focus() :
+{
+    return 1
+}
+
+function on_blur() :
+{
+    return 1
+}
+
+function on_event(ev) :
+{
+    return 0
+}

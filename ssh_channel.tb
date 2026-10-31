@@ -522,6 +522,18 @@ function chan_request_pty(id, term, cols, rows, timeout_ms) :
     return chan_request_await(id, req, timeout_ms)
 }
 
+// window-change：fire-and-forget（want_reply=FALSE，不等回复）。resize 轮询检测变化时发送。
+//   → transport_send_packet 返回码（>=0 已发字节；<0 传输错误）；通道不存在 → nf。
+function chan_request_window_change(id, cols, rows) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    var stream req = chan_build_request_window_change(dict_get(chv, `remote`), cols, rows)
+    return t.transport_send_packet(req)
+}
+
 // 发送数据（窗口分片）→ 已发字节数 | `blocked`（对端窗口耗尽）| nf（传输错误）
 function chan_send_data(id, data) :
 {

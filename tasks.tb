@@ -1,0 +1,326 @@
+// tasks.tb — L2 任务注册表 + 环形日志 + 速度快照（docs/02 §8/§9）
+//
+// 本地与远端任务的统一注册点。零依赖（仅内置 collections/time/strings）。
+// 内存有界：每任务日志 LOG_CAP 行、单行 LOG_LINE_CAP 字符。
+// 速度快照用 timestamp_ms() 毫秒差分；墙钟回拨（elapsed<=0）跳过并重置基准，避免负速度。
+
+// ==================== 状态 ====================
+
+var dict REG = dict_new()          // string(id) → 任务 dict
+var int NEXT_ID = 1
+var int MX_TASKS = mutex_create()
+
+const int LOG_CAP = 200            // 环形日志行数上限
+const int LOG_LINE_CAP = 400       // 单行截断字符数
+const int SPEED_WINDOW_MS = 200    // 速度快照最小窗口
+
+var dict __TASKS_NF_SRC = dict_new()
+
+function tasks_nf() :
+{
+    return dict_get(__TASKS_NF_SRC, `__tasks_missing__`)
+}
+
+// ==================== 注册表 ====================
+
+// tasks_init：清空注册表（测试 / 启动用）
+function tasks_init() :
+{
+    mutex_lock(MX_TASKS)
+    REG = dict_new()
+    NEXT_ID = 1
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_register(type, title) → int id（mutex 内分配）
+function tasks_register(type, title) :
+{
+    mutex_lock(MX_TASKS)
+    var int id = NEXT_ID
+    NEXT_ID = NEXT_ID + 1
+    var dict task = dict_new()
+    dict_set(task, `id`, id)
+    dict_set(task, `type`, to_string(type))
+    dict_set(task, `title`, to_string(title))
+    dict_set(task, `state`, `active`)
+    dict_set(task, `bytes`, 0)
+    dict_set(task, `total`, 0)
+    dict_set(task, `started_at`, timestamp())
+    dict_set(task, `stop_flag`, 0)
+    dict_set(task, `log`, list_new())
+    dict_set(task, `log_head`, 0)
+    dict_set(task, `log_count`, 0)
+    dict_set(task, `error`, ``)
+    dict_set(task, `last_ms`, 0)
+    dict_set(task, `last_bytes`, 0)
+    dict_set(task, `speed_bps`, 0)
+    dict_set(task, `has_speed`, 0)
+    dict_set(REG, to_string(id), task)
+    mutex_unlock(MX_TASKS)
+    return id
+}
+
+// tasks_get(id) → 任务 dict（不存在 → notfound）
+function tasks_get(id) :
+{
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) == `notfound`) {
+        return tasks_nf()
+    }
+    return tv
+}
+
+function tasks_set_state(id, state) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `state`, to_string(state))
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+function tasks_set_total(id, total) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `total`, total)
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+function tasks_set_error(id, msg) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `error`, to_string(msg))
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_add_bytes(id, n)：传输执行方每块调用
+function tasks_add_bytes(id, n) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `bytes`, dict_get(tv, `bytes`) + n)
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_request_stop(id)：置 stop_flag（远端任务另由 agent_client 发 TASK_STOP）
+function tasks_request_stop(id) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `stop_flag`, 1)
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_snapshot() → list[任务 dict]（按 id 升序，视图渲染用）
+function tasks_snapshot() :
+{
+    var list out = list_new()
+    mutex_lock(MX_TASKS)
+    var int id = 1
+    while (id < NEXT_ID) {
+        var any tv = dict_get(REG, to_string(id))
+        if (type_of(tv) != `notfound`) {
+            list_push(out, tv)
+        }
+        id = id + 1
+    }
+    mutex_unlock(MX_TASKS)
+    return out
+}
+
+// ==================== §9.2 环形日志 ====================
+
+// tasks_trunc_line：单行截断 LOG_LINE_CAP 字符（去掉尾随 CR/LF）
+function tasks_trunc_line(s) :
+{
+    var string t = to_string(s)
+    t = str_replace_all(t, `\x0d`, ``)
+    t = str_replace_all(t, `\x0a`, ``)
+    if (str_len(t) > LOG_LINE_CAP) {
+        return str_sub(t, 0, LOG_LINE_CAP)
+    }
+    return t
+}
+
+// tasks_log_append(id, line)：环形追加（覆写 head 位置并推进）
+function tasks_log_append(id, line) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        var string s = tasks_trunc_line(line)
+        var list log = dict_get(tv, `log`)
+        var int head = dict_get(tv, `log_head`)
+        var int count = dict_get(tv, `log_count`)
+        if (count < LOG_CAP) {
+            var int pos = (head + count) % LOG_CAP
+            if (list_size(log) <= pos) {
+                list_push(log, s)
+            } else {
+                list_set(log, pos, s)
+            }
+            dict_set(tv, `log_count`, count + 1)
+        } else {
+            list_set(log, head, s)
+            dict_set(tv, `log_head`, (head + 1) % LOG_CAP)
+        }
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_log_tail(id, n) → list[string] 最近 n 行（时序：旧→新）
+function tasks_log_tail(id, n) :
+{
+    var list out = list_new()
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        var list log = dict_get(tv, `log`)
+        var int head = dict_get(tv, `log_head`)
+        var int count = dict_get(tv, `log_count`)
+        var int take = n
+        if (take > count) {
+            take = count
+        }
+        var int start = (head + count - take) % LOG_CAP
+        var int i = 0
+        while (i < take) {
+            var int idx = (start + i) % LOG_CAP
+            if (idx < list_size(log)) {
+                list_push(out, list_get(log, idx))
+            }
+            i = i + 1
+        }
+    }
+    mutex_unlock(MX_TASKS)
+    return out
+}
+
+// ==================== §8 速度快照 ====================
+
+// tasks_tick(id)：主循环每帧对活动任务调用；≥SPEED_WINDOW_MS 窗口刷新 speed_bps
+function tasks_tick(id) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        var int now_ms = timestamp_ms()
+        var int last_ms = dict_get(tv, `last_ms`)
+        var int bytes = dict_get(tv, `bytes`)
+        if (last_ms == 0) {
+            // 首次：仅记基准，速度显示 --（has_speed 保持 0）
+            dict_set(tv, `last_ms`, now_ms)
+            dict_set(tv, `last_bytes`, bytes)
+        } else {
+            var int elapsed = now_ms - last_ms
+            if (elapsed <= 0) {
+                // 墙钟回拨：跳过本次并重置基准，避免负速度
+                dict_set(tv, `last_ms`, now_ms)
+                dict_set(tv, `last_bytes`, bytes)
+            } else {
+                if (elapsed >= SPEED_WINDOW_MS) {
+                    var int sp = (bytes - dict_get(tv, `last_bytes`)) * 1000 / elapsed
+                    dict_set(tv, `speed_bps`, sp)
+                    dict_set(tv, `has_speed`, 1)
+                    dict_set(tv, `last_ms`, now_ms)
+                    dict_set(tv, `last_bytes`, bytes)
+                }
+            }
+        }
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_one_decimal(value, unit)：整数运算得一位小数（避免 real 格式问题）
+function tasks_one_decimal(value, unit) :
+{
+    var int scaled = value * 10 / unit
+    var int whole = scaled / 10
+    var int frac = scaled % 10
+    return to_string(whole) + `.` + to_string(frac)
+}
+
+// format_speed(bps)：1024 进制一位小数；<1KB/s → 0KB/s
+function format_speed(bps) :
+{
+    if (bps < 1024) {
+        return `0KB/s`
+    }
+    if (bps < 1048576) {
+        return tasks_one_decimal(bps, 1024) + `KB/s`
+    }
+    if (bps < 1073741824) {
+        return tasks_one_decimal(bps, 1048576) + `MB/s`
+    }
+    return tasks_one_decimal(bps, 1073741824) + `GB/s`
+}
+
+// tasks_format_secs(s)：<60 原样 Xs；否则 Xm Ys
+function tasks_format_secs(s) :
+{
+    if (s < 60) {
+        return to_string(s) + `s`
+    }
+    var int m = s / 60
+    var int rs = s % 60
+    return to_string(m) + `m ` + to_string(rs) + `s`
+}
+
+// format_eta(bytes, total, speed_bps)：speed 为 0 或 total 未知 → --
+function format_eta(bytes, total, speed_bps) :
+{
+    if (speed_bps <= 0) {
+        return `--`
+    }
+    if (total <= 0) {
+        return `--`
+    }
+    var int remain = total - bytes
+    if (remain <= 0) {
+        return `0s`
+    }
+    return tasks_format_secs(remain / speed_bps)
+}
+
+// progress_bar(bytes, total)：20 格 [###---]；total 未知 → 空串
+function progress_bar(bytes, total) :
+{
+    if (total <= 0) {
+        return ``
+    }
+    var int cells = 20
+    var int done = 0
+    if (bytes > 0) {
+        done = bytes * cells / total
+    }
+    if (done > cells) {
+        done = cells
+    }
+    if (done < 0) {
+        done = 0
+    }
+    var string bar = `[`
+    bar = bar + str_repeat(`#`, done)
+    bar = bar + str_repeat(`-`, cells - done)
+    bar = bar + `]`
+    return bar
+}

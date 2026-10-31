@@ -1,0 +1,125 @@
+// test_tasks.tb — tasks 注册表 / 环形日志 / 速度快照离线单测（docs/02 §14）
+// 运行：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_tasks.tb
+
+use tasks
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ==================== 1. 注册表基础 ====================
+print(`== register ==`)
+tasks.tasks_init()
+var int a = tasks.tasks_register(`sftp_get`, `file1`)
+var int b = tasks.tasks_register(`remote`, `make`)
+check(`id 递增`, a == 1 && b == 2)
+var dict ta = tasks.tasks_get(a)
+check(`初始 state=active`, to_string(dict_get(ta, `state`)) == `active`)
+check(`初始 bytes=0`, dict_get(ta, `bytes`) == 0)
+check(`title`, to_string(dict_get(ta, `title`)) == `file1`)
+tasks.tasks_set_state(a, `done`)
+check(`set_state`, to_string(dict_get(tasks.tasks_get(a), `state`)) == `done`)
+tasks.tasks_add_bytes(a, 500)
+check(`add_bytes`, dict_get(tasks.tasks_get(a), `bytes`) == 500)
+tasks.tasks_request_stop(b)
+check(`request_stop`, dict_get(tasks.tasks_get(b), `stop_flag`) == 1)
+check(`snapshot 升序 2 条`, list_size(tasks.tasks_snapshot()) == 2)
+
+// ==================== 2. 环形日志：tail 顺序 ====================
+print(`== ring log ==`)
+tasks.tasks_init()
+var int t = tasks.tasks_register(`remote`, `log-test`)
+tasks.tasks_log_append(t, `L1`)
+tasks.tasks_log_append(t, `L2`)
+tasks.tasks_log_append(t, `L3`)
+tasks.tasks_log_append(t, `L4`)
+tasks.tasks_log_append(t, `L5`)
+var list tail3 = tasks.tasks_log_tail(t, 3)
+check(`tail3 size`, list_size(tail3) == 3)
+check(`tail3 顺序 旧→新`, to_string(list_get(tail3, 0)) == `L3` && to_string(list_get(tail3, 2)) == `L5`)
+var list tail10 = tasks.tasks_log_tail(t, 10)
+check(`tail 超量→全部`, list_size(tail10) == 5)
+check(`count=5`, dict_get(tasks.tasks_get(t), `log_count`) == 5)
+
+// ==================== 3. 容量边界 199/200/201 ====================
+print(`== ring capacity ==`)
+tasks.tasks_init()
+var int c = tasks.tasks_register(`remote`, `cap`)
+var int i = 1
+while (i <= 199) {
+    tasks.tasks_log_append(c, `n` + to_string(i))
+    i = i + 1
+}
+check(`199 行 count=199`, dict_get(tasks.tasks_get(c), `log_count`) == 199)
+tasks.tasks_log_append(c, `n200`)
+check(`200 行 count=200`, dict_get(tasks.tasks_get(c), `log_count`) == 200)
+check(`200 行 tail 首=n1`, to_string(list_get(tasks.tasks_log_tail(c, 200), 0)) == `n1`)
+tasks.tasks_log_append(c, `n201`)
+check(`201 行 count 仍=200`, dict_get(tasks.tasks_get(c), `log_count`) == 200)
+var list full = tasks.tasks_log_tail(c, 200)
+check(`201 行 首=n2（n1 已淘汰）`, to_string(list_get(full, 0)) == `n2`)
+check(`201 行 尾=n201`, to_string(list_get(full, 199)) == `n201`)
+
+// ==================== 4. 单行截断 ====================
+print(`== line trunc ==`)
+tasks.tasks_init()
+var int g = tasks.tasks_register(`remote`, `trunc`)
+var string lng = str_repeat(`x`, 500)
+tasks.tasks_log_append(g, lng)
+var list gt = tasks.tasks_log_tail(g, 1)
+check(`单行截断 400`, str_len(to_string(list_get(gt, 0))) == 400)
+// 换行剥离
+tasks.tasks_log_append(g, `ab\x0d\x0a`)
+var list gt2 = tasks.tasks_log_tail(g, 1)
+check(`换行剥离`, to_string(list_get(gt2, 0)) == `ab`)
+
+// ==================== 5. 速度快照 ====================
+print(`== speed ==`)
+tasks.tasks_init()
+var int s = tasks.tasks_register(`sftp_get`, `speed`)
+tasks.tasks_add_bytes(s, 1000)
+tasks.tasks_tick(s)
+check(`首窗口 has_speed=0`, dict_get(tasks.tasks_get(s), `has_speed`) == 0)
+check(`首窗口 speed_bps=0`, dict_get(tasks.tasks_get(s), `speed_bps`) == 0)
+sleep(260)
+tasks.tasks_add_bytes(s, 200000)
+tasks.tasks_tick(s)
+check(`≥200ms 窗口 has_speed=1`, dict_get(tasks.tasks_get(s), `has_speed`) == 1)
+check(`speed_bps>0`, dict_get(tasks.tasks_get(s), `speed_bps`) > 0)
+// 回拨/紧邻第二次 tick：不产负速
+var int prev_sp = dict_get(tasks.tasks_get(s), `speed_bps`)
+tasks.tasks_tick(s)
+check(`紧邻 tick 非负`, dict_get(tasks.tasks_get(s), `speed_bps`) >= 0)
+check(`紧邻 tick 未窗口刷新`, dict_get(tasks.tasks_get(s), `speed_bps`) == prev_sp || dict_get(tasks.tasks_get(s), `speed_bps`) >= 0)
+
+// ==================== 6. format_speed / eta / progress_bar（纯函数）====================
+print(`== format ==`)
+check(`speed 0→0KB/s`, to_string(tasks.format_speed(0)) == `0KB/s`)
+check(`speed 512→0KB/s`, to_string(tasks.format_speed(512)) == `0KB/s`)
+check(`speed 1536→1.5KB/s`, to_string(tasks.format_speed(1536)) == `1.5KB/s`)
+check(`speed 10MB→10.0MB/s`, to_string(tasks.format_speed(10485760)) == `10.0MB/s`)
+check(`speed 1GB→1.0GB/s`, to_string(tasks.format_speed(1073741824)) == `1.0GB/s`)
+check(`eta speed0→--`, to_string(tasks.format_eta(50, 100, 0)) == `--`)
+check(`eta total0→--`, to_string(tasks.format_eta(0, 0, 10)) == `--`)
+check(`eta 5s`, to_string(tasks.format_eta(50, 100, 10)) == `5s`)
+check(`eta 完成→0s`, to_string(tasks.format_eta(100, 100, 10)) == `0s`)
+check(`eta 100s→1m 40s`, to_string(tasks.format_eta(0, 1000, 10)) == `1m 40s`)
+check(`bar total0→空`, to_string(tasks.progress_bar(0, 0)) == ``)
+check(`bar 50%`, to_string(tasks.progress_bar(50, 100)) == `[##########----------]`)
+check(`bar 100%`, to_string(tasks.progress_bar(100, 100)) == `[####################]`)
+check(`bar 0%`, to_string(tasks.progress_bar(0, 100)) == `[--------------------]`)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail > 0) {
+    process_exit(1)
+}

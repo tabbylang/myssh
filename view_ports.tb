@@ -1,0 +1,34 @@
+// view_ports.tb — L2 ports tab 桩视图（docs/02 §6.4）
+//
+// M3 桩：仅满足切 tab 演示。真实转发规则/统计属 M5。零依赖。
+
+function render() :
+{
+    var list lines = list_new()
+    list_push(lines, `ports tab`)
+    list_push(lines, ``)
+    list_push(lines, `  M5 待实现：-L/-R/-D 转发规则管理、连接数与累计流量统计。`)
+    list_push(lines, ``)
+    list_push(lines, `  当前里程碑（M3）仅提供切 tab 演示。`)
+    return lines
+}
+
+function on_key(keyname) :
+{
+    return 0
+}
+
+function on_focus() :
+{
+    return 1
+}
+
+function on_blur() :
+{
+    return 1
+}
+
+function on_event(ev) :
+{
+    return 0
+}

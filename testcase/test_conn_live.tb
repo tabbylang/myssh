@@ -1,0 +1,171 @@
+// test_conn_live.tb — M3 ssh_conn 真实透传验收（连真实 sshd，单进程单连接）
+// 运行（项目根目录）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_conn_live.tb <host> <port> <user> <password>
+//
+// 验收（docs/00 §7 M3 / docs/02 §11）：pty+shell 打通、DATA 双向透传、window-change 生效。
+// 流程：conn_connect(pty 100x40 + shell) → 发 `echo myssh-shell-ok | tr a-z A-Z` 验证输出回显
+//   （大写标记 MYSSH-SHELL-OK 只可能来自命令执行结果，不会被命令行回显误命中）→ 发 `stty size`
+//   验证 pty 尺寸=请求的内容区尺寸(40 100) → conn_window_change(120,30) → 再发 `stty size`
+//   验证新尺寸生效(30 120)，证明 window-change 打通。
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+// 单进程单连接：规避 docs/01 §11.3 同进程二次连接缺陷（M3 不做自动重连）。
+
+use ssh_conn as conn
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+
+const int COLS = 100
+const int ROWS = 40
+const int NEW_COLS = 120
+const int NEW_ROWS = 30
+
+var int __pass = 0
+var int __fail = 0
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// BUFFER：累积本轮收到的 shell 输出（chan_data/chan_ext → 串）
+var string BUFFER = ``
+
+function append_events(evs) :
+{
+    var int i = 0
+    while (i < list_size(evs)) {
+        var dict ev = list_get(evs, i)
+        var string ty = to_string(dict_get(ev, `type`))
+        if (ty == `chan_data`) {
+            BUFFER = BUFFER + stream_to_str(dict_get(ev, `data`))
+        }
+        if (ty == `chan_ext`) {
+            BUFFER = BUFFER + stream_to_str(dict_get(ev, `data`))
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// drain_for：无标记、固定时长抽取（冲刷登录 MOTD / 首个 prompt）
+function drain_for(ms) :
+{
+    var int waited = 0
+    while (waited < ms) {
+        append_events(conn.conn_drain_events())
+        sleep(50)
+        waited = waited + 50
+    }
+    return 1
+}
+
+// collect_until：抽取直到 BUFFER 含 marker 或超时 → 1 命中 / 0 超时
+function collect_until(marker, ms) :
+{
+    var int waited = 0
+    while (waited < ms) {
+        append_events(conn.conn_drain_events())
+        if (str_contains(BUFFER, marker) == 1) {
+            return 1
+        }
+        sleep(50)
+        waited = waited + 50
+    }
+    return str_contains(BUFFER, marker)
+}
+
+// tail80：把 CR/LF 换空格后取末 80 码点，便于人工核对回显
+function tail80(s) :
+{
+    var string clean = str_replace_all(s, `\x0d`, ` `)
+    clean = str_replace_all(clean, `\x0a`, ` `)
+    var int n = str_len(clean)
+    if (n <= 80) {
+        return clean
+    }
+    return str_sub(clean, n - 80, 80)
+}
+
+print(`== live conn/shell @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）。`)
+    process_exit(2)
+}
+
+var dict cfg = dict_new()
+dict_set(cfg, `host`, HOST)
+dict_set(cfg, `port`, PORT)
+dict_set(cfg, `user`, USER)
+dict_set(cfg, `password`, PASS)
+dict_set(cfg, `identity`, ``)
+dict_set(cfg, `cols`, COLS)
+dict_set(cfg, `rows`, ROWS)
+dict_set(cfg, `ssh_keepalive_sec`, 30)
+dict_set(cfg, `timeout`, 15000)
+
+// ---- 阶段1：连接（KEX + password + session + pty + shell）----
+print(`== 阶段1：conn_connect（pty ` + to_string(COLS) + `x` + to_string(ROWS) + ` + shell）==`)
+var dict res = conn.conn_connect(cfg)
+if (dict_get(res, `ok`) != 1) {
+    print(`  [FAIL] conn_connect：` + to_string(dict_get(res, `error`)))
+    conn.conn_close()
+    process_exit(1)
+}
+print(`  shell channel id=` + to_string(dict_get(res, `channel`)))
+check(`conn_connect 成功(pty+shell)`, dict_get(res, `ok`) == 1)
+
+// 冲刷登录 MOTD / 首个 prompt
+drain_for(1200)
+
+// ---- 阶段2：DATA 双向透传（大写标记只可能来自执行结果）----
+print(`== 阶段2：发命令验证 DATA 透传 ==`)
+BUFFER = ``
+conn.conn_send_data(`echo myssh-shell-ok | tr a-z A-Z\x0d`)
+var int got1 = collect_until(`MYSSH-SHELL-OK`, 8000)
+print(`  buffer(尾80)=` + tail80(BUFFER))
+check(`shell 执行结果回显(MYSSH-SHELL-OK)`, got1 == 1)
+
+// ---- 阶段3：pty 尺寸 = 请求的内容区尺寸 ----
+print(`== 阶段3：stty size 验证 pty 尺寸=` + to_string(ROWS) + ` ` + to_string(COLS) + ` ==`)
+BUFFER = ``
+conn.conn_send_data(`stty size\x0d`)
+var int got2 = collect_until(to_string(ROWS) + ` ` + to_string(COLS), 8000)
+print(`  buffer(尾80)=` + tail80(BUFFER))
+check(`pty 尺寸=内容区(` + to_string(ROWS) + ` ` + to_string(COLS) + `)`, got2 == 1)
+
+// ---- 阶段4：window-change 生效 ----
+print(`== 阶段4：conn_window_change(` + to_string(NEW_COLS) + `x` + to_string(NEW_ROWS) + `) 后 stty size ==`)
+conn.conn_window_change(NEW_COLS, NEW_ROWS)
+sleep(500)
+BUFFER = ``
+conn.conn_send_data(`stty size\x0d`)
+var int got3 = collect_until(to_string(NEW_ROWS) + ` ` + to_string(NEW_COLS), 8000)
+print(`  buffer(尾80)=` + tail80(BUFFER))
+check(`window-change 生效(` + to_string(NEW_ROWS) + ` ` + to_string(NEW_COLS) + `)`, got3 == 1)
+
+conn.conn_close()
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

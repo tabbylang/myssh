@@ -1,0 +1,158 @@
+// view_shell.tb — L2 shell tab 透传视图（docs/02 §6.1）
+//
+// 唯一不使用帧缓冲的视图：远端 PTY 输出直接 io_write 透传，本地按键 raw 原样上发（main 经
+// tui_route_key 的 send 动作调 ssh_conn.conn_send_data）。on_focus 清屏 + 设 DECSTBM 内容区
+// （二级防护，一级防护为 pty 内容区尺寸）+ 回放 pending 缓冲 + 恢复直写；on_blur 停直写，
+// 后续输出进有界 pending 缓冲（4MB）+ tasks 环形日志。依赖 tui/ansi/tasks/ssh_conn。
+
+use tui
+use ansi
+use tasks
+use ssh_conn as conn
+
+const int PENDING_CAP = 4194304      // pending 缓冲上限 4MB
+const int LOG_LINES_PER_CHUNK = 200  // 单 chunk 最多写日志行数
+
+var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned
+
+function vs_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+// view_shell_init：注册 shell 任务（日志尾随用），main 在 tasks_init 后调用
+function view_shell_init() :
+{
+    dict_set(ST, `direct`, 0)
+    dict_set(ST, `pending`, list_new())
+    dict_set(ST, `pending_bytes`, 0)
+    dict_set(ST, `warned`, 0)
+    if (vs_get(`task_id`, 0) == 0) {
+        dict_set(ST, `task_id`, tasks.tasks_register(`remote`, `shell`))
+    }
+    return vs_get(`task_id`, 0)
+}
+
+// view_shell_replay_pending：回放 pending 缓冲并清空
+function view_shell_replay_pending() :
+{
+    var list pend = vs_get(`pending`, list_new())
+    var int i = 0
+    while (i < list_size(pend)) {
+        tui.io_write(list_get(pend, i))
+        i = i + 1
+    }
+    dict_set(ST, `pending`, list_new())
+    dict_set(ST, `pending_bytes`, 0)
+    return 1
+}
+
+// view_shell_buffer_pending：blur 期间把 chunk 入有界缓冲（超限丢头并记一次警告）
+function view_shell_buffer_pending(data) :
+{
+    var list pend = vs_get(`pending`, list_new())
+    list_push(pend, data)
+    var int total = vs_get(`pending_bytes`, 0) + stream_size(data)
+    while (total > PENDING_CAP && list_size(pend) > 1) {
+        var stream head = list_get(pend, 0)
+        total = total - stream_size(head)
+        pend = list_slice(pend, 1, list_size(pend) - 1)
+        if (vs_get(`warned`, 0) == 0) {
+            dict_set(ST, `warned`, 1)
+            tasks.tasks_log_append(vs_get(`task_id`, 0), `[myssh] pending 缓冲超 4MB，丢弃最早输出`)
+        }
+    }
+    dict_set(ST, `pending`, pend)
+    dict_set(ST, `pending_bytes`, total)
+    return 1
+}
+
+// view_shell_log_chunk：解码 chunk 换行后截断行写入 tasks 环形日志
+function view_shell_log_chunk(data) :
+{
+    var int tid = vs_get(`task_id`, 0)
+    if (tid <= 0) {
+        return 0
+    }
+    var string text = stream_to_str(data)
+    var list lines = str_split(text, `\x0a`)
+    var int n = list_size(lines)
+    var int i = 0
+    var int wrote = 0
+    while (i < n && wrote < LOG_LINES_PER_CHUNK) {
+        tasks.tasks_log_append(tid, to_string(list_get(lines, i)))
+        wrote = wrote + 1
+        i = i + 1
+    }
+    return wrote
+}
+
+// ==================== 视图协议（§6.0）====================
+
+// render：透传视图不用帧缓冲，返回空列表（main 在透传模式不调用）
+function render() :
+{
+    return list_new()
+}
+
+// on_key：透传模式的按键由 main 经 route_key 的 send 动作直发 ssh_conn，此处无需处理
+function on_key(keyname) :
+{
+    return 0
+}
+
+// on_focus：清屏 + 设 DECSTBM 内容区（二级防护）+ 回放 pending + 恢复直写
+function on_focus() :
+{
+    var int rows = tui.tui_rows()
+    tui.io_write(ansi.CLEAR_SCREEN)
+    if (rows >= 5) {
+        tui.io_write(ansi.scroll_region(2, rows - 2))
+    }
+    tui.io_write(ansi.cursor_to(1, 0))
+    view_shell_replay_pending()
+    dict_set(ST, `direct`, 1)
+    return 1
+}
+
+// on_blur：停直写（后续输出入 pending + 环形日志）；重置滚动区域
+function on_blur() :
+{
+    dict_set(ST, `direct`, 0)
+    tui.io_write(ansi.scroll_region(1, tui.tui_rows()))
+    return 1
+}
+
+// on_event：chan_data/chan_ext → 直写或入 pending + 环形日志；close/eof/exit_status → 记日志
+function on_event(ev) :
+{
+    var string etype = to_string(dict_get(ev, `type`))
+    if (etype == `chan_data` || etype == `chan_ext`) {
+        var any data = dict_get(ev, `data`)
+        if (type_of(data) == `stream` && stream_size(data) > 0) {
+            if (vs_get(`direct`, 0) == 1) {
+                tui.io_write(data)
+            } else {
+                view_shell_buffer_pending(data)
+            }
+            view_shell_log_chunk(data)
+        }
+        return 1
+    }
+    if (etype == `exit_status`) {
+        tasks.tasks_log_append(vs_get(`task_id`, 0), `[myssh] 远端进程退出码 ` + to_string(dict_get(ev, `code`)))
+        return 1
+    }
+    if (etype == `chan_eof`) {
+        tasks.tasks_log_append(vs_get(`task_id`, 0), `[myssh] channel EOF`)
+        return 1
+    }
+    if (etype == `chan_close`) {
+        tasks.tasks_log_append(vs_get(`task_id`, 0), `[myssh] channel 关闭`)
+        return 1
+    }
+    return 0
+}

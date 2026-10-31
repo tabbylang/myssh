@@ -1,0 +1,365 @@
+// config.tb — L2 配置文件与 CLI 解析（docs/02 §10）
+//
+// ~/.myssh/config.json（json 插件，全项目唯一保留的 plugin_load）+ CLI 解析 + ~ 展开。
+// 优先级：CLI 显式参数 > 命中别名条目 > defaults。口令不经 CLI（仅 publickey 失败回退时经 auth_prompt 交互）。
+// 校验：未知字段忽略并警告；escape_key 非法回退默认；servers 条目缺 host 报配置错误；首次运行写示例文件。
+
+plugin_load(`json`)
+
+// ==================== 平台 / 路径 ====================
+
+function config_byte_str(n) :
+{
+    var list l = list_new()
+    list_push(l, n)
+    return stream_to_str(list_to_stream(l))
+}
+
+// config_current_user：当前 OS 用户名
+function config_current_user() :
+{
+    if (get_os() == `windows`) {
+        return env_get(`USERNAME`)
+    }
+    return env_get(`USER`)
+}
+
+// config_home：用户主目录（HOME / USERPROFILE；均空回退当前目录）
+function config_home() :
+{
+    var string h = ``
+    if (get_os() == `windows`) {
+        h = env_get(`USERPROFILE`)
+    } else {
+        h = env_get(`HOME`)
+    }
+    if (h == ``) {
+        return `.`
+    }
+    return h
+}
+
+// config_expand：展开前导 `~`（后跟 `/` 或 `\`）为主目录
+function config_expand(path) :
+{
+    var string p = to_string(path)
+    var int n = str_byte_len(p)
+    if (n == 0) {
+        return p
+    }
+    var stream bs = str_to_stream(p)
+    if (stream_get(bs, 0) != 126) {
+        return p
+    }
+    if (n == 1) {
+        return config_home()
+    }
+    var int c1 = stream_get(bs, 1)
+    if (c1 == 47 || c1 == 92) {
+        return config_home() + `/` + str_sub(p, 2, str_len(p) - 2)
+    }
+    return p
+}
+
+// config_dir_of：取路径的目录部分（最后一个 / 或 \ 之前）
+function config_dir_of(path) :
+{
+    var stream bs = str_to_stream(path)
+    var int n = stream_size(bs)
+    var int i = n - 1
+    while (i >= 0) {
+        var int c = stream_get(bs, i)
+        if (c == 47 || c == 92) {
+            return str_sub(path, 0, i)
+        }
+        i = i - 1
+    }
+    return ``
+}
+
+function config_default_path() :
+{
+    return config_home() + `/.myssh/config.json`
+}
+
+function config_warn(msg) :
+{
+    print(`myssh: 警告: ` + to_string(msg))
+    return 1
+}
+
+// ==================== 默认值 / 示例 ====================
+
+function config_defaults() :
+{
+    var dict d = dict_new()
+    dict_set(d, `port`, 22)
+    dict_set(d, `identity`, `~/.ssh/id_ed25519`)
+    dict_set(d, `escape_key`, `ctrl+]`)
+    dict_set(d, `ssh_keepalive_sec`, 30)
+    dict_set(d, `agent_heartbeat_sec`, 15)
+    dict_set(d, `transfer_pipeline`, 64)
+    dict_set(d, `part_suffix`, `.part`)
+    return d
+}
+
+function config_example_dict() :
+{
+    var dict entry = dict_new()
+    dict_set(entry, `host`, `192.168.1.10`)
+    dict_set(entry, `user`, `deploy`)
+    dict_set(entry, `port`, 22)
+    dict_set(entry, `identity`, `~/.ssh/id_ed25519`)
+    var dict servers = dict_new()
+    dict_set(servers, `ubuntu`, entry)
+    var dict root = dict_new()
+    dict_set(root, `servers`, servers)
+    dict_set(root, `defaults`, config_defaults())
+    return root
+}
+
+// config_write_example：确保目录存在并写出示例 config.json
+function config_write_example(path) :
+{
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    file_write(path, json_stringify(config_example_dict(), 2))
+    return 1
+}
+
+// config_merge_defaults：把 override 中的已知键并入 dfl；未知键忽略并警告
+function config_merge_defaults(dfl, override) :
+{
+    var list keys = str_split(dict_keys(override), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string k = to_string(list_get(keys, i))
+        if (k != ``) {
+            if (dict_has(dfl, k)) {
+                dict_set(dfl, k, dict_get(override, k))
+            } else {
+                config_warn(`未知 defaults 字段 ` + k + `，已忽略`)
+            }
+        }
+        i = i + 1
+    }
+    return dfl
+}
+
+// config_load_file：读取 + json 解析 + 顶层校验；不存在 → 写示例并返回空
+function config_load_file(path) :
+{
+    if (file_exists(path) == 0) {
+        config_write_example(path)
+        return dict_new()
+    }
+    var string text = file_read(path)
+    var any parsed = json_parse(text)
+    if (type_of(parsed) != `dict`) {
+        config_warn(`配置文件解析失败或非对象 ` + path + `，使用默认值`)
+        return dict_new()
+    }
+    var list keys = str_split(dict_keys(parsed), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string k = to_string(list_get(keys, i))
+        if (k != `` && k != `servers` && k != `defaults`) {
+            config_warn(`未知配置字段 ` + k + `，已忽略`)
+        }
+        i = i + 1
+    }
+    return parsed
+}
+
+// ==================== escape_key 校验 ====================
+
+// config_escape_byte：合法 escape_key → 单字节值；非法 → -1
+//   ctrl+space=0x00、ctrl+^=0x1E(30)、ctrl+]=0x1D(29)、ctrl+\=0x1C(28)
+function config_escape_byte(name) :
+{
+    var string nm = to_string(name)
+    if (nm == `ctrl+space`) {
+        return 0
+    }
+    if (nm == `ctrl+^`) {
+        return 30
+    }
+    if (nm == `ctrl+]`) {
+        return 29
+    }
+    if (nm == `ctrl+` + config_byte_str(92)) {
+        return 28
+    }
+    return -1
+}
+
+// ==================== CLI 解析 ====================
+
+function config_fwd(ftype, spec) :
+{
+    var dict f = dict_new()
+    dict_set(f, `type`, to_string(ftype))
+    dict_set(f, `spec`, to_string(spec))
+    return f
+}
+
+// config_parse_cli(argv) → dict {target?, port?, identity?, config_path?, verbose?, forwards:list}
+function config_parse_cli(argv) :
+{
+    var dict cli = dict_new()
+    var list fwd = list_new()
+    var int n = list_size(argv)
+    var int i = 0
+    while (i < n) {
+        var string a = to_string(list_get(argv, i))
+        var int step = 1
+        if (a == `-p` && i + 1 < n) {
+            dict_set(cli, `port`, str_to_int(to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-i` && i + 1 < n) {
+            dict_set(cli, `identity`, to_string(list_get(argv, i + 1)))
+            step = 2
+        }
+        if (a == `--config` && i + 1 < n) {
+            dict_set(cli, `config_path`, to_string(list_get(argv, i + 1)))
+            step = 2
+        }
+        if (a == `-L` && i + 1 < n) {
+            list_push(fwd, config_fwd(`L`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-R` && i + 1 < n) {
+            list_push(fwd, config_fwd(`R`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-D` && i + 1 < n) {
+            list_push(fwd, config_fwd(`D`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-v`) {
+            dict_set(cli, `verbose`, 1)
+        }
+        if (step == 1 && str_starts_with(a, `-`) == 0) {
+            if (dict_has(cli, `target`) == false) {
+                dict_set(cli, `target`, a)
+            }
+        }
+        i = i + step
+    }
+    dict_set(cli, `forwards`, fwd)
+    return cli
+}
+
+// ==================== 主入口 ====================
+
+// config_load(argv) → dict cfg（合并解析结果）；致命配置错误 throw
+function config_load(argv) :
+{
+    var dict cli = config_parse_cli(argv)
+    var string cfg_path = config_default_path()
+    if (dict_has(cli, `config_path`)) {
+        cfg_path = config_expand(to_string(dict_get(cli, `config_path`)))
+    }
+    var dict raw = config_load_file(cfg_path)
+    var dict servers = dict_new()
+    if (dict_has(raw, `servers`)) {
+        var any sv = dict_get(raw, `servers`)
+        if (type_of(sv) == `dict`) {
+            servers = sv
+        }
+    }
+    var dict dfl = config_defaults()
+    if (dict_has(raw, `defaults`)) {
+        var any dv = dict_get(raw, `defaults`)
+        if (type_of(dv) == `dict`) {
+            config_merge_defaults(dfl, dv)
+        }
+    }
+    // 目标解析 [user@]host / 别名
+    var string target = ``
+    if (dict_has(cli, `target`)) {
+        target = to_string(dict_get(cli, `target`))
+    }
+    var string user = ``
+    var string host = target
+    var int at = str_find(target, `@`)
+    if (at >= 0) {
+        user = str_sub(target, 0, at)
+        host = str_sub(target, at + 1, str_len(target) - at - 1)
+    }
+    var int port = dict_get(dfl, `port`)
+    var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
+    // 别名解析（CLI > 别名条目 > defaults）
+    var string alias = ``
+    if (host != `` && dict_has(servers, host)) {
+        alias = host
+        var any ev = dict_get(servers, host)
+        if (type_of(ev) != `dict`) {
+            throw `配置错误：servers.` + host + ` 不是对象`
+        }
+        var dict entry = ev
+        if (dict_has(entry, `host`) == false) {
+            throw `配置错误：servers.` + host + ` 缺少 host 字段`
+        }
+        host = to_string(dict_get(entry, `host`))
+        if (user == `` && dict_has(entry, `user`)) {
+            user = to_string(dict_get(entry, `user`))
+        }
+        if (dict_has(cli, `port`) == false && dict_has(entry, `port`)) {
+            port = dict_get(entry, `port`)
+        }
+        if (dict_has(cli, `identity`) == false && dict_has(entry, `identity`)) {
+            identity = config_expand(to_string(dict_get(entry, `identity`)))
+        }
+    }
+    // CLI 显式覆盖
+    if (dict_has(cli, `port`)) {
+        port = dict_get(cli, `port`)
+    }
+    if (dict_has(cli, `identity`)) {
+        identity = config_expand(to_string(dict_get(cli, `identity`)))
+    }
+    if (user == ``) {
+        user = config_current_user()
+    }
+    if (host == ``) {
+        throw `配置错误：缺少目标 host（用法：myssh [user@]host [-p port] [-i identity]）`
+    }
+    if (port <= 0 || port > 65535) {
+        config_warn(`端口非法 ` + to_string(port) + `，回退 22`)
+        port = 22
+    }
+    // escape_key 校验
+    var string esc = to_string(dict_get(dfl, `escape_key`))
+    var int eb = config_escape_byte(esc)
+    if (eb < 0) {
+        config_warn(`escape_key 非法值 ` + esc + `，回退默认 ctrl+]`)
+        esc = `ctrl+]`
+        eb = 29
+    }
+    // 组装
+    var dict cfg = dict_new()
+    dict_set(cfg, `host`, host)
+    dict_set(cfg, `user`, user)
+    dict_set(cfg, `port`, port)
+    dict_set(cfg, `identity`, identity)
+    dict_set(cfg, `forwards`, dict_get(cli, `forwards`))
+    dict_set(cfg, `config_path`, cfg_path)
+    dict_set(cfg, `alias`, alias)
+    dict_set(cfg, `escape_key`, esc)
+    dict_set(cfg, `escape_byte`, eb)
+    dict_set(cfg, `ssh_keepalive_sec`, dict_get(dfl, `ssh_keepalive_sec`))
+    dict_set(cfg, `agent_heartbeat_sec`, dict_get(dfl, `agent_heartbeat_sec`))
+    dict_set(cfg, `transfer_pipeline`, dict_get(dfl, `transfer_pipeline`))
+    dict_set(cfg, `part_suffix`, to_string(dict_get(dfl, `part_suffix`)))
+    var int verbose = 0
+    if (dict_has(cli, `verbose`)) {
+        verbose = dict_get(cli, `verbose`)
+    }
+    dict_set(cfg, `verbose`, verbose)
+    dict_set(cfg, `servers`, servers)
+    return cfg
+}

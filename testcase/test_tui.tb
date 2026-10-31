@@ -1,0 +1,202 @@
+// test_tui.tb — ansi / tui 纯函数离线单测（docs/02 §14：键解码、行 diff、逃逸状态机）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_tui.tb
+
+use ansi
+use tui
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function is_nf(v) :
+{
+    return type_of(v) == `notfound`
+}
+
+// ==================== 1. ansi 常量与构造（字节精确）====================
+print(`== ansi ==`)
+check(`ESC_CSI`, ansi.ESC_CSI == `\x1b[`)
+check(`CLEAR_SCREEN`, ansi.CLEAR_SCREEN == `\x1b[2J`)
+check(`CLEAR_LINE`, ansi.CLEAR_LINE == `\x1b[2K`)
+check(`CURSOR_HOME`, ansi.CURSOR_HOME == `\x1b[H`)
+check(`CURSOR_HIDE`, ansi.CURSOR_HIDE == `\x1b[?25l`)
+check(`CURSOR_SHOW`, ansi.CURSOR_SHOW == `\x1b[?25h`)
+check(`ALT_ON`, ansi.ALT_ON == `\x1b[?1049h`)
+check(`ALT_OFF`, ansi.ALT_OFF == `\x1b[?1049l`)
+check(`MOUSE_OFF`, ansi.MOUSE_OFF == `\x1b[?1000l\x1b[?1002l\x1b[?1006l`)
+check(`RESET_SGR`, ansi.RESET_SGR == `\x1b[0m`)
+check(`fg red`, ansi.fg(1) == `\x1b[31m`)
+check(`fg bright red`, ansi.fg(9) == `\x1b[91m`)
+check(`fg white`, ansi.fg(7) == `\x1b[37m`)
+check(`bg green`, ansi.bg(2) == `\x1b[42m`)
+check(`cursor_to 0,0`, ansi.cursor_to(0, 0) == `\x1b[1;1H`)
+check(`cursor_to 4,2`, ansi.cursor_to(4, 2) == `\x1b[5;3H`)
+check(`osc_title`, ansi.osc_title(`x`) == `\x1b]0;x\x07`)
+check(`scroll_region`, ansi.scroll_region(2, 20) == `\x1b[2;20r`)
+var list sg = list_new()
+list_push(sg, 1)
+list_push(sg, 31)
+check(`sgr 1;31`, ansi.sgr(sg) == `\x1b[1;31m`)
+var list sgempty = list_new()
+check(`sgr empty→reset`, ansi.sgr(sgempty) == `\x1b[0m`)
+
+// ==================== 2. §4.2 按键解码全表 ====================
+print(`== key decode ==`)
+check(`0x00→ctrl+space`, to_string(tui.io_key_decode(`\x00`)) == `ctrl+space`)
+check(`0x01→ctrl+a`, to_string(tui.io_key_decode(`\x01`)) == `ctrl+a`)
+check(`0x03→ctrl+c`, to_string(tui.io_key_decode(`\x03`)) == `ctrl+c`)
+check(`0x1a→ctrl+z`, to_string(tui.io_key_decode(`\x1a`)) == `ctrl+z`)
+check(`0x1c→ctrl+backslash`, to_string(tui.io_key_decode(`\x1c`)) == `ctrl+` + tui.tui_byte_str(92))
+check(`0x1d→ctrl+]`, to_string(tui.io_key_decode(`\x1d`)) == `ctrl+]`)
+check(`0x1e→ctrl+^`, to_string(tui.io_key_decode(`\x1e`)) == `ctrl+^`)
+check(`0x1f→ctrl+_`, to_string(tui.io_key_decode(`\x1f`)) == `ctrl+_`)
+check(`0x09→tab`, to_string(tui.io_key_decode(`\x09`)) == `tab`)
+check(`0x0d→enter`, to_string(tui.io_key_decode(`\x0d`)) == `enter`)
+check(`0x0a→enter`, to_string(tui.io_key_decode(`\x0a`)) == `enter`)
+check(`0x1b→esc`, to_string(tui.io_key_decode(`\x1b`)) == `esc`)
+check(`0x7f→backspace`, to_string(tui.io_key_decode(`\x7f`)) == `backspace`)
+check(`0x08→backspace(win)`, to_string(tui.io_key_decode(`\x08`)) == `backspace`)
+check(`space→space`, to_string(tui.io_key_decode(`\x20`)) == ` `)
+check(`a→a`, to_string(tui.io_key_decode(`a`)) == `a`)
+check(`1→1`, to_string(tui.io_key_decode(`1`)) == `1`)
+check(`up`, to_string(tui.io_key_decode(`\x1b[A`)) == `up`)
+check(`down`, to_string(tui.io_key_decode(`\x1b[B`)) == `down`)
+check(`right`, to_string(tui.io_key_decode(`\x1b[C`)) == `right`)
+check(`left`, to_string(tui.io_key_decode(`\x1b[D`)) == `left`)
+check(`home CSI`, to_string(tui.io_key_decode(`\x1b[H`)) == `home`)
+check(`end CSI`, to_string(tui.io_key_decode(`\x1b[F`)) == `end`)
+check(`home SS3`, to_string(tui.io_key_decode(`\x1bOH`)) == `home`)
+check(`end SS3`, to_string(tui.io_key_decode(`\x1bOF`)) == `end`)
+check(`insert`, to_string(tui.io_key_decode(`\x1b[2~`)) == `insert`)
+check(`delete`, to_string(tui.io_key_decode(`\x1b[3~`)) == `delete`)
+check(`pgup`, to_string(tui.io_key_decode(`\x1b[5~`)) == `pgup`)
+check(`pgdn`, to_string(tui.io_key_decode(`\x1b[6~`)) == `pgdn`)
+check(`f1 SS3`, to_string(tui.io_key_decode(`\x1bOP`)) == `f1`)
+check(`f4 SS3`, to_string(tui.io_key_decode(`\x1bOS`)) == `f4`)
+check(`f5`, to_string(tui.io_key_decode(`\x1b[15~`)) == `f5`)
+check(`f12`, to_string(tui.io_key_decode(`\x1b[24~`)) == `f12`)
+check(`alt+a`, to_string(tui.io_key_decode(`\x1ba`)) == `alt+a`)
+check(`alt+up`, to_string(tui.io_key_decode(`\x1b\x1b[A`)) == `alt+up`)
+check(`utf8 原样`, to_string(tui.io_key_decode(`中`)) == `中`)
+// 最长匹配回归：ESC [ A 必须为 up，不得误判为 alt+[
+check(`最长匹配 up 非 alt`, to_string(tui.io_key_decode(`\x1b[A`)) == `up`)
+// 空串 → notfound
+var any k_empty = tui.io_key_decode(``)
+check(`空串→nf`, is_nf(k_empty))
+// 未知序列 → notfound
+var any k_unk = tui.io_key_decode(`\x1b[99Z`)
+check(`未知序列→nf`, is_nf(k_unk))
+var any k_lone = tui.io_key_decode(`\x80`)
+check(`裸续字节→nf`, is_nf(k_lone))
+
+// ==================== 3. 行 diff（tui_diff 纯函数）====================
+print(`== diff ==`)
+// 空 PREV → 全量
+var list l3 = list_new()
+list_push(l3, `A`)
+list_push(l3, `B`)
+var list prev_empty = list_new()
+var dict d1 = tui.tui_diff(l3, prev_empty, 2)
+check(`空→全量 dirty=2`, list_size(dict_get(d1, `dirty`)) == 2)
+check(`空→全量 out 含两行`, to_string(dict_get(d1, `out`)) == `\x1b[1;1H\x1b[2KA\x1b[2;1H\x1b[2KB`)
+// 无变化 → 零输出
+var dict d2 = tui.tui_diff(l3, l3, 2)
+check(`无变化 dirty=0`, list_size(dict_get(d2, `dirty`)) == 0)
+check(`无变化 out 空`, str_byte_len(to_string(dict_get(d2, `out`))) == 0)
+// 单行变化 → 单行重写含 cursor_to 前缀
+var list l3b = list_new()
+list_push(l3b, `A`)
+list_push(l3b, `Z`)
+var dict d3 = tui.tui_diff(l3b, l3, 2)
+check(`单行变化 dirty=1`, list_size(dict_get(d3, `dirty`)) == 1)
+check(`单行变化 行号=1`, list_get(dict_get(d3, `dirty`), 0) == 1)
+check(`单行变化 out`, to_string(dict_get(d3, `out`)) == `\x1b[2;1H\x1b[2KZ`)
+// resize→PREV 清空后按新 rows 全量重建（4 行新帧 vs 空 PREV）
+var list l4 = list_new()
+list_push(l4, `A`)
+list_push(l4, `B`)
+list_push(l4, `C`)
+list_push(l4, `D`)
+var dict d4 = tui.tui_diff(l4, prev_empty, 4)
+check(`resize 全量 dirty=4`, list_size(dict_get(d4, `dirty`)) == 4)
+
+// ==================== 4. 逃逸状态机（§7.2 / §14）====================
+print(`== escape state machine ==`)
+// 透传模式
+var dict p0 = tui.tui_route_key(`\x1d`, `passthrough`, 0)
+check(`透传 ctrl+]→待续`, dict_get(p0, `state`) == 1)
+check(`透传 待续吞键 actions=0`, list_size(dict_get(p0, `actions`)) == 0)
+// 普通键直接透传
+var dict pa = tui.tui_route_key(`a`, `passthrough`, 0)
+check(`透传 普通键 state=0`, dict_get(pa, `state`) == 0)
+var list paa = dict_get(pa, `actions`)
+check(`透传 普通键 send`, to_string(dict_get(list_get(paa, 0), `op`)) == `send`)
+check(`透传 普通键 data=a`, to_string(dict_get(list_get(paa, 0), `data`)) == `a`)
+// 待续 + 数字 → 切 tab
+var dict p1 = tui.tui_route_key(`3`, `passthrough`, 1)
+var list p1a = dict_get(p1, `actions`)
+check(`透传 待续+3 tab`, to_string(dict_get(list_get(p1a, 0), `op`)) == `tab`)
+check(`透传 待续+3 index=3`, dict_get(list_get(p1a, 0), `index`) == 3)
+check(`透传 待续+3 state=0`, dict_get(p1, `state`) == 0)
+// 待续 + q → 退出，不上发
+var dict pq = tui.tui_route_key(`q`, `passthrough`, 1)
+var list pqa = dict_get(pq, `actions`)
+check(`透传 待续+q exit`, to_string(dict_get(list_get(pqa, 0), `op`)) == `exit`)
+check(`透传 待续+q 单动作`, list_size(pqa) == 1)
+// 待续 + ctrl+] → 透传发单 0x1d
+var dict pn = tui.tui_route_key(`\x1d`, `passthrough`, 1)
+var list pna = dict_get(pn, `actions`)
+check(`透传 待续+ctrl+] send`, to_string(dict_get(list_get(pna, 0), `op`)) == `send`)
+check(`透传 待续+ctrl+] data=单字节`, str_byte_len(to_string(dict_get(list_get(pna, 0), `data`))) == 1)
+check(`透传 待续+ctrl+] state=0`, dict_get(pn, `state`) == 0)
+// 待续 + esc → 回常态吞键
+var dict pe = tui.tui_route_key(`\x1b`, `passthrough`, 1)
+check(`透传 待续+esc actions=0`, list_size(dict_get(pe, `actions`)) == 0)
+check(`透传 待续+esc state=0`, dict_get(pe, `state`) == 0)
+// 待续 + 普通键 → 两段按原序上发（0x1d + x）
+var dict px = tui.tui_route_key(`x`, `passthrough`, 1)
+var list pxa = dict_get(px, `actions`)
+check(`透传 待续+x send`, to_string(dict_get(list_get(pxa, 0), `op`)) == `send`)
+check(`透传 待续+x data=0x1d+x`, to_string(dict_get(list_get(pxa, 0), `data`)) == `\x1dx`)
+
+// 框架模式
+var dict f0 = tui.tui_route_key(`\x1d`, `framework`, 0)
+check(`框架 ctrl+]→待续`, dict_get(f0, `state`) == 1)
+// 框架普通键 → 解码键名交视图
+var dict fk = tui.tui_route_key(`\x1b[A`, `framework`, 0)
+var list fka = dict_get(fk, `actions`)
+check(`框架 up→key`, to_string(dict_get(list_get(fka, 0), `op`)) == `key`)
+check(`框架 up keyname`, to_string(dict_get(list_get(fka, 0), `keyname`)) == `up`)
+// 框架 待续 + 数字 → 切 tab
+var dict f1 = tui.tui_route_key(`5`, `framework`, 1)
+var list f1a = dict_get(f1, `actions`)
+check(`框架 待续+5 tab`, to_string(dict_get(list_get(f1a, 0), `op`)) == `tab`)
+check(`框架 待续+5 index=5`, dict_get(list_get(f1a, 0), `index`) == 5)
+// 框架 待续 + q → 退出
+var dict fq = tui.tui_route_key(`q`, `framework`, 1)
+check(`框架 待续+q exit`, to_string(dict_get(list_get(dict_get(fq, `actions`), 0), `op`)) == `exit`)
+// 框架 待续 + ctrl+] → 回常态（吞键，不发）
+var dict fn = tui.tui_route_key(`\x1d`, `framework`, 1)
+check(`框架 待续+ctrl+] actions=0`, list_size(dict_get(fn, `actions`)) == 0)
+check(`框架 待续+ctrl+] state=0`, dict_get(fn, `state`) == 0)
+// 框架 待续 + 普通键 → 交焦点视图
+var dict fx = tui.tui_route_key(`g`, `framework`, 1)
+var list fxa = dict_get(fx, `actions`)
+check(`框架 待续+g key`, to_string(dict_get(list_get(fxa, 0), `op`)) == `key`)
+check(`框架 待续+g keyname=g`, to_string(dict_get(list_get(fxa, 0), `keyname`)) == `g`)
+
+// ==================== 汇总 ====================
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail > 0) {
+    process_exit(1)
+}

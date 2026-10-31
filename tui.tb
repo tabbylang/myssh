@@ -1,0 +1,617 @@
+// tui.tb — L2 终端 I/O 薄封装 + 按键解码 + 帧行级 diff 渲染 + 逃逸状态机（docs/02 §2/§4/§5/§7）
+//
+// 依赖 ansi（转义序列唯一出处）。终端 I/O 全部转调内置 term_*（无 extern、无 plugin_load）。
+// 纯函数分离便于离线单测：tui_diff（行 diff）、tui_route_key（逃逸三态状态机）均无副作用。
+// 遵守 Tabby 真实语法（反引号串、var 声明、块跨行、无 [] 下标、notfound 经 type_of 判定、避免多行表达式续行）。
+
+use ansi
+
+// ==================== 状态 ====================
+
+var int RAW_ENABLED = 0            // 0 = 行模式（进程启动默认），1 = raw 已启用
+var list CURR = list_new()         // 本轮目标帧：list[string]，长度恒 = ROWS
+var list PREV = list_new()         // 上轮已写出的帧（首帧为空 → 全量重绘）
+var int COLS = 0
+var int ROWS = 0
+var list DIRTY = list_new()        // 脏行号集合（每帧重建）
+var int FRAME_MS = 33              // 渲染最小间隔（30fps 上限）
+var int LAST_COMMIT_MS = 0
+
+// 逃逸键配置（默认 ctrl+] = 单字节 0x1D；config escape_key 可配）
+// 注：ctrl+space(0x00) 在 Windows 会被 VM translate_record 当「无字符键」吞掉（UnicodeChar=NUL），故不作默认；ctrl+] 在两平台均交付非 NUL 单字节。
+var int ESCAPE_BYTE = 29
+var string ESCAPE_NAME = `ctrl+]`
+
+// 按键解码表（[序列, 键名] 对，惰性构建）
+var list KEY_TABLE = list_new()
+var int KEY_TABLE_BUILT = 0
+
+var dict __TUI_NF_SRC = dict_new()
+
+function tui_nf() :
+{
+    return dict_get(__TUI_NF_SRC, `__tui_missing__`)
+}
+
+// ==================== §2 终端 I/O 薄封装 ====================
+
+// io_enable_raw：term_raw(true,true)（捕获 Ctrl+C 为 \x03）；返回 true 才置 RAW_ENABLED=1，
+//   false（非 tty）→ §12 降级退出。
+function io_enable_raw() :
+{
+    var any ok = term_raw(true, true)
+    if (type_of(ok) == `notfound`) {
+        return false
+    }
+    if (ok == true) {
+        RAW_ENABLED = 1
+        return true
+    }
+    return false
+}
+
+// io_restore：term_raw(false)；置 RAW_ENABLED=0（内置另有四条退出路径自动还原兜底）
+function io_restore() :
+{
+    term_raw(false)
+    RAW_ENABLED = 0
+    return 1
+}
+
+// io_key_poll：term_read_key(timeout_ms) → string 完整按键序列（超时 ``、stdin 结束 notfound）
+function io_key_poll(timeout_ms) :
+{
+    var any r = term_read_key(timeout_ms)
+    if (type_of(r) == `notfound`) {
+        return tui_nf()
+    }
+    return r
+}
+
+// io_size：term_size() → dict {cols, rows}（无终端 notfound）
+function io_size() :
+{
+    var any s = term_size()
+    if (type_of(s) == `notfound`) {
+        return tui_nf()
+    }
+    return s
+}
+
+// io_write：字节精确写 stdout（stream/string/byte list 均可）
+function io_write(data) :
+{
+    return term_write_bytes(data)
+}
+
+// io_is_tty：tty 探测（`stdin`/`stdout`/`stderr`）
+function io_is_tty(which) :
+{
+    return term_is_tty(which)
+}
+
+// io_title：终端标题 = OSC 序列（经 ansi.osc_title + io_write）
+function io_title(s) :
+{
+    return io_write(ansi.osc_title(s))
+}
+
+// tui_byte_str：单字节值 → 单字符 string（NUL 安全）
+function tui_byte_str(n) :
+{
+    var list l = list_new()
+    list_push(l, n)
+    return stream_to_str(list_to_stream(l))
+}
+
+// ==================== §4 按键解码 ====================
+
+// 解码表条目追加
+function tui_kadd(seq, name) :
+{
+    var list e = list_new()
+    list_push(e, seq)
+    list_push(e, name)
+    list_push(KEY_TABLE, e)
+    return 1
+}
+
+// 惰性构建 §4.2 转义序列表（多字节 CSI/SS3 序列；单字节控制字符在 decode_single 内处理）
+function tui_key_table() :
+{
+    if (KEY_TABLE_BUILT == 1) {
+        return KEY_TABLE
+    }
+    // 方向键
+    tui_kadd(`\x1b[A`, `up`)
+    tui_kadd(`\x1b[B`, `down`)
+    tui_kadd(`\x1b[C`, `right`)
+    tui_kadd(`\x1b[D`, `left`)
+    // home/end（CSI 与 SS3 变体）
+    tui_kadd(`\x1b[H`, `home`)
+    tui_kadd(`\x1b[F`, `end`)
+    tui_kadd(`\x1bOH`, `home`)
+    tui_kadd(`\x1bOF`, `end`)
+    tui_kadd(`\x1b[1~`, `home`)
+    tui_kadd(`\x1b[4~`, `end`)
+    // 编辑键
+    tui_kadd(`\x1b[2~`, `insert`)
+    tui_kadd(`\x1b[3~`, `delete`)
+    tui_kadd(`\x1b[5~`, `pgup`)
+    tui_kadd(`\x1b[6~`, `pgdn`)
+    // 功能键（SS3 与 CSI 变体）
+    tui_kadd(`\x1bOP`, `f1`)
+    tui_kadd(`\x1bOQ`, `f2`)
+    tui_kadd(`\x1bOR`, `f3`)
+    tui_kadd(`\x1bOS`, `f4`)
+    tui_kadd(`\x1b[11~`, `f1`)
+    tui_kadd(`\x1b[12~`, `f2`)
+    tui_kadd(`\x1b[13~`, `f3`)
+    tui_kadd(`\x1b[14~`, `f4`)
+    tui_kadd(`\x1b[15~`, `f5`)
+    tui_kadd(`\x1b[17~`, `f6`)
+    tui_kadd(`\x1b[18~`, `f7`)
+    tui_kadd(`\x1b[19~`, `f8`)
+    tui_kadd(`\x1b[20~`, `f9`)
+    tui_kadd(`\x1b[21~`, `f10`)
+    tui_kadd(`\x1b[23~`, `f11`)
+    tui_kadd(`\x1b[24~`, `f12`)
+    KEY_TABLE_BUILT = 1
+    return KEY_TABLE
+}
+
+// decode_single：单字节 → 键名（控制字符表 / 可打印原样）；未知（>=128 裸字节）→ nf
+function decode_single(c) :
+{
+    if (c == 0) {
+        return `ctrl+space`
+    }
+    if (c == 8) {
+        return `backspace`
+    }
+    if (c == 9) {
+        return `tab`
+    }
+    if (c == 10) {
+        return `enter`
+    }
+    if (c == 13) {
+        return `enter`
+    }
+    if (c == 27) {
+        return `esc`
+    }
+    if (c == 127) {
+        return `backspace`
+    }
+    if (c >= 1 && c <= 26) {
+        return `ctrl+` + tui_byte_str(c + 96)
+    }
+    if (c == 28) {
+        return `ctrl+` + tui_byte_str(92)
+    }
+    if (c == 29) {
+        return `ctrl+]`
+    }
+    if (c == 30) {
+        return `ctrl+^`
+    }
+    if (c == 31) {
+        return `ctrl+_`
+    }
+    if (c >= 32 && c <= 126) {
+        return tui_byte_str(c)
+    }
+    return tui_nf()
+}
+
+// decode_escape_table：整段 raw 与表精确匹配 → 键名；无匹配 → nf
+function decode_escape_table(raw) :
+{
+    var list tbl = tui_key_table()
+    var int n = list_size(tbl)
+    var int i = 0
+    while (i < n) {
+        var list e = list_get(tbl, i)
+        if (raw == to_string(list_get(e, 0))) {
+            return list_get(e, 1)
+        }
+        i = i + 1
+    }
+    return tui_nf()
+}
+
+// decode_alt：ESC + 后续序列 → alt+<键名>（可打印字符 / 子序列）
+function decode_alt(raw) :
+{
+    var stream bs = str_to_stream(raw)
+    var stream rest = stream_slice(bs, 1, stream_size(bs) - 1)
+    var string rests = stream_to_str(rest)
+    var int rn = str_byte_len(rests)
+    if (rn == 1) {
+        var int rc = stream_get(rest, 0)
+        if (rc >= 32 && rc <= 126) {
+            return `alt+` + tui_byte_str(rc)
+        }
+        return tui_nf()
+    }
+    var any sub = io_key_decode(rests)
+    if (type_of(sub) != `notfound`) {
+        return `alt+` + to_string(sub)
+    }
+    return tui_nf()
+}
+
+// io_key_decode：raw 序列 → 规范键名（§4.2 全表）；未知 → notfound
+function io_key_decode(raw) :
+{
+    var int n = str_byte_len(raw)
+    if (n == 0) {
+        return tui_nf()
+    }
+    var stream bs = str_to_stream(raw)
+    var int c0 = stream_get(bs, 0)
+    if (n == 1) {
+        if (c0 >= 128) {
+            return tui_nf()
+        }
+        return decode_single(c0)
+    }
+    if (c0 == 27) {
+        var any name = decode_escape_table(raw)
+        if (type_of(name) != `notfound`) {
+            return name
+        }
+        return decode_alt(raw)
+    }
+    if (c0 >= 128) {
+        // 多字节 UTF-8：原样字符串作为键名（如 `中`）
+        return raw
+    }
+    return tui_nf()
+}
+
+// tui_set_escape：设置逃逸键（byte 值 + 规范键名），供 config escape_key 调用
+function tui_set_escape(b, name) :
+{
+    ESCAPE_BYTE = b
+    ESCAPE_NAME = to_string(name)
+    return 1
+}
+
+// ==================== §5 帧行级 diff 渲染 ====================
+
+// tui_blank_frame：rows 个空行的帧
+function tui_blank_frame(rows) :
+{
+    var list f = list_new()
+    var int i = 0
+    while (i < rows) {
+        list_push(f, ``)
+        i = i + 1
+    }
+    return f
+}
+
+// tui_init：按尺寸建立帧缓冲（size = dict {cols,rows}）；< 80×24 由调用方决定占位页
+function tui_init(size) :
+{
+    COLS = dict_get(size, `cols`)
+    ROWS = dict_get(size, `rows`)
+    CURR = tui_blank_frame(ROWS)
+    PREV = list_new()
+    list_clear(DIRTY)
+    LAST_COMMIT_MS = 0
+    return 1
+}
+
+// tui_resize：更新 COLS/ROWS；PREV 清空 → 下一帧强制全量重绘（§5.5）
+function tui_resize(size) :
+{
+    COLS = dict_get(size, `cols`)
+    ROWS = dict_get(size, `rows`)
+    CURR = tui_blank_frame(ROWS)
+    PREV = list_new()
+    list_clear(DIRTY)
+    return 1
+}
+
+// tui_force_full：清 PREV，强制下一帧全量重绘（切 tab / on_focus 用）
+function tui_force_full() :
+{
+    PREV = list_new()
+    return 1
+}
+
+// tui_diff（纯函数）：lines 与 prev 逐行比对 → dict {dirty:list[int], out:string}
+//   每脏行 = cursor_to(row0,0) + CLEAR_LINE + 整行内容；无变化 → out 为空串。
+function tui_diff(lines, prev, rows) :
+{
+    var list dirty = list_new()
+    var string out = ``
+    var int i = 0
+    while (i < rows) {
+        var string want = ``
+        if (i < list_size(lines)) {
+            want = to_string(list_get(lines, i))
+        }
+        var string have = ``
+        if (i < list_size(prev)) {
+            have = to_string(list_get(prev, i))
+        }
+        if (have != want) {
+            list_push(dirty, i)
+            out = out + ansi.cursor_to(i, 0)
+            out = out + ansi.CLEAR_LINE
+            out = out + want
+        }
+        i = i + 1
+    }
+    var dict res = dict_new()
+    dict_set(res, `dirty`, dirty)
+    dict_set(res, `out`, out)
+    return res
+}
+
+// tui_commit：更新 CURR → 节流检查 → tui_diff → io_write → PREV=CURR
+//   → 脏行数（0 = 零写出）
+function tui_commit(lines) :
+{
+    var int i = 0
+    while (i < ROWS) {
+        var string w = ``
+        if (i < list_size(lines)) {
+            w = to_string(list_get(lines, i))
+        }
+        list_set(CURR, i, w)
+        i = i + 1
+    }
+    var int now = timestamp_ms()
+    if (LAST_COMMIT_MS > 0 && (now - LAST_COMMIT_MS) < FRAME_MS) {
+        return 0
+    }
+    var dict d = tui_diff(CURR, PREV, ROWS)
+    var string out = to_string(dict_get(d, `out`))
+    var list dirty = dict_get(d, `dirty`)
+    if (str_byte_len(out) > 0) {
+        io_write(out)
+        var int k = 0
+        while (k < ROWS) {
+            list_set(PREV, k, list_get(CURR, k))
+            k = k + 1
+        }
+    }
+    LAST_COMMIT_MS = now
+    return list_size(dirty)
+}
+
+// tui_clear_screen：全清 + 归位（透传/切 tab 用）
+function tui_clear_screen() :
+{
+    return io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
+}
+
+// ==================== §5.6 布局常量与栏渲染 ====================
+
+// 行 0 状态栏；行 1..ROWS-3 内容区；行 ROWS-2 tab 栏；行 ROWS-1 提示栏
+function tui_status_row() :
+{
+    return 0
+}
+function tui_content_top() :
+{
+    return 1
+}
+function tui_content_bottom() :
+{
+    return ROWS - 3
+}
+function tui_content_rows() :
+{
+    return ROWS - 3
+}
+function tui_tab_row() :
+{
+    return ROWS - 2
+}
+function tui_hint_row() :
+{
+    return ROWS - 1
+}
+function tui_cols() :
+{
+    return COLS
+}
+function tui_rows() :
+{
+    return ROWS
+}
+
+// tui_clip：截断/补齐到 width 个码点
+function tui_clip(s, width) :
+{
+    var string t = to_string(s)
+    var int n = str_len(t)
+    if (n > width) {
+        return str_sub(t, 0, width)
+    }
+    if (n < width) {
+        return t + str_repeat(` `, width - n)
+    }
+    return t
+}
+
+// tui_sgr1：单码 SGR（避免 list 字面量）
+function tui_sgr1(code) :
+{
+    var list l = list_new()
+    list_push(l, code)
+    return ansi.sgr(l)
+}
+
+// 状态栏（行 0）：反显整宽
+function tui_render_status(text) :
+{
+    return tui_sgr1(7) + tui_clip(text, COLS) + ansi.RESET_SGR
+}
+
+// 提示栏（行 ROWS-1）
+function tui_render_hint(text) :
+{
+    return tui_clip(text, COLS)
+}
+
+// tab 栏（行 ROWS-2）：[shell] [files] [tasks] [ports] [agent]，当前高亮
+function tui_render_tabs(active) :
+{
+    var list names = list_new()
+    list_push(names, `shell`)
+    list_push(names, `files`)
+    list_push(names, `tasks`)
+    list_push(names, `ports`)
+    list_push(names, `agent`)
+    var string bar = ` `
+    var int i = 0
+    while (i < list_size(names)) {
+        var string nm = to_string(list_get(names, i))
+        var string cell = `[` + nm + `]`
+        if (active == i + 1) {
+            cell = tui_sgr1(7) + cell + ansi.RESET_SGR
+        }
+        bar = bar + cell + ` `
+        i = i + 1
+    }
+    return tui_clip(bar, COLS)
+}
+
+// tui_frame：组装整帧（ROWS 行）= 状态栏 + 内容区 + tab 栏 + 提示栏
+function tui_frame(content_lines, active_tab, status_text, hint_text) :
+{
+    var list frame = list_new()
+    list_push(frame, tui_render_status(status_text))
+    var int crows = tui_content_rows()
+    var int i = 0
+    while (i < crows) {
+        var string line = ``
+        if (i < list_size(content_lines)) {
+            line = to_string(list_get(content_lines, i))
+        }
+        list_push(frame, tui_clip(line, COLS))
+        i = i + 1
+    }
+    list_push(frame, tui_render_tabs(active_tab))
+    list_push(frame, tui_render_hint(hint_text))
+    return frame
+}
+
+// ==================== §7.2 逃逸键三态状态机（纯函数）====================
+
+// tui_is_escape：判定 raw 是否命中逃逸键
+//   透传模式：直接比对单字节 ESCAPE_BYTE（零解码，不经 io_key_decode）
+//   框架模式：io_key_decode 得键名后比对 ESCAPE_NAME
+function tui_is_escape(raw, mode) :
+{
+    if (mode == `passthrough`) {
+        if (str_byte_len(raw) == 1) {
+            if (stream_get(str_to_stream(raw), 0) == ESCAPE_BYTE) {
+                return true
+            }
+        }
+        return false
+    }
+    var any name = io_key_decode(raw)
+    if (type_of(name) == `notfound`) {
+        return false
+    }
+    if (to_string(name) == ESCAPE_NAME) {
+        return true
+    }
+    return false
+}
+
+// 动作构造助手
+function tui_act(op) :
+{
+    var dict a = dict_new()
+    dict_set(a, `op`, op)
+    return a
+}
+function tui_act_send(data) :
+{
+    var dict a = tui_act(`send`)
+    dict_set(a, `data`, data)
+    return a
+}
+function tui_act_key(keyname) :
+{
+    var dict a = tui_act(`key`)
+    dict_set(a, `keyname`, keyname)
+    return a
+}
+function tui_act_tab(index) :
+{
+    var dict a = tui_act(`tab`)
+    dict_set(a, `index`, index)
+    return a
+}
+function tui_route_result(actions, state) :
+{
+    var dict r = dict_new()
+    dict_set(r, `actions`, actions)
+    dict_set(r, `state`, state)
+    return r
+}
+
+// tui_route_key（纯）：(raw, mode, esc_state) → dict {actions:list, state:int}
+//   mode = `passthrough` | `framework`；esc_state = 0 常态 | 1 前导待续。
+//   actions op：`send`{data} 上发远端 / `key`{keyname} 交焦点视图 / `tab`{index} 切 tab / `exit` 退出。
+function tui_route_key(raw, mode, esc_state) :
+{
+    var list actions = list_new()
+    if (esc_state == 0) {
+        if (tui_is_escape(raw, mode)) {
+            return tui_route_result(actions, 1)
+        }
+        if (mode == `passthrough`) {
+            list_push(actions, tui_act_send(raw))
+            return tui_route_result(actions, 0)
+        }
+        var any fname = io_key_decode(raw)
+        if (type_of(fname) != `notfound`) {
+            list_push(actions, tui_act_key(to_string(fname)))
+        }
+        return tui_route_result(actions, 0)
+    }
+    // 前导待续态
+    if (tui_is_escape(raw, mode)) {
+        if (mode == `passthrough`) {
+            list_push(actions, tui_act_send(tui_byte_str(ESCAPE_BYTE)))
+        }
+        return tui_route_result(actions, 0)
+    }
+    var any name = io_key_decode(raw)
+    var string kn = ``
+    if (type_of(name) != `notfound`) {
+        kn = to_string(name)
+    }
+    if (kn == `1` || kn == `2` || kn == `3` || kn == `4` || kn == `5`) {
+        list_push(actions, tui_act_tab(str_to_int(kn)))
+        return tui_route_result(actions, 0)
+    }
+    if (kn == `q`) {
+        list_push(actions, tui_act(`exit`))
+        return tui_route_result(actions, 0)
+    }
+    if (kn == `esc`) {
+        return tui_route_result(actions, 0)
+    }
+    if (mode == `passthrough`) {
+        // 保真：前导 + 本键两段按原序上发远端
+        list_push(actions, tui_act_send(tui_byte_str(ESCAPE_BYTE) + raw))
+        return tui_route_result(actions, 0)
+    }
+    if (kn != ``) {
+        list_push(actions, tui_act_key(kn))
+    }
+    return tui_route_result(actions, 0)
+}

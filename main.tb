@@ -1,38 +1,466 @@
-// main.tb — myssh 入口模块（M0 骨架）
+// main.tb — myssh 入口模块与主循环（docs/02 §11）
 //
-// 里程碑进度（docs/00-总览与架构.md §7）：
-//   M0 骨架与地基：本文件 + ssh_wire（RFC 4251 编解码，已完成并单测通过）。
-//   M1+ 传输层/KEX/认证/channel/SFTP/转发/TUI/agent 逐步接入。
-//
-// 当前形态：CLI 解析入口骨架 + ssh_wire 自检。真正的连接装配（config/ssh_conn/tui）
-// 在后续里程碑接入后替换 run() 内的占位分支。
+// 里程碑进度（docs/00 §7）：M0 骨架 / M1 传输+KEX / M2 认证+连接 / M3 TUI 框架与 shell tab（本文件）。
+// 初始化序列（§11.1）：config.load → io_enable_raw → ansi 初始化 → tui.init → tasks.init →
+//   conn_connect（失败进离线页）→ view_shell.on_focus → 主循环。
+// 主循环（§11.2）：io_key_poll(20) → route_key → drain_events → dispatch → tick_timers →
+//   check_resize → render_frame。退出：ctrl+]+q（任意 tab 全局）/ 离线页 q。
 
 use ssh_wire as w
+use tui
+use ansi
+use tasks
+use config
+use ssh_conn as conn
+use view_shell
+use view_files
+use view_tasks
+use view_ports
+use view_agent
 
-const string MYSSH_VERSION = `0.1.0-m0`
+const string MYSSH_VERSION = `0.3.0-m3`
+const int MIN_COLS = 80
+const int MIN_ROWS = 24
+
+// ==================== 全局运行态 ====================
+
+var dict CFG = dict_new()
+var int ACTIVE_TAB = 1          // 1=shell 2=files 3=tasks 4=ports 5=agent
+var int ESC_STATE = 0           // 逃逸状态机：0 常态 / 1 前导待续
+var int RUNNING = 1
+var int OFFLINE = 0
+var string OFFLINE_MSG = ``
+var int LAST_COLS = 0
+var int LAST_ROWS = 0
+
+// ==================== 视图分派（Tabby 无函数指针，if 链集中）====================
+
+function view_render(tab) :
+{
+    if (tab == 2) {
+        return view_files.render()
+    }
+    if (tab == 3) {
+        return view_tasks.render()
+    }
+    if (tab == 4) {
+        return view_ports.render()
+    }
+    if (tab == 5) {
+        return view_agent.render()
+    }
+    return view_shell.render()
+}
+
+function view_on_key(tab, keyname) :
+{
+    if (tab == 2) {
+        return view_files.on_key(keyname)
+    }
+    if (tab == 3) {
+        return view_tasks.on_key(keyname)
+    }
+    if (tab == 4) {
+        return view_ports.on_key(keyname)
+    }
+    if (tab == 5) {
+        return view_agent.on_key(keyname)
+    }
+    return view_shell.on_key(keyname)
+}
+
+function view_on_focus(tab) :
+{
+    if (tab == 2) {
+        return view_files.on_focus()
+    }
+    if (tab == 3) {
+        return view_tasks.on_focus()
+    }
+    if (tab == 4) {
+        return view_ports.on_focus()
+    }
+    if (tab == 5) {
+        return view_agent.on_focus()
+    }
+    return view_shell.on_focus()
+}
+
+function view_on_blur(tab) :
+{
+    if (tab == 2) {
+        return view_files.on_blur()
+    }
+    if (tab == 3) {
+        return view_tasks.on_blur()
+    }
+    if (tab == 4) {
+        return view_ports.on_blur()
+    }
+    if (tab == 5) {
+        return view_agent.on_blur()
+    }
+    return view_shell.on_blur()
+}
+
+// ==================== 栏文本 ====================
+
+function status_text() :
+{
+    var string s = ` myssh ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`))
+    s = s + `:` + to_string(dict_get(CFG, `port`))
+    var string al = to_string(dict_get(CFG, `alias`))
+    if (al != ``) {
+        s = s + ` (` + al + `)`
+    }
+    if (OFFLINE == 1) {
+        return s + `  [离线]`
+    }
+    return s + `  [已连接]`
+}
+
+function tab_hint() :
+{
+    return ` ` + to_string(dict_get(CFG, `escape_key`)) + ` 逃逸：1-5 切 tab / q 退出`
+}
+
+function offline_hint() :
+{
+    return ` r 重试   q 退出`
+}
+
+function offline_content() :
+{
+    var list c = list_new()
+    list_push(c, `离线`)
+    list_push(c, ``)
+    list_push(c, `  ` + OFFLINE_MSG)
+    list_push(c, ``)
+    list_push(c, `  按 r 尽力重试（同进程二次连接受已知缺陷限制，docs/01 §11.3），`)
+    list_push(c, `  或按 q 退出。正常退出建议用 ` + to_string(dict_get(CFG, `escape_key`)) + ` 后 q。`)
+    return c
+}
+
+// ==================== tab 切换 ====================
+
+function switch_tab(index) :
+{
+    if (index < 1 || index > 5) {
+        return 0
+    }
+    if (index == ACTIVE_TAB) {
+        return 0
+    }
+    view_on_blur(ACTIVE_TAB)
+    ACTIVE_TAB = index
+    if (index != 1) {
+        tui.tui_force_full()
+    }
+    view_on_focus(index)
+    return 1
+}
+
+// ==================== 事件 / 定时器 / resize ====================
+
+function dispatch_event(ev) :
+{
+    var string et = to_string(dict_get(ev, `type`))
+    if (et == `disconnect`) {
+        OFFLINE = 1
+        OFFLINE_MSG = `连接断开：` + to_string(dict_get(ev, `reason`))
+        tui.tui_force_full()
+        return 1
+    }
+    if (et == `conn_state`) {
+        if (to_string(dict_get(ev, `state`)) == `closed`) {
+            OFFLINE = 1
+            tui.tui_force_full()
+        }
+        return 1
+    }
+    // chan_data / chan_ext / chan_eof / chan_close / exit_status → 交 view_shell（透传/缓冲/日志）
+    view_shell.on_event(ev)
+    return 1
+}
+
+function tick_timers() :
+{
+    conn.conn_keepalive_tick()
+    var list snap = tasks.tasks_snapshot()
+    var int i = 0
+    while (i < list_size(snap)) {
+        var dict tsk = list_get(snap, i)
+        if (to_string(dict_get(tsk, `state`)) == `active`) {
+            tasks.tasks_tick(dict_get(tsk, `id`))
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+function check_resize() :
+{
+    var any sz = tui.io_size()
+    if (type_of(sz) == `notfound`) {
+        return 0
+    }
+    var int cols = dict_get(sz, `cols`)
+    var int rows = dict_get(sz, `rows`)
+    if (cols == LAST_COLS && rows == LAST_ROWS) {
+        return 0
+    }
+    LAST_COLS = cols
+    LAST_ROWS = rows
+    tui.tui_resize(sz)
+    tui.io_write(ansi.CLEAR_SCREEN)
+    if (conn.conn_is_connected() == 1) {
+        conn.conn_window_change(cols, rows - 3)
+    }
+    view_on_focus(ACTIVE_TAB)
+    if (ACTIVE_TAB != 1) {
+        tui.tui_force_full()
+    }
+    return 1
+}
+
+function render_frame() :
+{
+    if (OFFLINE == 1) {
+        var list f0 = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint())
+        tui.tui_commit(f0)
+        return 1
+    }
+    if (ACTIVE_TAB == 1) {
+        return 0
+    }
+    var list content = view_render(ACTIVE_TAB)
+    var list f1 = tui.tui_frame(content, ACTIVE_TAB, status_text(), tab_hint())
+    tui.tui_commit(f1)
+    return 1
+}
+
+// ==================== 按键处理 ====================
+
+function handle_key(raw) :
+{
+    var string mode = `framework`
+    if (ACTIVE_TAB == 1 && OFFLINE == 0) {
+        mode = `passthrough`
+    }
+    var dict r = tui.tui_route_key(raw, mode, ESC_STATE)
+    ESC_STATE = dict_get(r, `state`)
+    var list actions = dict_get(r, `actions`)
+    var int i = 0
+    while (i < list_size(actions)) {
+        var dict act = list_get(actions, i)
+        var string op = to_string(dict_get(act, `op`))
+        if (op == `send`) {
+            conn.conn_send_data(dict_get(act, `data`))
+        }
+        if (op == `key`) {
+            var string kn = to_string(dict_get(act, `keyname`))
+            if (OFFLINE == 1) {
+                if (kn == `q`) {
+                    RUNNING = 0
+                }
+                if (kn == `r`) {
+                    main_retry()
+                }
+            } else {
+                view_on_key(ACTIVE_TAB, kn)
+            }
+        }
+        if (op == `tab`) {
+            switch_tab(dict_get(act, `index`))
+        }
+        if (op == `exit`) {
+            RUNNING = 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+function main_retry() :
+{
+    OFFLINE_MSG = `正在重试连接…`
+    dict_set(CFG, `cols`, tui.tui_cols())
+    dict_set(CFG, `rows`, tui.tui_rows() - 3)
+    var dict res = conn.conn_connect(CFG)
+    if (dict_get(res, `ok`) == 1) {
+        OFFLINE = 0
+        OFFLINE_MSG = ``
+        ACTIVE_TAB = 1
+        tui.tui_force_full()
+        view_shell.on_focus()
+    } else {
+        OFFLINE = 1
+        OFFLINE_MSG = `重试失败：` + to_string(dict_get(res, `error`))
+        tui.tui_force_full()
+    }
+    return 1
+}
+
+// ==================== 主循环 ====================
+
+function main_loop() :
+{
+    RUNNING = 1
+    while (RUNNING == 1) {
+        var any raw = tui.io_key_poll(20)
+        if (type_of(raw) == `notfound`) {
+            RUNNING = 0
+        } else {
+            if (str_byte_len(raw) > 0) {
+                handle_key(raw)
+            }
+            var list evs = conn.conn_drain_events()
+            var int i = 0
+            while (i < list_size(evs)) {
+                dispatch_event(list_get(evs, i))
+                i = i + 1
+            }
+            tick_timers()
+            check_resize()
+            render_frame()
+        }
+    }
+    return 1
+}
+
+// 终端过小占位页：等待 resize 恢复或 q 退出（§12）→ 1 恢复 / 0 退出
+function main_wait_size() :
+{
+    while (1) {
+        var any raw = tui.io_key_poll(50)
+        if (type_of(raw) == `notfound`) {
+            return 0
+        }
+        if (str_byte_len(raw) > 0) {
+            var dict r = tui.tui_route_key(raw, `framework`, ESC_STATE)
+            ESC_STATE = dict_get(r, `state`)
+            var list acts = dict_get(r, `actions`)
+            var int i = 0
+            while (i < list_size(acts)) {
+                var dict act = list_get(acts, i)
+                var string op = to_string(dict_get(act, `op`))
+                if (op == `exit`) {
+                    return 0
+                }
+                if (op == `key` && to_string(dict_get(act, `keyname`)) == `q`) {
+                    return 0
+                }
+                i = i + 1
+            }
+        }
+        var any sz = tui.io_size()
+        if (type_of(sz) != `notfound`) {
+            var int cols = dict_get(sz, `cols`)
+            var int rows = dict_get(sz, `rows`)
+            if (cols != LAST_COLS || rows != LAST_ROWS) {
+                LAST_COLS = cols
+                LAST_ROWS = rows
+                tui.tui_resize(sz)
+                tui.tui_force_full()
+            }
+            if (cols >= MIN_COLS && rows >= MIN_ROWS) {
+                return 1
+            }
+        }
+        var list c = list_new()
+        list_push(c, `终端过小`)
+        list_push(c, ``)
+        list_push(c, `  需要至少 80×24，当前 ` + to_string(tui.tui_cols()) + `×` + to_string(tui.tui_rows()) + `。`)
+        list_push(c, `  请放大终端窗口，或按 q 退出。`)
+        var list f = tui.tui_frame(c, 0, ` myssh — 终端过小`, `q 退出`)
+        tui.tui_commit(f)
+    }
+    return 0
+}
+
+// ==================== 口令提示（无私钥时）====================
+
+// prompt_password：raw 模式下无回显读取口令（enter 结束 / backspace 删 / ctrl+c 中止）
+function prompt_password(label) :
+{
+    tui.io_write(label)
+    var string pw = ``
+    while (1) {
+        var any raw = tui.io_key_poll(100)
+        if (type_of(raw) == `notfound`) {
+            tui.io_write(`\x0d\x0a`)
+            return pw
+        }
+        if (str_byte_len(raw) > 0) {
+            var any kn = tui.io_key_decode(raw)
+            if (type_of(kn) != `notfound`) {
+                var string ks = to_string(kn)
+                if (ks == `enter`) {
+                    tui.io_write(`\x0d\x0a`)
+                    return pw
+                }
+                if (ks == `ctrl+c`) {
+                    tui.io_write(`\x0d\x0a`)
+                    return pw
+                }
+                if (ks == `backspace`) {
+                    if (str_len(pw) > 0) {
+                        pw = str_sub(pw, 0, str_len(pw) - 1)
+                    }
+                }
+                if (str_len(ks) == 1 && str_byte_len(ks) == 1) {
+                    pw = pw + ks
+                }
+            }
+        }
+    }
+    return pw
+}
+
+// ==================== 清理 ====================
+
+function main_term_reset() :
+{
+    tui.io_write(ansi.scroll_region(1, LAST_ROWS))
+    tui.io_write(ansi.RESET_SGR)
+    tui.io_write(ansi.CURSOR_SHOW)
+    tui.io_write(ansi.ALT_OFF)
+    tui.io_write(ansi.CLEAR_SCREEN)
+    tui.io_write(ansi.CURSOR_HOME)
+    tui.io_restore()
+    return 1
+}
+
+function main_cleanup() :
+{
+    conn.conn_close()
+    main_term_reset()
+    return 1
+}
+
+// ==================== 启动横幅 / 帮助 / 自检 ====================
 
 function print_banner() :
 {
-    print(`myssh ` + MYSSH_VERSION + ` — 纯 Tabby SSH-2 客户端（M0 骨架）`)
+    print(`myssh ` + MYSSH_VERSION + ` — 纯 Tabby SSH-2 客户端`)
 }
 
 function print_usage() :
 {
-    print(`用法：myssh [选项] <user@server | 别名>`)
+    print(`用法：myssh [user@]host [-p port] [-i identity] [-L/-R/-D spec] [--config path] [-v]`)
+    print(`      myssh <别名>            查 ~/.myssh/config.json 的 servers 表`)
     print(``)
     print(`  --selftest      运行内置自检（ssh_wire RFC 4251 编解码往返）`)
     print(`  --version       打印版本`)
     print(`  -h, --help      显示本帮助`)
     print(``)
-    print(`说明：连接主链路（KEX/认证/channel/SFTP/转发/TUI）在 M1–M7 里程碑逐步接入。`)
+    print(`  逃逸键默认 ctrl+]（config escape_key 可配）：其后按 1-5 切 tab、q 退出。`)
+    print(`  口令不经 CLI 传递；无私钥时启动交互提示（不回显）。`)
 }
 
-// ssh_wire 编解码自检（M0 验收项之一：编解码向量往返）
 function selftest() :
 {
     var int fail = 0
-
-    // u32 往返
     var list b = list_new()
     w.wire_put_u32(b, 0x12345678)
     var stream enc = list_to_stream(b)
@@ -45,8 +473,6 @@ function selftest() :
         print(`  FAIL u32 decode`)
         fail = fail + 1
     }
-
-    // string 含 NUL 往返
     var string payload = `a` + chr(0) + `b`
     var list bs = list_new()
     w.wire_put_string(bs, payload)
@@ -55,17 +481,14 @@ function selftest() :
         print(`  FAIL string NUL round-trip`)
         fail = fail + 1
     }
-
-    // mpint32 高位补零往返
-    var string k = `ff00000000000000000000000000000000000000000000000000000000000001`
+    var string kk = `ff00000000000000000000000000000000000000000000000000000000000001`
     var list bm = list_new()
-    w.wire_put_mpint32(bm, hexstr_to_stream(k))
+    w.wire_put_mpint32(bm, hexstr_to_stream(kk))
     var list rm = w.wire_take_mpint32(list_to_stream(bm), 0)
-    if (stream_to_hexstr(list_get(rm, 0)) != k) {
+    if (stream_to_hexstr(list_get(rm, 0)) != kk) {
         print(`  FAIL mpint32 round-trip`)
         fail = fail + 1
     }
-
     if (fail == 0) {
         print(`  ssh_wire 自检通过（u32 / string+NUL / mpint32 往返）`)
     } else {
@@ -73,6 +496,8 @@ function selftest() :
     }
     return fail
 }
+
+// ==================== 入口 ====================
 
 function run(argv) :
 {
@@ -83,7 +508,6 @@ function run(argv) :
         print_usage()
         return 0
     }
-
     var string a0 = to_string(list_get(argv, 0))
     if (a0 == `--version`) {
         print(`myssh ` + MYSSH_VERSION)
@@ -97,18 +521,74 @@ function run(argv) :
     if (a0 == `--selftest`) {
         print_banner()
         print(`运行自检…`)
-        var int f = selftest()
-        if (f == 0) {
-            return 0
-        }
+        return selftest()
+    }
+
+    // 1. config.load（行模式；失败 → print 错误退出）
+    try {
+        CFG = config.config_load(argv)
+    } catch (e) {
+        print(`myssh: ` + to_string(e))
+        return 1
+    }
+    if (dict_get(CFG, `verbose`) == 1) {
+        print(`myssh ` + MYSSH_VERSION)
+        print(`目标：` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)))
+        print(`escape_key：` + to_string(dict_get(CFG, `escape_key`)) + `  identity：` + to_string(dict_get(CFG, `identity`)))
+    }
+
+    // 2. io_enable_raw（非 tty → 报错退出）
+    if (tui.io_enable_raw() == false) {
+        print(`myssh: 需要交互式终端（stdin 非 tty，无法进入 raw 模式）`)
+        return 1
+    }
+    var any sz = tui.io_size()
+    if (type_of(sz) == `notfound`) {
+        tui.io_restore()
+        print(`myssh: 需要交互式终端（无法获取终端尺寸）`)
         return 1
     }
 
-    // 目标解析占位：user@server 或别名。真正的别名表解析在 config.tb（M2+）接入。
-    print_banner()
-    print(`目标：` + a0)
-    print(`连接主链路尚未接入（M1 传输层起）。当前仅完成 M0：项目骨架 + ssh_wire 编解码。`)
-    print(`提示：myssh --selftest 可验证 ssh_wire；详见 docs/00-总览与架构.md §7 里程碑。`)
+    // 无私钥 → 交互提示口令（不回显）
+    if (file_exists(to_string(dict_get(CFG, `identity`))) == 0) {
+        var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
+        var string pw = prompt_password(lbl)
+        dict_set(CFG, `password`, pw)
+    }
+
+    // 3. ansi 初始化 + 4. tui.init
+    tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME + ansi.ALT_ON + ansi.MOUSE_OFF + ansi.CURSOR_HIDE)
+    tui.tui_init(sz)
+    LAST_COLS = dict_get(sz, `cols`)
+    LAST_ROWS = dict_get(sz, `rows`)
+    tui.tui_set_escape(dict_get(CFG, `escape_byte`), dict_get(CFG, `escape_key`))
+    // 5. tasks.init + shell 视图任务
+    tasks.tasks_init()
+    view_shell.view_shell_init()
+
+    // 小屏占位页：等待恢复或退出
+    if (LAST_COLS < MIN_COLS || LAST_ROWS < MIN_ROWS) {
+        if (main_wait_size() == 0) {
+            main_term_reset()
+            return 0
+        }
+    }
+
+    // 6/7/8. 连接 + pty + shell（失败 → 离线页）
+    dict_set(CFG, `cols`, tui.tui_cols())
+    dict_set(CFG, `rows`, tui.tui_rows() - 3)
+    var dict res = conn.conn_connect(CFG)
+    if (dict_get(res, `ok`) != 1) {
+        OFFLINE = 1
+        OFFLINE_MSG = `连接失败：` + to_string(dict_get(res, `error`))
+    } else {
+        ACTIVE_TAB = 1
+        view_shell.on_focus()
+    }
+
+    // 主循环
+    main_loop()
+    main_cleanup()
     return 0
 }
 
