@@ -1,0 +1,334 @@
+// test_view_tasks.tb — view_tasks.tb 离线单测（tasks tab，docs/02 §6.3）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_tasks.tb
+//
+// 覆盖（纯离线；tasks 注册表用 tasks_init/tasks_register 注入 mock 任务，无连接/无真实传输）：
+//   1) vt_type_disp / vt_state_disp / vt_is_active 标签映射
+//   2) vt_pad / vt_window / vt_log_window 渲染助手
+//   3) vt_progress / vt_speed / vt_task_line / vt_header_line 列格式化
+//   4) vt_counts 活动/完成统计
+//   5) render browse 空态 / 有任务态（长度 == 内容区行）
+//   6) render log 全屏（长度 == 内容区行）
+//   7) on_key browse↔log（l/L/⏎ 进、esc/l/L 返）
+//   8) on_key browse→confirm（k/y 终止置 stop_flag、n/esc 取消、已结束任务 guard）
+//   9) on_key r 刷新 + 清理历史（>100 条 done 才 prune）
+//  10) on_key ↑↓/home/end 选择 + 空表 l guard
+// 真实任务链路属 test_tasks.tb（注册表/日志/速度）+ 各传输/转发 live 脚本。
+
+use view_tasks as vt
+use tasks
+use tui
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 构造一个任务 dict（仿 tasks_register 输出，供纯函数测试）
+function mk_task(id, type, title, state) :
+{
+    var dict t = dict_new()
+    dict_set(t, `id`, id)
+    dict_set(t, `type`, type)
+    dict_set(t, `title`, title)
+    dict_set(t, `state`, state)
+    dict_set(t, `bytes`, 0)
+    dict_set(t, `total`, 0)
+    dict_set(t, `error`, ``)
+    dict_set(t, `has_speed`, 0)
+    dict_set(t, `speed_bps`, 0)
+    return t
+}
+
+// 渲染行列表中是否有任一行含子串
+function has_line(lines, sub) :
+{
+    var int i = 0
+    while (i < list_size(lines)) {
+        if (str_contains(to_string(list_get(lines, i)), sub) == 1) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// 取 ST 字段为字符串（缺省 `x` 防 notfound 干扰断言）
+function stv(key) :
+{
+    return to_string(vt.vt_get(key, `x`))
+}
+
+// 固定终端尺寸 80×24 → 内容区 21 行（render 长度断言基准）
+var dict __sz = dict_new()
+dict_set(__sz, `cols`, 80)
+dict_set(__sz, `rows`, 24)
+tui.tui_resize(__sz)
+
+// ==================== 1. 标签映射 ====================
+print(`== disp ==`)
+check(`type download→下载`, vt.vt_type_disp(`download`) == `下载`)
+check(`type sftp_get→下载`, vt.vt_type_disp(`sftp_get`) == `下载`)
+check(`type upload→上传`, vt.vt_type_disp(`upload`) == `上传`)
+check(`type sftp_put→上传`, vt.vt_type_disp(`sftp_put`) == `上传`)
+check(`type remote→远端`, vt.vt_type_disp(`remote`) == `远端`)
+check(`type fwd→转发`, vt.vt_type_disp(`fwd`) == `转发`)
+check(`type sync→同步`, vt.vt_type_disp(`sync`) == `同步`)
+check(`type unknown passthrough`, vt.vt_type_disp(`zzz`) == `zzz`)
+check(`state active→活动`, vt.vt_state_disp(`active`) == `活动`)
+check(`state queued→排队`, vt.vt_state_disp(`queued`) == `排队`)
+check(`state done→完成`, vt.vt_state_disp(`done`) == `完成`)
+check(`state error→错误`, vt.vt_state_disp(`error`) == `错误`)
+check(`state cancelled→取消`, vt.vt_state_disp(`cancelled`) == `取消`)
+check(`is_active active`, vt.vt_is_active(`active`) == 1)
+check(`is_active queued`, vt.vt_is_active(`queued`) == 1)
+check(`is_active done`, vt.vt_is_active(`done`) == 0)
+check(`is_active error`, vt.vt_is_active(`error`) == 0)
+
+// ==================== 2. pad / window / log_window ====================
+print(`== pad / window ==`)
+check(`pad short`, vt.vt_pad(`ab`, 5) == `ab   `)
+check(`pad exact`, vt.vt_pad(`abcde`, 5) == `abcde`)
+check(`pad trunc`, vt.vt_pad(`abcdef`, 3) == `abc`)
+check(`win total<=rows→0`, vt.vt_window(3, 0, 10, 5) == 0)
+check(`win cursor above`, vt.vt_window(2, 8, 5, 100) == 2)
+check(`win cursor below`, vt.vt_window(10, 0, 5, 100) == 6)
+check(`win clamp tail`, vt.vt_window(99, 0, 5, 100) == 95)
+check(`win stable`, vt.vt_window(3, 2, 5, 100) == 2)
+check(`logwin n<=rows→0`, vt.vt_log_window(5, 3, 10) == 0)
+check(`logwin clamp tail`, vt.vt_log_window(100, 50, 10) == 40)
+check(`logwin neg→0`, vt.vt_log_window(-5, 50, 10) == 0)
+check(`logwin mid stable`, vt.vt_log_window(5, 50, 10) == 5)
+
+// ==================== 3. progress / speed / task_line / header ====================
+print(`== columns ==`)
+var dict p1 = mk_task(1, `download`, `big.iso`, `active`)
+dict_set(p1, `bytes`, 1048576)
+dict_set(p1, `total`, 2097152)
+check(`progress active pct`, vt.vt_progress(p1) == `50% 1.0MB/2.0MB`)
+var dict p2 = mk_task(2, `download`, `x`, `error`)
+dict_set(p2, `error`, `disk full`)
+check(`progress error`, vt.vt_progress(p2) == `x（disk full）`)
+var dict p3 = mk_task(3, `fwd`, `-L 8080`, `active`)
+dict_set(p3, `bytes`, 2097152)
+check(`progress no-total has-bytes`, vt.vt_progress(p3) == `-L 8080（2.0MB）`)
+var dict p4 = mk_task(4, `remote`, `make test`, `active`)
+check(`progress remote plain title`, vt.vt_progress(p4) == `make test`)
+var dict p5 = mk_task(5, `download`, `done.iso`, `done`)
+dict_set(p5, `bytes`, 1048576)
+dict_set(p5, `total`, 1048576)
+check(`progress done → title`, vt.vt_progress(p5) == `done.iso`)
+
+var dict s1 = mk_task(1, `download`, `f`, `active`)
+dict_set(s1, `has_speed`, 1)
+dict_set(s1, `speed_bps`, 10485760)
+check(`speed active`, vt.vt_speed(s1) == `10.0MB/s`)
+var dict s2 = mk_task(2, `download`, `f`, `active`)
+check(`speed no snapshot → empty`, vt.vt_speed(s2) == ``)
+var dict s3 = mk_task(3, `download`, `f`, `done`)
+dict_set(s3, `has_speed`, 1)
+dict_set(s3, `speed_bps`, 10485760)
+check(`speed done → empty`, vt.vt_speed(s3) == ``)
+
+var string line = vt.vt_task_line(p1, `▸`)
+check(`task_line marker+id`, str_starts_with(line, `▸1`) == 1)
+check(`task_line type`, str_contains(line, `下载`) == 1)
+check(`task_line state`, str_contains(line, `活动`) == 1)
+check(`task_line progress`, str_contains(line, `50% 1.0MB/2.0MB`) == 1)
+var string hl = vt.vt_header_line()
+check(`header has #`, str_contains(hl, `#`) == 1)
+check(`header has 类型`, str_contains(hl, `类型`) == 1)
+check(`header has 速度`, str_contains(hl, `速度`) == 1)
+
+// ==================== 4. counts ====================
+print(`== counts ==`)
+var list cs = list_new()
+list_push(cs, mk_task(1, `download`, `a`, `active`))
+list_push(cs, mk_task(2, `upload`, `b`, `queued`))
+list_push(cs, mk_task(3, `remote`, `c`, `done`))
+list_push(cs, mk_task(4, `fwd`, `d`, `error`))
+var list cc = vt.vt_counts(cs)
+check(`counts active 2`, list_get(cc, 0) == 2)
+check(`counts done 2`, list_get(cc, 1) == 2)
+var list ce = vt.vt_counts(list_new())
+check(`counts empty 0/0`, list_get(ce, 0) == 0 && list_get(ce, 1) == 0)
+
+// ==================== 5. render browse 空态 / 有任务 ====================
+print(`== render browse ==`)
+tasks.tasks_init()
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+var list ln1 = vt.render()
+check(`empty len == content rows`, list_size(ln1) == tui.tui_content_rows())
+check(`empty header 0/0`, has_line(ln1, `任务（0 活动 / 0 完成）`))
+check(`empty 无任务 hint`, has_line(ln1, `（无任务）`))
+check(`empty col header 类型`, has_line(ln1, `类型`))
+check(`empty log pane header`, has_line(ln1, `日志尾随（任务 -`))
+
+tasks.tasks_init()
+var int d = tasks.tasks_register(`download`, `big.iso`)
+tasks.tasks_set_total(d, 2097152)
+tasks.tasks_add_bytes(d, 1048576)
+var int rm = tasks.tasks_register(`remote`, `make test`)
+tasks.tasks_set_state(rm, `done`)
+tasks.tasks_log_append(d, `chunk 1`)
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+var list ln2 = vt.render()
+check(`render len == content rows`, list_size(ln2) == tui.tui_content_rows())
+check(`render header 1 活动 / 1 完成`, has_line(ln2, `任务（1 活动 / 1 完成）`))
+check(`render shows 下载`, has_line(ln2, `下载`))
+check(`render shows progress`, has_line(ln2, `50% 1.0MB/2.0MB`))
+check(`render cursor ▸`, has_line(ln2, `▸`))
+check(`render log pane 任务 1`, has_line(ln2, `日志尾随（任务 1`))
+check(`render log tail chunk 1`, has_line(ln2, `chunk 1`))
+
+// ==================== 6. render log 全屏 ====================
+print(`== render log ==`)
+vt.vt_set(`view`, `log`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`logtop`, 0)
+var list lnl = vt.render()
+check(`log len == content rows`, list_size(lnl) == tui.tui_content_rows())
+check(`log header 任务 1`, has_line(lnl, `日志（任务 1`))
+check(`log shows chunk 1`, has_line(lnl, `chunk 1`))
+check(`log pos line esc/l 返回`, has_line(lnl, `esc/l 返回`))
+vt.vt_set(`view`, `browse`)
+
+// ==================== 7. on_key browse↔log ====================
+print(`== on_key browse/log ==`)
+tasks.tasks_init()
+var int t1 = tasks.tasks_register(`remote`, `build`)
+tasks.tasks_log_append(t1, `line1`)
+tasks.tasks_log_append(t1, `line2`)
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`l`)
+check(`l → view log`, stv(`view`) == `log`)
+vt.on_key(`esc`)
+check(`esc → view browse`, stv(`view`) == `browse`)
+vt.on_key(`L`)
+check(`L → view log`, stv(`view`) == `log`)
+vt.on_key(`l`)
+check(`l in log → browse`, stv(`view`) == `browse`)
+vt.on_key(`enter`)
+check(`enter → view log`, stv(`view`) == `log`)
+vt.on_key(`esc`)
+check(`esc again → browse`, stv(`view`) == `browse`)
+
+// ==================== 8. on_key browse→confirm（k/y、n/esc、guard）====================
+print(`== on_key confirm kill ==`)
+tasks.tasks_init()
+var int k1 = tasks.tasks_register(`download`, `big`)
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`k`)
+check(`k → confirm`, stv(`view`) == `confirm`)
+check(`k confirm_text 终止任务 #1`, str_contains(stv(`confirm_text`), `终止任务 #1`) == 1)
+check(`k pending_id 1`, vt.vt_get(`pending_id`, -1) == 1)
+var list lnc = vt.render()
+check(`confirm render len == content rows`, list_size(lnc) == tui.tui_content_rows())
+check(`confirm render shows hint`, has_line(lnc, `[y] 确认终止`))
+vt.on_key(`y`)
+check(`y → browse`, stv(`view`) == `browse`)
+check(`y msg 已请求终止`, str_contains(stv(`msg`), `已请求终止任务 #1`) == 1)
+check(`y stop_flag set`, dict_get(tasks.tasks_get(k1), `stop_flag`) == 1)
+
+tasks.tasks_init()
+var int k2 = tasks.tasks_register(`download`, `big`)
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.on_key(`k`)
+vt.on_key(`n`)
+check(`n → browse`, stv(`view`) == `browse`)
+check(`n stop_flag not set`, dict_get(tasks.tasks_get(k2), `stop_flag`) == 0)
+vt.on_key(`k`)
+vt.on_key(`esc`)
+check(`esc confirm → browse`, stv(`view`) == `browse`)
+check(`esc stop_flag not set`, dict_get(tasks.tasks_get(k2), `stop_flag`) == 0)
+
+tasks.tasks_init()
+var int k3 = tasks.tasks_register(`remote`, `old`)
+tasks.tasks_set_state(k3, `done`)
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`k`)
+check(`k on done → stays browse`, stv(`view`) == `browse`)
+check(`k on done msg 已结束`, str_contains(stv(`msg`), `已结束`) == 1)
+
+// ==================== 9. on_key r 刷新 + prune ====================
+print(`== on_key refresh ==`)
+tasks.tasks_init()
+var int i = 1
+while (i <= 5) {
+    var int x = tasks.tasks_register(`remote`, `t` + to_string(i))
+    tasks.tasks_set_state(x, `done`)
+    i = i + 1
+}
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`msg`, ``)
+vt.on_key(`r`)
+check(`r msg 已刷新`, str_contains(stv(`msg`), `已刷新`) == 1)
+check(`r keep<=100 no prune`, list_size(tasks.tasks_snapshot()) == 5)
+
+tasks.tasks_init()
+var int j = 1
+while (j <= 105) {
+    var int y = tasks.tasks_register(`remote`, `h` + to_string(j))
+    tasks.tasks_set_state(y, `done`)
+    j = j + 1
+}
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`msg`, ``)
+vt.on_key(`r`)
+check(`r prunes >100 → 100`, list_size(tasks.tasks_snapshot()) == 100)
+check(`r msg 清理 5 条历史`, str_contains(stv(`msg`), `清理 5 条历史`) == 1)
+
+// ==================== 10. on_key 光标 + 空表 l guard ====================
+print(`== on_key cursor ==`)
+tasks.tasks_init()
+tasks.tasks_register(`remote`, `a`)
+tasks.tasks_register(`remote`, `b`)
+tasks.tasks_register(`remote`, `c`)
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.on_key(`down`)
+check(`down → 1`, vt.vt_get(`cursor`, 0) == 1)
+vt.on_key(`end`)
+check(`end → last`, vt.vt_get(`cursor`, 0) == 2)
+vt.on_key(`down`)
+check(`down clamp last`, vt.vt_get(`cursor`, 0) == 2)
+vt.on_key(`home`)
+check(`home → 0`, vt.vt_get(`cursor`, 0) == 0)
+vt.on_key(`up`)
+check(`up clamp 0`, vt.vt_get(`cursor`, 0) == 0)
+
+tasks.tasks_init()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`l`)
+check(`l empty → stays browse`, stv(`view`) == `browse`)
+check(`l empty msg 无任务`, str_contains(stv(`msg`), `无任务`) == 1)
+vt.on_key(`k`)
+check(`k empty msg 无任务`, str_contains(stv(`msg`), `无任务`) == 1)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

@@ -15,6 +15,8 @@ use ssh_keys as k
 
 const int SSH_MSG_DISCONNECT = 1
 const int SSH_MSG_GLOBAL_REQUEST = 80
+const int SSH_MSG_REQUEST_SUCCESS = 81
+const int SSH_MSG_REQUEST_FAILURE = 82
 const int DISCONNECT_BY_APPLICATION = 11
 
 var dict C = dict_new()   // shell_id/connected/down_reported/cols/rows/keepalive_sec/last_keepalive_ms
@@ -235,11 +237,66 @@ function conn_drain_events() :
         if (msg >= 90 && msg <= 100) {
             ch.chan_dispatch(m)
         }
+        if (msg == SSH_MSG_REQUEST_SUCCESS || msg == SSH_MSG_REQUEST_FAILURE) {
+            conn_handle_global_reply(m, out)
+        }
+        if (msg == SSH_MSG_GLOBAL_REQUEST) {
+            conn_handle_peer_global_request(m)
+        }
         guard = guard + 1
     }
     conn_collect_channel_events(out)
     conn_check_down(out)
     return out
+}
+
+// conn_handle_global_reply(m, out)：REQUEST_SUCCESS(81)/FAILURE(82) → {type:global_reply,success,port?} 推 out。
+//   tcpip-forward(bind port=0) 的 81 携带服务器实际分配端口（u32）；其余全局请求的 81 无附加数据。
+//   v1 关联简化（docs/01 §11.2）：fwd 同时只挂一个 want_reply 全局请求，global_reply 按到达即配对。
+function conn_handle_global_reply(m, out) :
+{
+    var int msg = list_get(m, 0)
+    var dict ev = dict_new()
+    dict_set(ev, `type`, `global_reply`)
+    if (msg == SSH_MSG_REQUEST_SUCCESS) {
+        dict_set(ev, `success`, 1)
+        if (list_size(m) >= 5) {
+            var list pr = w.wire_take_u32(m, 1)
+            var any pv = list_get(pr, 0)
+            if (type_of(pv) != `notfound`) {
+                dict_set(ev, `port`, pv)
+            }
+        }
+    } else {
+        dict_set(ev, `success`, 0)
+    }
+    list_push(out, ev)
+    return 1
+}
+
+// conn_handle_peer_global_request(m)：对端主动 GLOBAL_REQUEST(80)。解析 want_reply，
+//   TRUE → 回 REQUEST_FAILURE(82)（RFC 4253 §11.4：不支持的请求且要求回复时明确拒绝）；FALSE → 静默忽略。
+function conn_handle_peer_global_request(m) :
+{
+    var list p1 = w.wire_take_string(m, 1)
+    if (type_of(list_get(p1, 0)) == `notfound`) {
+        return 0
+    }
+    var list p2 = w.wire_take_bool(m, list_get(p1, 1))
+    var any want = list_get(p2, 0)
+    if (type_of(want) == `notfound`) {
+        return 0
+    }
+    if (want == 1) {
+        var list buf = list_new()
+        list_push(buf, SSH_MSG_REQUEST_FAILURE)
+        try {
+            t.transport_send_packet(list_to_stream(buf))
+        } catch (e) {
+            // 发送失败不致命（连接可能正在关闭）
+        }
+    }
+    return 0
 }
 
 // ==================== 数据 / 窗口 / keepalive ====================
@@ -291,6 +348,30 @@ function conn_keepalive_tick() :
         t.transport_send_packet(list_to_stream(buf))
     }
     return 1
+}
+
+// conn_send_global_request(kind, payload_stream) → transport_send_packet 返回值（>=0 成功 / <0 失败）。
+//   发 GLOBAL_REQUEST(80) want_reply=TRUE；kind 为请求名（tcpip-forward / cancel-tcpip-forward），
+//   payload_stream 为请求专有字段（已 wire 编码的 stream/list，追加在 want_reply 之后，可空）。
+//   fwd 用于 -R 远程转发（docs/01 §14.3）。发送异常（连接未初始化/已死）→ -1，不抛出。
+function conn_send_global_request(kind, payload_stream) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_GLOBAL_REQUEST)
+    w.wire_put_string(buf, kind)
+    w.wire_put_bool(buf, true)
+    var string pt = type_of(payload_stream)
+    if (pt == `stream` || pt == `list`) {
+        list_extend(buf, payload_stream)
+    }
+    var stream pkt = list_to_stream(buf)
+    var int rc = -1
+    try {
+        rc = t.transport_send_packet(pkt)
+    } catch (e) {
+        rc = -1
+    }
+    return rc
 }
 
 // ==================== 关闭 ====================

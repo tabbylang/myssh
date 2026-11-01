@@ -1,0 +1,532 @@
+// test_fwd_live.tb — M5 端口转发真实互通验收（连真实 sshd，单进程单连接）
+// 运行（项目根目录）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_fwd_live.tb <host> <port> <user> <password> [target_host] [target_port]
+//
+// 验收（docs/00 §7 M5 / docs/01 §14 / docs/02 §6.4）：
+//   1) -L 本地转发：本地监听 → 经服务器转发到 target → 本地发 HTTP GET，校验收到远端响应
+//   2) -D SOCKS5：greeting(05 00) + CONNECT(05 00 …) → 隧道内校验远端响应（等价 curl --socks5）
+//   3) -R 远程转发：服务器监听 R_PORT → exec bash /dev/tcp 连入 → 客户端本地回显 listener → 校验往返
+//   4) ≥10 并发 -L：同时建立 10 条本地连接，全部稳定收到远端响应
+//
+// 目标默认 127.0.0.1:22（服务器自身 sshd，从其本机永远可达；sshd 连上即发 banner）。looks_ok 同时接受
+//   `SSH-`（banner）与 `HTTP/`（真实 HTTP 目标）——用户可经 [target_host] [target_port] 指向真实 HTTP 端点
+//   （如 `... 127.0.0.1 80`）。并发相向 sshd 发 HTTP GET（对其为非法版本串）令其即发 banner 后关闭，快速
+//   释放 startup 槽位，规避 MaxStartups 限流。
+// 端口需空闲：本地 L=18080 D=18081 C=18082 ECHO=18099；服务器 R=19000。
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+// 单进程单连接：规避 docs/01 §11.3 同进程二次连接缺陷。
+
+use ssh_conn as conn
+use ssh_channel as ch
+use fwd
+
+var string HOST = `119.96.111.210`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+var string TARGET_HOST = `127.0.0.1`
+var int TARGET_PORT = 22
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+if (arg_count() >= 5) {
+    TARGET_HOST = to_string(list_get(args(), 4))
+}
+if (arg_count() >= 6) {
+    TARGET_PORT = to_int(list_get(args(), 5))
+}
+
+const int L_PORT = 18080
+const int D_PORT = 18081
+const int C_PORT = 18082
+const int ECHO_PORT = 18099
+const int R_PORT = 19000
+const int NCONC = 10
+const int OP_TIMEOUT = 15000
+
+var int __pass = 0
+var int __fail = 0
+var int GREP_SEEN = 0     // 收到过 global_reply（-R tcpip-forward 结果）
+var int GREP_OK = 0       // global_reply success==1
+var int ESOCK = -1        // -R 客户端回显 listener 已接受的连接
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// pump_once：驱动一帧——conn_drain_events 泵 socket→chan_dispatch（喂 fwd channel rxq + 入站 OPEN 队列 +
+//   global_reply 事件），路由 global_reply 至 fwd_on_global_reply，再 fwd_poll 消费（accept/open/桥接/teardown）。
+function pump_once() :
+{
+    var list evs = conn.conn_drain_events()
+    var int i = 0
+    while (i < list_size(evs)) {
+        var any ev = list_get(evs, i)
+        if (to_string(dict_get(ev, `type`)) == `global_reply`) {
+            GREP_SEEN = 1
+            if (dict_get(ev, `success`) == 1) {
+                GREP_OK = 1
+            }
+            fwd.fwd_on_global_reply(ev)
+        }
+        i = i + 1
+    }
+    fwd.fwd_poll()
+    return 0
+}
+
+function pump_for(ms) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < ms) {
+        pump_once()
+        sleep(2)
+    }
+    return 0
+}
+
+// ---- 报文/字节构造（byte-int list → list_to_stream，规避 chr 的 UTF-8 多字节陷阱）----
+
+function crlf_bytes() :
+{
+    var list c = list_new()
+    list_push(c, 13)
+    list_push(c, 10)
+    return c
+}
+
+function http_req(hostheader) :
+{
+    var list b = list_new()
+    list_extend(b, str_to_stream(`GET / HTTP/1.0`))
+    list_extend(b, crlf_bytes())
+    list_extend(b, str_to_stream(`Host: ` + to_string(hostheader)))
+    list_extend(b, crlf_bytes())
+    list_extend(b, str_to_stream(`Connection: close`))
+    list_extend(b, crlf_bytes())
+    list_extend(b, crlf_bytes())
+    return list_to_stream(b)
+}
+
+function all_digits(s) :
+{
+    var string t = to_string(s)
+    if (str_byte_len(t) == 0) {
+        return 0
+    }
+    var stream bs = str_to_stream(t)
+    var int i = 0
+    while (i < stream_size(bs)) {
+        var int b = list_get(bs, i)
+        if (b < 48 || b > 57) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+function is_ipv4(h) :
+{
+    var list oc = str_split(to_string(h), `.`)
+    if (list_size(oc) != 4) {
+        return 0
+    }
+    var int i = 0
+    while (i < 4) {
+        var string p = to_string(list_get(oc, i))
+        if (all_digits(p) == 0) {
+            return 0
+        }
+        var int v = to_int(p)
+        if (v < 0 || v > 255) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// SOCKS5 greeting：`05 01 00`（VER=5, NMETHODS=1, METHOD=00 NO AUTH）
+function socks_greeting() :
+{
+    var list b = list_new()
+    list_push(b, 5)
+    list_push(b, 1)
+    list_push(b, 0)
+    return list_to_stream(b)
+}
+
+// SOCKS5 CONNECT：`05 01 00 ATYP ADDR PORT`；ATYP 01 IPv4（4 octet）/ 03 域名（len+bytes）
+function socks_connect(host, port) :
+{
+    var list b = list_new()
+    list_push(b, 5)
+    list_push(b, 1)
+    list_push(b, 0)
+    if (is_ipv4(host) == 1) {
+        list_push(b, 1)
+        var list oc = str_split(to_string(host), `.`)
+        var int i = 0
+        while (i < 4) {
+            list_push(b, to_int(list_get(oc, i)))
+            i = i + 1
+        }
+    } else {
+        list_push(b, 3)
+        var stream hb = str_to_stream(to_string(host))
+        list_push(b, stream_size(hb))
+        list_extend(b, hb)
+    }
+    list_push(b, port / 256)
+    list_push(b, port % 256)
+    return list_to_stream(b)
+}
+
+// recv_until：非阻塞累积读客户端 socket，每帧 pump_once 驱动 fwd 把 channel→local 数据写入本端；
+//   收满 need 字节 / 对端断开(notfound) / 超时 三者任一即返回已收 stream。
+function recv_until(sock, need, timeout_ms) :
+{
+    var stream acc = stream_new()
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < timeout_ms) {
+        pump_once()
+        var any rv = tcp_recv_bytes(sock, 0)
+        if (type_of(rv) == `notfound`) {
+            return acc
+        }
+        if (stream_size(rv) > 0) {
+            list_extend(acc, rv)
+        }
+        if (stream_size(acc) >= need) {
+            return acc
+        }
+        sleep(2)
+    }
+    return acc
+}
+
+function looks_ok(s) :
+{
+    var string t = to_string(s)
+    if (str_contains(t, `HTTP/`) == 1) {
+        return 1
+    }
+    if (str_contains(t, `SSH-`) == 1) {
+        return 1
+    }
+    return 0
+}
+
+function short(s) :
+{
+    var string t = str_trim(to_string(s))
+    if (str_len(t) > 48) {
+        return str_sub(t, 0, 48) + `…`
+    }
+    return t
+}
+
+// chan_stdout：非阻塞抽干 exec channel 的 rxq（仅取 data，其余事件保留），返回累积 stdout 字符串。
+//   不能用 chan_collect（其阻塞至 CLOSE，会与 -R 回显服务死锁）；改为主循环内联抽干。
+function chan_stdout(sid) :
+{
+    var any chv = ch.chan_get(sid)
+    if (type_of(chv) == `notfound`) {
+        return ``
+    }
+    var list q = dict_get(chv, `rxq`)
+    var stream acc = stream_new()
+    var list keep = list_new()
+    var int i = 0
+    while (i < list_size(q)) {
+        var any e = list_get(q, i)
+        if (to_string(dict_get(e, `kind`)) == `data`) {
+            list_extend(acc, dict_get(e, `data`))
+        } else {
+            list_push(keep, e)
+        }
+        i = i + 1
+    }
+    dict_set(chv, `rxq`, keep)
+    var int n = stream_size(acc)
+    if (n > 0) {
+        ch.chan_consumed(sid, n)
+        return stream_to_str(acc)
+    }
+    return ``
+}
+
+// service_echo：-R 客户端本地回显服务。首次接受一个连接（ESOCK），随后把收到的字节原样回发。
+function service_echo(esrv) :
+{
+    if (ESOCK < 0) {
+        var int c = tcp_accept(esrv, 0)
+        if (c >= 0) {
+            ESOCK = c
+        }
+        return 0
+    }
+    var any rv = tcp_recv_bytes(ESOCK, 0)
+    if (type_of(rv) == `notfound`) {
+        tcp_close_with_linger(ESOCK)
+        ESOCK = -1
+        return 0
+    }
+    if (stream_size(rv) > 0) {
+        tcp_send_bytes(ESOCK, rv)
+    }
+    return 0
+}
+
+// ==================== 主流程 ====================
+
+print(`== live FWD @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + `  target=` + TARGET_HOST + `:` + to_string(TARGET_PORT) + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）。`)
+    process_exit(2)
+}
+
+var dict cfg = dict_new()
+dict_set(cfg, `host`, HOST)
+dict_set(cfg, `port`, PORT)
+dict_set(cfg, `user`, USER)
+dict_set(cfg, `password`, PASS)
+dict_set(cfg, `identity`, ``)
+dict_set(cfg, `cols`, 100)
+dict_set(cfg, `rows`, 40)
+dict_set(cfg, `ssh_keepalive_sec`, 30)
+dict_set(cfg, `timeout`, OP_TIMEOUT)
+
+// ---- 阶段0：连接 ----
+print(`== 阶段0：conn_connect ==`)
+var dict res = conn.conn_connect(cfg)
+if (dict_get(res, `ok`) != 1) {
+    print(`  [FAIL] conn_connect：` + to_string(dict_get(res, `error`)))
+    conn.conn_close()
+    process_exit(1)
+}
+check(`conn_connect 成功`, dict_get(res, `ok`) == 1)
+
+// ---- 阶段1：-L 本地转发 ----
+print(`== 阶段1：-L 本地转发 ==`)
+var string lspec = to_string(L_PORT) + `:` + TARGET_HOST + `:` + to_string(TARGET_PORT)
+var any lrid = fwd.fwd_add_rule(`L`, lspec)
+check(`-L fwd_add_rule(` + lspec + `)`, type_of(lrid) != `notfound`)
+pump_for(300)
+var int lsock = tcp_connect(`127.0.0.1`, L_PORT, 5000)
+check(`-L 连接本地监听端口`, lsock >= 0)
+if (lsock >= 0) {
+    pump_for(300)
+    tcp_send_bytes(lsock, http_req(TARGET_HOST))
+    var stream lresp = recv_until(lsock, 4, 10000)
+    var string ltxt = stream_to_str(lresp)
+    check(`-L 收到远端响应[` + short(ltxt) + `]`, looks_ok(ltxt) == 1)
+    tcp_close_with_linger(lsock)
+}
+pump_for(300)
+fwd.fwd_shutdown()
+
+// ---- 阶段2：-D SOCKS5 动态转发 ----
+print(`== 阶段2：-D SOCKS5 动态转发 ==`)
+var string dspec = to_string(D_PORT)
+var any drid = fwd.fwd_add_rule(`D`, dspec)
+check(`-D fwd_add_rule(` + dspec + `)`, type_of(drid) != `notfound`)
+pump_for(300)
+var int dsock = tcp_connect(`127.0.0.1`, D_PORT, 5000)
+check(`-D 连接本地 SOCKS5 端口`, dsock >= 0)
+if (dsock >= 0) {
+    tcp_send_bytes(dsock, socks_greeting())
+    var stream greet = recv_until(dsock, 2, 8000)
+    var int gok = 0
+    if (stream_size(greet) >= 2) {
+        if (list_get(greet, 0) == 5 && list_get(greet, 1) == 0) {
+            gok = 1
+        }
+    }
+    check(`-D SOCKS5 greeting 应答 05 00`, gok == 1)
+    tcp_send_bytes(dsock, socks_connect(TARGET_HOST, TARGET_PORT))
+    var stream crep = recv_until(dsock, 10, 10000)
+    var int cok = 0
+    if (stream_size(crep) >= 2) {
+        if (list_get(crep, 0) == 5 && list_get(crep, 1) == 0) {
+            cok = 1
+        }
+    }
+    check(`-D SOCKS5 CONNECT 应答成功(05 00 …)`, cok == 1)
+    if (cok == 1) {
+        var string dtxt = stream_to_str(crep)
+        if (looks_ok(dtxt) == 0) {
+            tcp_send_bytes(dsock, http_req(TARGET_HOST))
+            var stream dresp = recv_until(dsock, 4, 10000)
+            dtxt = dtxt + stream_to_str(dresp)
+        }
+        check(`-D 隧道收到远端响应[` + short(dtxt) + `]`, looks_ok(dtxt) == 1)
+    }
+    tcp_close_with_linger(dsock)
+}
+pump_for(300)
+fwd.fwd_shutdown()
+
+// ---- 阶段3：-R 远程转发（服务器→客户端回显往返）----
+print(`== 阶段3：-R 远程转发 ==`)
+GREP_SEEN = 0
+GREP_OK = 0
+ESOCK = -1
+var int esrv = tcp_listen(ECHO_PORT, `127.0.0.1`)
+check(`-R 客户端本地回显 listener 建立`, esrv >= 0)
+var string rspec = to_string(R_PORT) + `:127.0.0.1:` + to_string(ECHO_PORT)
+var any rrid = fwd.fwd_add_rule(`R`, rspec)
+check(`-R fwd_add_rule(` + rspec + `)`, type_of(rrid) != `notfound`)
+pump_for(2000)
+check(`-R tcpip-forward REQUEST_SUCCESS`, GREP_OK == 1)
+var any sidv = ch.chan_open_session(OP_TIMEOUT)
+check(`-R 打开 exec session channel`, type_of(sidv) != `notfound`)
+if (type_of(sidv) != `notfound`) {
+    var int rsid = sidv
+    if (GREP_OK == 1) {
+        var string rcmd = `bash -c 'exec 3<>/dev/tcp/127.0.0.1/` + to_string(R_PORT) + `; echo PING-MYSSH >&3; read -t 10 line <&3; echo GOT:$line'`
+        var any rq = ch.chan_request_exec(rsid, rcmd, OP_TIMEOUT)
+        check(`-R exec 请求被接受`, type_of(rq) != `notfound`)
+        var string rout = ``
+        var int rdone = 0
+        var int rt0 = timestamp_ms()
+        while (rdone == 0 && timestamp_ms() - rt0 < 15000) {
+            pump_once()
+            service_echo(esrv)
+            rout = rout + chan_stdout(rsid)
+            if (str_contains(rout, `GOT:PING-MYSSH`) == 1) {
+                rdone = 1
+            }
+            if (rdone == 0) {
+                sleep(3)
+            }
+        }
+        print(`  exec 输出[` + short(rout) + `]`)
+        check(`-R 服务器经转发连入客户端回显并往返`, rdone == 1)
+    }
+    ch.chan_close(rsid)
+}
+if (esrv >= 0) {
+    if (ESOCK >= 0) {
+        tcp_close_with_linger(ESOCK)
+        ESOCK = -1
+    }
+    tcp_close_with_linger(esrv)
+}
+pump_for(300)
+fwd.fwd_shutdown()
+
+// ---- 阶段4：≥NCONC 并发 -L ----
+print(`== 阶段4：≥` + to_string(NCONC) + ` 并发 -L ==`)
+var string cspec = to_string(C_PORT) + `:` + TARGET_HOST + `:` + to_string(TARGET_PORT)
+var any crid = fwd.fwd_add_rule(`L`, cspec)
+check(`并发 fwd_add_rule(` + cspec + `)`, type_of(crid) != `notfound`)
+pump_for(300)
+var list csocks = list_new()
+var list cacc = list_new()
+var list cdone = list_new()
+var int ci = 0
+while (ci < NCONC) {
+    var int cs = tcp_connect(`127.0.0.1`, C_PORT, 5000)
+    list_push(csocks, cs)
+    list_push(cacc, stream_new())
+    if (cs >= 0) {
+        list_push(cdone, 0)
+        tcp_send_bytes(cs, http_req(TARGET_HOST))
+    } else {
+        list_push(cdone, 1)
+    }
+    ci = ci + 1
+}
+var int nconn = 0
+ci = 0
+while (ci < NCONC) {
+    if (list_get(csocks, ci) >= 0) {
+        nconn = nconn + 1
+    }
+    ci = ci + 1
+}
+check(`并发建立 ` + to_string(NCONC) + ` 条本地连接(` + to_string(nconn) + `)`, nconn == NCONC)
+var int ct0 = timestamp_ms()
+var int calldone = 0
+while (calldone == 0 && timestamp_ms() - ct0 < 25000) {
+    pump_once()
+    var int k = 0
+    while (k < NCONC) {
+        if (list_get(cdone, k) == 0) {
+            var int sk = list_get(csocks, k)
+            var any rv = tcp_recv_bytes(sk, 0)
+            if (type_of(rv) == `notfound`) {
+                list_set(cdone, k, 1)
+            } else {
+                if (stream_size(rv) > 0) {
+                    var stream ak = list_get(cacc, k)
+                    list_extend(ak, rv)
+                    list_set(cacc, k, ak)
+                    if (looks_ok(stream_to_str(ak)) == 1) {
+                        list_set(cdone, k, 1)
+                    }
+                }
+            }
+        }
+        k = k + 1
+    }
+    var int rem = 0
+    var int m = 0
+    while (m < NCONC) {
+        if (list_get(cdone, m) == 0) {
+            rem = rem + 1
+        }
+        m = m + 1
+    }
+    if (rem == 0) {
+        calldone = 1
+    }
+    if (calldone == 0) {
+        sleep(3)
+    }
+}
+var int okc = 0
+var int z = 0
+while (z < NCONC) {
+    if (looks_ok(stream_to_str(list_get(cacc, z))) == 1) {
+        okc = okc + 1
+    }
+    z = z + 1
+}
+check(`并发全部收到远端响应(ok=` + to_string(okc) + `/` + to_string(NCONC) + `)`, okc == NCONC)
+var int cq = 0
+while (cq < NCONC) {
+    var int skq = list_get(csocks, cq)
+    if (skq >= 0) {
+        tcp_close_with_linger(skq)
+    }
+    cq = cq + 1
+}
+pump_for(400)
+fwd.fwd_shutdown()
+
+// ---- 清理 + 断连 ----
+conn.conn_close()
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

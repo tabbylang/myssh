@@ -13,13 +13,14 @@ use tasks
 use config
 use ssh_conn as conn
 use sftp
+use fwd
 use view_shell
 use view_files
 use view_tasks
 use view_ports
 use view_agent
 
-const string MYSSH_VERSION = `0.4.0-m4`
+const string MYSSH_VERSION = `0.5.1-m5`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -31,6 +32,7 @@ var int ESC_STATE = 0           // 逃逸状态机：0 常态 / 1 前导待续
 var int RUNNING = 1
 var int OFFLINE = 0
 var string OFFLINE_MSG = ``
+var string FWD_WARN = ``        // 转发规则建立失败提示（状态栏标注，不致命）
 var int LAST_COLS = 0
 var int LAST_ROWS = 0
 
@@ -117,13 +119,23 @@ function status_text() :
     if (OFFLINE == 1) {
         return s + `  [离线]`
     }
-    return s + `  [已连接]`
+    s = s + `  [已连接]`
+    if (FWD_WARN != ``) {
+        s = s + `  ` + FWD_WARN
+    }
+    return s
 }
 
 function tab_hint() :
 {
     if (ACTIVE_TAB == 2) {
         return ` ⏎进入/选 空格多选 a全/n清 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验`
+    }
+    if (ACTIVE_TAB == 3) {
+        return ` ↑↓选 l/L日志 k终止 r刷新`
+    }
+    if (ACTIVE_TAB == 4) {
+        return ` ↑↓选 a添加 e编辑 d删除 ⏎启停 r刷新`
     }
     return ` ` + to_string(dict_get(CFG, `escape_key`)) + ` 逃逸：1-5 切 tab / q 退出`
 }
@@ -182,6 +194,11 @@ function dispatch_event(ev) :
         }
         return 1
     }
+    if (et == `global_reply`) {
+        // -R tcpip-forward / cancel 结果 → fwd 回写实际端口或标注失败
+        fwd.fwd_on_global_reply(ev)
+        return 1
+    }
     // chan_data / chan_ext / chan_eof / chan_close / exit_status → 交 view_shell（透传/缓冲/日志）
     view_shell.on_event(ev)
     return 1
@@ -190,8 +207,9 @@ function dispatch_event(ev) :
 function tick_timers() :
 {
     conn.conn_keepalive_tick()
-    // 先推进 SFTP 传输流水线（排空 rxq / 恢复阻塞 / 排队准入），再刷新速度快照
+    // 先推进 SFTP 传输流水线（排空 rxq / 恢复阻塞 / 排队准入），再推进端口转发，最后刷新速度快照
     sftp.sftp_poll()
+    fwd.fwd_poll()
     var list snap = tasks.tasks_snapshot()
     var int i = 0
     while (i < list_size(snap)) {
@@ -439,9 +457,35 @@ function main_term_reset() :
 
 function main_cleanup() :
 {
+    // 先关转发（-R 发 cancel-tcpip-forward 需连接存活），再关连接、复位终端
+    fwd.fwd_shutdown()
     conn.conn_close()
     main_term_reset()
     return 1
+}
+
+// 消费 CFG.forwards：逐条 fwd_add_rule（连接成功后调用）；失败累计到状态栏标注，不致命
+function main_apply_forwards() :
+{
+    var any fl = dict_get(CFG, `forwards`)
+    if (type_of(fl) == `notfound`) {
+        return 0
+    }
+    var int n = list_size(fl)
+    var int i = 0
+    var int failed = 0
+    while (i < n) {
+        var dict f = list_get(fl, i)
+        var any rid = fwd.fwd_add_rule(dict_get(f, `type`), dict_get(f, `spec`))
+        if (type_of(rid) == `notfound`) {
+            failed = failed + 1
+        }
+        i = i + 1
+    }
+    if (failed > 0) {
+        FWD_WARN = to_string(failed) + ` 条转发建立失败`
+    }
+    return 0
 }
 
 // ==================== 启动横幅 / 帮助 / 自检 ====================
@@ -590,6 +634,7 @@ function run(argv) :
     } else {
         ACTIVE_TAB = 1
         view_shell.on_focus()
+        main_apply_forwards()
     }
 
     // 主循环

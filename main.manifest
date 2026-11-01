@@ -19,6 +19,7 @@ mod=config
 mod=ssh_conn
 mod=sftp
 mod=scp
+mod=fwd
 mod=view_shell
 mod=view_files
 mod=view_tasks

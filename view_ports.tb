@@ -1,25 +1,675 @@
-// view_ports.tb — L2 ports tab 桩视图（docs/02 §6.4）
+// view_ports.tb — L2 ports tab（docs/02 §6.4）端口转发规则管理 + 统计，全键位。
 //
-// M3 桩：仅满足切 tab 演示。真实转发规则/统计属 M5。零依赖。
+// 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
+//   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_focus/on_blur/on_event。
+// 依赖：tui（尺寸/强制全刷）、fwd（规则快照 fwd_rules_snapshot + 增删改启停）、ssh_conn（连接状态标注）。
+// 状态：ST dict（view/cursor/top/inputbuf/inputpos/inputprompt/pending_action/pending_id/edit_kind/confirm_text/msg）。
+// 键位（docs/02 §6.4）：a 添加 / e 编辑目标地址（重建）/ d 删除（确认框）/ ⏎ 启用停用切换 / r 刷新 / ↑↓ 选。
+// 偏离记录：①行输入/确认渲染在内容区底部（同 view_files——提示栏由 main.tab_hint 拥有）；
+//   ②添加/编辑不硬门禁连接态——ports tab 仅在 OFFLINE==0 时可交互（main 路由），真实失败由 fwd 返回 nf 兜底；
+//   ③规则表按 id 升序稳定排序，保证 cursor↔规则映射跨帧一致；④CJK 双宽未特判（同 view_files，v1 接受）。
+
+use tui
+use fwd
+use ssh_conn as conn
+
+var dict ST = dict_new()
+var dict __VP_NF_SRC = dict_new()
+
+// ==================== 惰性状态存取 ====================
+
+function vp_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+function vp_set(key, val) :
+{
+    dict_set(ST, key, val)
+    return 0
+}
+
+function vp_nf() :
+{
+    return dict_get(__VP_NF_SRC, `__vp_missing__`)
+}
+
+function vp_ensure() :
+{
+    if (dict_has(ST, `init`)) {
+        return 0
+    }
+    dict_set(ST, `init`, 1)
+    vp_set(`view`, `browse`)
+    vp_set(`cursor`, 0)
+    vp_set(`top`, 0)
+    vp_set(`inputbuf`, ``)
+    vp_set(`inputpos`, 0)
+    vp_set(`inputprompt`, ``)
+    vp_set(`pending_action`, ``)
+    vp_set(`pending_id`, -1)
+    vp_set(`edit_kind`, ``)
+    vp_set(`confirm_text`, ``)
+    vp_set(`msg`, ``)
+    return 0
+}
+
+// ==================== 纯函数（离线可测）====================
+
+// vp_pad：按码点宽度补齐/截断（CJK 双宽未特判，v1 接受）
+function vp_pad(str, width) :
+{
+    var string t = to_string(str)
+    var int n = str_len(t)
+    if (n >= width) {
+        return str_sub(t, 0, width)
+    }
+    return t + str_repeat(` `, width - n)
+}
+
+// vp_window：给定光标/当前 top/可视行数/总数 → 调整后的 top（保证光标可见）
+function vp_window(cursor, top, nrows, total) :
+{
+    if (nrows <= 0) {
+        nrows = 1
+    }
+    var int t = top
+    if (t < 0) {
+        t = 0
+    }
+    if (total <= nrows) {
+        return 0
+    }
+    if (cursor < t) {
+        t = cursor
+    }
+    if (cursor >= t + nrows) {
+        t = cursor - nrows + 1
+    }
+    if (t + nrows > total) {
+        t = total - nrows
+    }
+    if (t < 0) {
+        t = 0
+    }
+    return t
+}
+
+function vp_all_digits(str) :
+{
+    var string t = to_string(str)
+    if (str_len(t) == 0) {
+        return 0
+    }
+    var int i = 0
+    while (i < str_len(t)) {
+        var string c = str_char_at(t, i)
+        if (c < `0` || c > `9`) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// vp_is_named_key：导航/功能/控制键 → 1（不作为文本插入行输入）
+function vp_is_named_key(kn) :
+{
+    var string k = to_string(kn)
+    if (str_starts_with(k, `ctrl+`)) {
+        return 1
+    }
+    if (str_starts_with(k, `alt+`)) {
+        return 1
+    }
+    if (str_len(k) >= 2 && str_char_at(k, 0) == `f`) {
+        if (vp_all_digits(str_sub(k, 1, str_len(k) - 1))) {
+            return 1
+        }
+    }
+    if (k == `up` || k == `down` || k == `left` || k == `right`) {
+        return 1
+    }
+    if (k == `home` || k == `end` || k == `pgup` || k == `pgdn`) {
+        return 1
+    }
+    if (k == `insert` || k == `delete` || k == `enter` || k == `backspace`) {
+        return 1
+    }
+    if (k == `tab` || k == `esc`) {
+        return 1
+    }
+    return 0
+}
+
+// vp_split_first_space：按首个空格切分 → [head, tail]（无空格 → [line, ``]）
+function vp_split_first_space(line) :
+{
+    var string t = to_string(line)
+    var int n = str_len(t)
+    var int i = 0
+    while (i < n) {
+        if (str_char_at(t, i) == ` `) {
+            var list r = list_new()
+            list_push(r, str_sub(t, 0, i))
+            list_push(r, str_sub(t, i + 1, n - i - 1))
+            return r
+        }
+        i = i + 1
+    }
+    var list r2 = list_new()
+    list_push(r2, t)
+    list_push(r2, ``)
+    return r2
+}
+
+// vp_parse_add：添加输入行 `-L 8080:localhost:80` / `D 1080` → {type, spec} | nf
+//   head 去前导 `-`，须为 L/R/D（大小写皆可）；tail 非空为 spec。
+function vp_parse_add(line) :
+{
+    var string t = str_trim(to_string(line))
+    if (t == ``) {
+        return vp_nf()
+    }
+    var list sp = vp_split_first_space(t)
+    var string head = to_string(list_get(sp, 0))
+    var string tail = str_trim(to_string(list_get(sp, 1)))
+    if (str_starts_with(head, `-`)) {
+        head = str_sub(head, 1, str_len(head) - 1)
+    }
+    if (tail == ``) {
+        return vp_nf()
+    }
+    var string ty = ``
+    if (head == `L` || head == `l`) {
+        ty = `L`
+    }
+    if (head == `R` || head == `r`) {
+        ty = `R`
+    }
+    if (head == `D` || head == `d`) {
+        ty = `D`
+    }
+    if (ty == ``) {
+        return vp_nf()
+    }
+    var dict out = dict_new()
+    dict_set(out, `type`, ty)
+    dict_set(out, `spec`, tail)
+    return out
+}
+
+// vp_spec_from_rule：从格式化规则 dict（fwd_format_rule 输出）重建编辑用 spec 串。
+//   -L：local(`bind:port`) + `:` + target(`host:hostport`)；-D：local(`bind:port`)；
+//   -R：local(`远端 bind:port`) 去 `远端 ` 前缀 + `:` + target。
+function vp_spec_from_rule(fr) :
+{
+    var string type = to_string(dict_get(fr, `type`))
+    var string local = to_string(dict_get(fr, `local`))
+    var string target = to_string(dict_get(fr, `target`))
+    if (type == `-D`) {
+        return local
+    }
+    if (type == `-R`) {
+        var string lp = local
+        if (str_starts_with(lp, `远端 `)) {
+            lp = str_sub(lp, 3, str_len(lp) - 3)
+        }
+        return lp + `:` + target
+    }
+    return local + `:` + target
+}
+
+// vp_rule_line：一条规则 → 表格行（marker + 类型 + 本地/远端 + 目标 + 连接 + 累计流量 + 状态）
+function vp_rule_line(fr, marker) :
+{
+    var string type = to_string(dict_get(fr, `type`))
+    var string local = to_string(dict_get(fr, `local`))
+    var string target = to_string(dict_get(fr, `target`))
+    var string traffic = to_string(dict_get(fr, `traffic`))
+    var int conns = dict_get(fr, `conns`)
+    var int en = dict_get(fr, `enabled`)
+    var string st = `启用`
+    if (en != 1) {
+        st = `停用`
+    }
+    return marker + vp_pad(type, 5) + vp_pad(local, 20) + vp_pad(target, 18) + vp_pad(to_string(conns), 6) + vp_pad(traffic, 10) + st
+}
+
+// vp_sort_rules：按 id 升序插入排序（稳定，规则规模 ≤64）——保证 cursor↔规则映射跨帧一致
+function vp_sort_rules(rules) :
+{
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(rules)) {
+        var dict fr = list_get(rules, i)
+        var int j = list_size(out)
+        var int placed = 0
+        while (placed == 0) {
+            if (j <= 0) {
+                placed = 1
+            } else {
+                var dict prev = list_get(out, j - 1)
+                if (dict_get(fr, `id`) < dict_get(prev, `id`)) {
+                    j = j - 1
+                } else {
+                    placed = 1
+                }
+            }
+        }
+        list_insert(out, j, fr)
+        i = i + 1
+    }
+    return out
+}
+
+// vp_rules：拉 fwd 快照并按 id 稳定排序（render 与键处理共用同一映射）
+function vp_rules() :
+{
+    return vp_sort_rules(fwd.fwd_rules_snapshot())
+}
+
+// ==================== 光标 / 分页 ====================
+
+function vp_page_rows() :
+{
+    var int n = tui.tui_content_rows() - 4
+    if (n < 1) {
+        n = 1
+    }
+    return n
+}
+
+function vp_move_cursor(delta) :
+{
+    var list rules = vp_rules()
+    var int total = list_size(rules)
+    if (total == 0) {
+        return 0
+    }
+    var int cur = vp_get(`cursor`, 0) + delta
+    if (cur < 0) {
+        cur = 0
+    }
+    if (cur >= total) {
+        cur = total - 1
+    }
+    vp_set(`cursor`, cur)
+    return 0
+}
+
+// vp_rule_at：光标处规则 dict | nf（越界/空表 → nf）
+function vp_rule_at(idx) :
+{
+    var list rules = vp_rules()
+    if (idx < 0 || idx >= list_size(rules)) {
+        return vp_nf()
+    }
+    return list_get(rules, idx)
+}
+
+// ==================== 动作 ====================
+
+function vp_open_add() :
+{
+    vp_set(`view`, `input`)
+    vp_set(`inputprompt`, `添加规则（-L/-R/-D + 地址）`)
+    vp_set(`inputbuf`, `-L `)
+    vp_set(`inputpos`, 3)
+    vp_set(`pending_action`, `add`)
+    vp_set(`pending_id`, -1)
+    vp_set(`edit_kind`, ``)
+    vp_set(`msg`, ``)
+    return 0
+}
+
+function vp_open_edit_at(idx) :
+{
+    var any fr = vp_rule_at(idx)
+    if (type_of(fr) == `notfound`) {
+        vp_set(`msg`, `无规则可编辑`)
+        return 0
+    }
+    var string spec = vp_spec_from_rule(fr)
+    vp_set(`view`, `input`)
+    vp_set(`inputprompt`, `编辑地址（` + to_string(dict_get(fr, `type`)) + `，重建规则）`)
+    vp_set(`inputbuf`, spec)
+    vp_set(`inputpos`, str_len(spec))
+    vp_set(`pending_action`, `edit`)
+    vp_set(`pending_id`, dict_get(fr, `id`))
+    vp_set(`edit_kind`, to_string(dict_get(fr, `type`)))
+    vp_set(`msg`, ``)
+    return 0
+}
+
+function vp_open_delete_at(idx) :
+{
+    var any fr = vp_rule_at(idx)
+    if (type_of(fr) == `notfound`) {
+        vp_set(`msg`, `无规则可删除`)
+        return 0
+    }
+    vp_set(`view`, `confirm`)
+    vp_set(`pending_action`, `delete`)
+    vp_set(`pending_id`, dict_get(fr, `id`))
+    vp_set(`confirm_text`, `删除规则 ` + to_string(dict_get(fr, `type`)) + ` ` + to_string(dict_get(fr, `local`)) + ` → ` + to_string(dict_get(fr, `target`)) + `？`)
+    vp_set(`msg`, ``)
+    return 0
+}
+
+function vp_do_add(type, spec) :
+{
+    var any rid = fwd.fwd_add_rule(type, spec)
+    if (type_of(rid) == `notfound`) {
+        vp_set(`msg`, `添加失败：` + spec + `（格式/端口占用/未连接）`)
+        return 0
+    }
+    vp_set(`msg`, `已添加 -` + type + ` ` + spec)
+    return 0
+}
+
+function vp_do_edit(id, spec) :
+{
+    var any rid = fwd.fwd_edit_rule(id, spec)
+    if (type_of(rid) == `notfound`) {
+        vp_set(`msg`, `编辑失败：` + spec)
+        return 0
+    }
+    vp_set(`msg`, `已重建规则 ` + spec)
+    return 0
+}
+
+function vp_do_delete(id) :
+{
+    var any r = fwd.fwd_del_rule(id)
+    if (type_of(r) == `notfound`) {
+        vp_set(`msg`, `删除失败`)
+        return 0
+    }
+    vp_set(`msg`, `已删除规则 #` + to_string(id))
+    return 0
+}
+
+function vp_do_toggle_at(idx) :
+{
+    var any fr = vp_rule_at(idx)
+    if (type_of(fr) == `notfound`) {
+        vp_set(`msg`, `无规则可切换`)
+        return 0
+    }
+    var any r = fwd.fwd_toggle_rule(dict_get(fr, `id`))
+    if (type_of(r) == `notfound`) {
+        vp_set(`msg`, `切换失败`)
+        return 0
+    }
+    if (r == 1) {
+        vp_set(`msg`, `已启用 ` + to_string(dict_get(fr, `type`)))
+    } else {
+        vp_set(`msg`, `已停用 ` + to_string(dict_get(fr, `type`)))
+    }
+    return 0
+}
+
+// ==================== 键处理 ====================
+
+function vp_key_browse(kn) :
+{
+    var int cur = vp_get(`cursor`, 0)
+    if (kn == `up`) {
+        return vp_move_cursor(-1)
+    }
+    if (kn == `down`) {
+        return vp_move_cursor(1)
+    }
+    if (kn == `home`) {
+        vp_set(`cursor`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        var list rules = vp_rules()
+        if (list_size(rules) > 0) {
+            vp_set(`cursor`, list_size(rules) - 1)
+        }
+        return 0
+    }
+    if (kn == `pgup`) {
+        return vp_move_cursor(0 - vp_page_rows())
+    }
+    if (kn == `pgdn`) {
+        return vp_move_cursor(vp_page_rows())
+    }
+    if (kn == `a`) {
+        return vp_open_add()
+    }
+    if (kn == `r` || kn == `f5`) {
+        vp_set(`msg`, `已刷新`)
+        return 0
+    }
+    if (kn == `enter`) {
+        return vp_do_toggle_at(cur)
+    }
+    if (kn == `e`) {
+        return vp_open_edit_at(cur)
+    }
+    if (kn == `d` || kn == `delete`) {
+        return vp_open_delete_at(cur)
+    }
+    return 0
+}
+
+function vp_input_submit() :
+{
+    var string action = to_string(vp_get(`pending_action`, ``))
+    var string buf = str_trim(to_string(vp_get(`inputbuf`, ``)))
+    vp_set(`view`, `browse`)
+    vp_set(`inputbuf`, ``)
+    vp_set(`inputpos`, 0)
+    if (buf == ``) {
+        vp_set(`msg`, `空输入，已取消`)
+        return 0
+    }
+    if (action == `add`) {
+        var any pr = vp_parse_add(buf)
+        if (type_of(pr) == `notfound`) {
+            vp_set(`msg`, `格式错误，示例：-L 8080:localhost:80`)
+            return 0
+        }
+        return vp_do_add(to_string(dict_get(pr, `type`)), to_string(dict_get(pr, `spec`)))
+    }
+    if (action == `edit`) {
+        return vp_do_edit(vp_get(`pending_id`, -1), buf)
+    }
+    return 0
+}
+
+function vp_key_input(kn) :
+{
+    if (kn == `esc`) {
+        vp_set(`view`, `browse`)
+        vp_set(`msg`, `已取消输入`)
+        return 0
+    }
+    if (kn == `enter`) {
+        return vp_input_submit()
+    }
+    var string buf = to_string(vp_get(`inputbuf`, ``))
+    var int pos = vp_get(`inputpos`, 0)
+    var int blen = str_len(buf)
+    if (pos > blen) {
+        pos = blen
+    }
+    if (kn == `left`) {
+        if (pos > 0) {
+            pos = pos - 1
+        }
+        vp_set(`inputpos`, pos)
+        return 0
+    }
+    if (kn == `right`) {
+        if (pos < blen) {
+            pos = pos + 1
+        }
+        vp_set(`inputpos`, pos)
+        return 0
+    }
+    if (kn == `home`) {
+        vp_set(`inputpos`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        vp_set(`inputpos`, blen)
+        return 0
+    }
+    if (kn == `backspace`) {
+        if (pos > 0) {
+            buf = str_sub(buf, 0, pos - 1) + str_sub(buf, pos, blen - pos)
+            vp_set(`inputbuf`, buf)
+            vp_set(`inputpos`, pos - 1)
+        }
+        return 0
+    }
+    if (kn == `delete`) {
+        if (pos < blen) {
+            buf = str_sub(buf, 0, pos) + str_sub(buf, pos + 1, blen - pos - 1)
+            vp_set(`inputbuf`, buf)
+        }
+        return 0
+    }
+    if (vp_is_named_key(kn) == 0) {
+        buf = str_sub(buf, 0, pos) + kn + str_sub(buf, pos, blen - pos)
+        vp_set(`inputbuf`, buf)
+        vp_set(`inputpos`, pos + str_len(kn))
+        return 0
+    }
+    return 0
+}
+
+function vp_key_confirm(kn) :
+{
+    if (kn == `n` || kn == `esc`) {
+        vp_set(`view`, `browse`)
+        vp_set(`msg`, `已取消`)
+        return 0
+    }
+    if (kn == `y`) {
+        var string action = to_string(vp_get(`pending_action`, ``))
+        var int id = vp_get(`pending_id`, -1)
+        vp_set(`view`, `browse`)
+        if (action == `delete`) {
+            return vp_do_delete(id)
+        }
+        return 0
+    }
+    return 0
+}
+
+// ==================== 视图协议 ====================
 
 function render() :
 {
+    vp_ensure()
     var list lines = list_new()
-    list_push(lines, `ports tab`)
-    list_push(lines, ``)
-    list_push(lines, `  M5 待实现：-L/-R/-D 转发规则管理、连接数与累计流量统计。`)
-    list_push(lines, ``)
-    list_push(lines, `  当前里程碑（M3）仅提供切 tab 演示。`)
+    var int crows = tui.tui_content_rows()
+    var list rules = vp_rules()
+    var int total = list_size(rules)
+    var string view = to_string(vp_get(`view`, `browse`))
+
+    var string connmark = ``
+    if (conn.conn_is_connected() != 1) {
+        connmark = `  [未连接]`
+    }
+    list_push(lines, `转发规则（` + to_string(total) + ` 条）` + connmark)
+    list_push(lines, `  ` + vp_pad(`类型`, 5) + vp_pad(`本地/远端`, 20) + vp_pad(`目标`, 18) + vp_pad(`连接`, 6) + vp_pad(`累计流量`, 10) + `状态`)
+
+    var int bottom = 1
+    if (view == `input`) {
+        bottom = bottom + 2
+    }
+    if (view == `confirm`) {
+        bottom = bottom + 2
+    }
+    var int rows = crows - 2 - bottom
+    if (rows < 1) {
+        rows = 1
+    }
+
+    var int cur = vp_get(`cursor`, 0)
+    if (cur >= total) {
+        cur = 0
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    var int top = vp_window(cur, vp_get(`top`, 0), rows, total)
+    vp_set(`top`, top)
+    vp_set(`cursor`, cur)
+
+    if (total == 0) {
+        list_push(lines, `  （无规则）按 a 添加：-L 8080:localhost:80 / -D 1080 / -R 9000:localhost:9000`)
+        var int b = 1
+        while (b < rows) {
+            list_push(lines, ``)
+            b = b + 1
+        }
+    } else {
+        var int r = 0
+        while (r < rows) {
+            var int idx = top + r
+            if (idx < total) {
+                var dict fr = list_get(rules, idx)
+                var string marker = ` `
+                if (idx == cur) {
+                    marker = `▸`
+                }
+                list_push(lines, vp_rule_line(fr, marker))
+            } else {
+                list_push(lines, ``)
+            }
+            r = r + 1
+        }
+    }
+
+    if (view == `input`) {
+        list_push(lines, to_string(vp_get(`inputprompt`, ``)) + `：`)
+        var string buf = to_string(vp_get(`inputbuf`, ``))
+        var int pos = vp_get(`inputpos`, 0)
+        if (pos > str_len(buf)) {
+            pos = str_len(buf)
+        }
+        if (pos < 0) {
+            pos = 0
+        }
+        list_push(lines, `> ` + str_sub(buf, 0, pos) + `▉` + str_sub(buf, pos, str_len(buf) - pos))
+    }
+    if (view == `confirm`) {
+        list_push(lines, to_string(vp_get(`confirm_text`, ``)))
+        list_push(lines, `  [y] 确认    [n]/[esc] 取消`)
+    }
+    list_push(lines, ` ` + to_string(vp_get(`msg`, ``)))
     return lines
 }
 
 function on_key(keyname) :
 {
-    return 0
+    vp_ensure()
+    var string view = to_string(vp_get(`view`, `browse`))
+    if (view == `input`) {
+        return vp_key_input(keyname)
+    }
+    if (view == `confirm`) {
+        return vp_key_confirm(keyname)
+    }
+    return vp_key_browse(keyname)
 }
 
 function on_focus() :
 {
+    vp_ensure()
+    vp_set(`msg`, ``)
+    tui.tui_force_full()
     return 1
 }
 
@@ -28,6 +678,7 @@ function on_blur() :
     return 1
 }
 
+// 统计（连接数/流量）每帧由 render 拉 fwd 快照刷新，无需在此缓存；保留接口对齐视图协议。
 function on_event(ev) :
 {
     return 0

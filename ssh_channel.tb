@@ -39,6 +39,7 @@ var int CHAN_SEND_CAP      = 32768    // 单片发送上限
 
 var dict CHAN = dict_new()            // to_string(local_id) → channel dict
 var int NEXT_CHAN = 0
+var list CHAN_INBOUND_OPEN = list_new()  // 入站 CHANNEL_OPEN(90) 队列（-R forwarded-tcpip 等），fwd_poll 消费
 var dict __CHAN_NF_SRC = dict_new()   // notfound 哨兵来源
 
 function chan_nf() :
@@ -80,6 +81,34 @@ function chan_build_open_confirmation(remote_id, local_id, window, maxpkt) :
     w.wire_put_u32(buf, local_id)
     w.wire_put_u32(buf, window)
     w.wire_put_u32(buf, maxpkt)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_OPEN `direct-tcpip`(90)：通用头 + string dest_host, u32 dest_port, string orig_ip, u32 orig_port（RFC 4254 §7.2）
+function chan_build_open_direct_tcpip(local_id, window, maxpkt, dest_host, dest_port, orig_ip, orig_port) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_OPEN)
+    w.wire_put_string(buf, `direct-tcpip`)
+    w.wire_put_u32(buf, local_id)
+    w.wire_put_u32(buf, window)
+    w.wire_put_u32(buf, maxpkt)
+    w.wire_put_string(buf, dest_host)
+    w.wire_put_u32(buf, dest_port)
+    w.wire_put_string(buf, orig_ip)
+    w.wire_put_u32(buf, orig_port)
+    return list_to_stream(buf)
+}
+
+// CHANNEL_OPEN_FAILURE(92)：u32 recipient(对端号), u32 reason_code, string description, string language
+function chan_build_open_failure(remote_id, reason, desc) :
+{
+    var list buf = list_new()
+    list_push(buf, SSH_MSG_CHANNEL_OPEN_FAILURE)
+    w.wire_put_u32(buf, remote_id)
+    w.wire_put_u32(buf, reason)
+    w.wire_put_string(buf, desc)
+    w.wire_put_string(buf, ``)
     return list_to_stream(buf)
 }
 
@@ -283,6 +312,34 @@ function chan_mk_event(kind) :
 function chan_dispatch(payload) :
 {
     var int msg = list_get(payload, 0)
+    if (msg == SSH_MSG_CHANNEL_OPEN) {
+        // 入站 CHANNEL_OPEN：对端向我方开 channel（-R 的 forwarded-tcpip）。解析通用头
+        //   （type/sender_chan/window/maxpkt），type 专有剩余字节存 meta.open_payload（opaque），
+        //   本地 id 入 CHAN_INBOUND_OPEN 队列由 fwd_poll 决定 confirm/fail（本层不含转发语义）。
+        var list p1 = w.wire_take_string(payload, 1)
+        var string otype = stream_to_str(list_get(p1, 0))
+        var list p2 = w.wire_take_u32(payload, list_get(p1, 1))
+        var int sender = list_get(p2, 0)
+        var list p3 = w.wire_take_u32(payload, list_get(p2, 1))
+        var int iwin = list_get(p3, 0)
+        var list p4 = w.wire_take_u32(payload, list_get(p3, 1))
+        var int imaxpkt = list_get(p4, 0)
+        var int rest = list_get(p4, 1)
+        var int local = chan_alloc(otype)
+        var any lv = chan_get(local)
+        dict_set(lv, `remote`, sender)
+        dict_set(lv, `state`, `open_inbound`)
+        dict_set(lv, `win_out`, iwin)
+        dict_set(lv, `win_out_max`, imaxpkt)
+        var stream opayload = stream_slice(payload, rest, stream_size(payload) - rest)
+        dict_set(dict_get(lv, `meta`), `open_payload`, opayload)
+        var dict io = dict_new()
+        dict_set(io, `local_id`, local)
+        dict_set(io, `type`, otype)
+        dict_set(io, `payload`, opayload)
+        list_push(CHAN_INBOUND_OPEN, io)
+        return 0
+    }
     if (msg == SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
         var list r1 = w.wire_take_u32(payload, 1)
         var int local = list_get(r1, 0)
@@ -461,6 +518,65 @@ function chan_open_session(timeout_ms) :
         return chan_nf()
     }
     return local
+}
+
+// 异步开 direct-tcpip channel：发 OPEN 不等 CONFIRMATION（state=opening）→ local id | nf。
+//   转发每连接开 channel 用（阻塞等确认会卡主循环）；调用方后续轮询 chan_get(id).state==`open`。
+function chan_open_direct_tcpip_async(dest_host, dest_port, orig_ip, orig_port) :
+{
+    var int local = chan_alloc(`direct-tcpip`)
+    var stream op = chan_build_open_direct_tcpip(local, CHAN_WINDOW, CHAN_MAXPKT, dest_host, dest_port, orig_ip, orig_port)
+    var int rc = t.transport_send_packet(op)
+    if (rc < 0) {
+        return chan_nf()
+    }
+    return local
+}
+
+// 取出并清空入站 CHANNEL_OPEN 队列（fwd_poll 消费 -R forwarded-tcpip）→ list[{local_id, type, payload}]
+function chan_take_inbound_opens() :
+{
+    var list out = CHAN_INBOUND_OPEN
+    CHAN_INBOUND_OPEN = list_new()
+    return out
+}
+
+// 确认入站 channel（发 OPEN_CONFIRMATION，置 state=open）→ local id | nf
+function chan_open_confirm(local_id) :
+{
+    var any chv = chan_get(local_id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    var int remote = dict_get(chv, `remote`)
+    var int rc = -1
+    try {
+        rc = t.transport_send_packet(chan_build_open_confirmation(remote, local_id, CHAN_WINDOW, CHAN_MAXPKT))
+    } catch (e) {
+        return chan_nf()
+    }
+    if (rc < 0) {
+        return chan_nf()
+    }
+    dict_set(chv, `state`, `open`)
+    return local_id
+}
+
+// 拒绝入站 channel（发 OPEN_FAILURE，置 state=closed）→ 0
+function chan_open_fail(local_id, reason, desc) :
+{
+    var any chv = chan_get(local_id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var int remote = dict_get(chv, `remote`)
+    try {
+        t.transport_send_packet(chan_build_open_failure(remote, reason, desc))
+    } catch (e) {
+        // 传输已死也不影响本地清理
+    }
+    dict_set(chv, `state`, `closed`)
+    return 0
 }
 
 // 发一个 want_reply=TRUE 的 channel 请求并等 SUCCESS(99) → 0 | nf

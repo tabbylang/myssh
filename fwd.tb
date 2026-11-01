@@ -1,0 +1,1645 @@
+// fwd.tb — L2 端口转发引擎（-L direct-tcpip / -R tcpip-forward / -D SOCKS5）
+//
+// 设计依据 docs/01 §14、docs/02 §6.4。依赖 ssh_wire（wire 编码）、ssh_channel（channel 收发/
+// 入站 OPEN 队列）、ssh_transport、ssh_conn（全局请求 tcpip-forward）、tasks（转发行注册/流量累计）。
+//
+// **线程模型（记录在案偏离 docs §14.4）**：main-thread-only。§14.4 原设计为常驻 emit `fwd_loop`
+// 用 io_wait 聚合等待，但 emit 的 chan_send_data（读 win_out → 发送释放 GIL → 写 win_out）会与
+// 主线程 WINDOW_ADJUST 派发竞态，破坏 ssh_channel 头声明的「CHAN 仅由应用线程访问、无互斥」不变量
+// （丢失更新）。故改为主线程内联：fwd_poll() 在 main.tick_timers 内每帧调用，io_wait(WATCH,0)
+// 非阻塞探测本地 socket 就绪子集。所有 channel 与本地 socket 操作都在主线程，零跨线程竞态。
+// 转发延迟受主循环 ~20ms 节拍约束（curl/浏览器无感）。
+//
+// v1 已知限制：channel→local 的 tcp_send_bytes 阻塞（本地读者卡住会阻塞主循环）；转发规则上限 64
+// （docs/05 §2）；IPv4/域名 only（SOCKS5 ATYP 04 IPv6 回 08 unsupported）。
+//
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块跨行、无 [] 下标、
+// 注释仅 //、notfound 经 type_of 判定、无三元）。
+
+use ssh_wire as w
+use ssh_channel as ch
+use ssh_transport as t
+use ssh_conn as conn
+use tasks
+
+// ==================== 常量 ====================
+
+const int FWD_MAX_RULES = 64          // 转发规则上限（docs/05 §2）
+const int FWD_SEND_CAP = 32768        // local→channel 单片上限（对齐 CHAN_SEND_CAP）
+const int FWD_CONNECT_TIMEOUT = 10000 // -R 客户端本地连接 / 建连期限（防黑洞地址卡死）
+
+// SOCKS5 应答码（RFC 1928 §6）
+const int SOCKS5_SUCCEEDED          = 0
+const int SOCKS5_GENERAL_FAILURE    = 1
+const int SOCKS5_CONN_NOT_ALLOWED   = 2
+const int SOCKS5_NET_UNREACHABLE    = 3
+const int SOCKS5_HOST_UNREACHABLE   = 4
+const int SOCKS5_CONN_REFUSED       = 5
+const int SOCKS5_CMD_NOT_SUPPORTED  = 7
+const int SOCKS5_ATYP_NOT_SUPPORTED = 8
+
+// CHANNEL_OPEN_FAILURE reason codes（RFC 4254 §5.1，-R 入站拒绝用）
+const int OPEN_REASON_CONNECT_FAILED   = 2
+const int OPEN_REASON_UNKNOWN_CHANNEL  = 3
+const int OPEN_REASON_ADMIN_PROHIBITED = 1
+
+// ==================== 模块状态 ====================
+
+var dict FWD = dict_new()        // to_string(rule_id) → rule dict
+var int NEXT_RULE = 1
+var dict BRIDGE = dict_new()     // to_string(bridge_id) → bridge dict
+var int NEXT_BRIDGE = 1
+var list WATCH = list_new()      // io_wait 监视的本地 socket id（监听 + 已连接）
+var int FWD_RUNNING = 0          // 是否有活动规则/连接（fwd_poll 快速返回判据）
+
+// -R 全局请求关联（v1 同时只挂一个 want_reply 请求，docs/01 §11.2 发出序匹配的简化）
+var int FWD_GREQ_RULE = -1       // 等待 tcpip-forward 回复的 rule_id（-1 无）
+var string FWD_GREQ_KIND = ``    // 最近发出的 want_reply 请求类型（tcpip-forward / cancel-tcpip-forward / 空）
+
+var dict __FWD_NF_SRC = dict_new()
+
+function fwd_nf() :
+{
+    return dict_get(__FWD_NF_SRC, `__fwd_missing__`)
+}
+
+// ---- FWD_MOCK 层（离线单测；正常运行 FWD_MOCK==0）----
+// 本地 socket 侧：MOCK_SOCK 假 socket 表（测试注入收包、捕获发包、模拟 accept/connect）。
+// channel 侧：走真实 chan_*（状态/rxq），但发送经 fwd_chan_* wrapper 捕获——离线 transport_send_packet
+// 会抛（CONN 未初始化），故 mock 分支不发真实包，仅捕获 + 模拟窗口消耗。对齐 test_sftp 的 mock 风格。
+var int FWD_MOCK = 0
+var dict MOCK_SOCK = dict_new()       // to_string(sock_id) → mock socket dict
+var int MOCK_NEXT_SOCK = 900000       // mock socket id 起点（远离真实 id 空间）
+var int FWD_MOCK_LISTEN_FAIL = 0      // 1 → fwd_net_listen 返回 -1（模拟端口占用）
+var int FWD_MOCK_CONNECT_FAIL = 0     // 1 → fwd_net_connect 返回 -1（模拟本地目标不可达）
+var list FWD_MOCK_CHAN_OPEN = list_new()    // 捕获的 direct-tcpip OPEN payload（stream）
+var dict FWD_MOCK_CHAN_SENT = dict_new()    // to_string(chan) → list[stream]（发往 channel 的数据）
+var list FWD_MOCK_CHAN_CONFIRM = list_new() // 确认的入站 chan local_id
+var list FWD_MOCK_CHAN_FAIL = list_new()    // {chan, reason} 拒绝记录
+var list FWD_MOCK_CHAN_CLOSE = list_new()   // 关闭的 chan local_id
+var list FWD_MOCK_GREQ = list_new()         // 捕获的全局请求 {kind, payload}
+
+// ==================== 纯函数：spec 解析（OpenSSH 语法）====================
+
+// fwd_is_digits(s) → 1 全为 ASCII 数字且非空，否则 0（str_to_int 读到非数字即停，故须先严格校验）
+function fwd_is_digits(s) :
+{
+    var string txt = to_string(s)
+    if (str_byte_len(txt) == 0) {
+        return 0
+    }
+    var stream bs = str_to_stream(txt)
+    var int n = stream_size(bs)
+    var int i = 0
+    while (i < n) {
+        var int b = list_get(bs, i)
+        if (b < 48 || b > 57) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// fwd_parse_spec(ftype, spec) → dict {bind, port, host, hostport} | nf
+//   OpenSSH 语法：-L/-R [bind:]port:host:hostport（3 或 4 段）；-D [bind:]port（1 或 2 段）。
+//   bind 缺省 127.0.0.1；端口须纯数字，范围：-L/-D port ∈ [1,65535]、-R port ∈ [0,65535]
+//   （0=请求服务端分配）、hostport ∈ [1,65535]；host 非空。v1 不处理含冒号的 IPv6 字面量。
+function fwd_parse_spec(ftype, spec) :
+{
+    var string ft = to_string(ftype)
+    var list parts = str_split(to_string(spec), `:`)
+    var int n = list_size(parts)
+    var dict out = dict_new()
+    if (ft == `D`) {
+        var string bind = `127.0.0.1`
+        var string portstr = ``
+        if (n == 1) {
+            portstr = to_string(list_get(parts, 0))
+        } else {
+            if (n == 2) {
+                bind = to_string(list_get(parts, 0))
+                portstr = to_string(list_get(parts, 1))
+            } else {
+                return fwd_nf()
+            }
+        }
+        if (fwd_is_digits(portstr) == 0) {
+            return fwd_nf()
+        }
+        var int port = str_to_int(portstr)
+        if (port < 1 || port > 65535) {
+            return fwd_nf()
+        }
+        if (bind == ``) {
+            bind = `127.0.0.1`
+        }
+        dict_set(out, `bind`, bind)
+        dict_set(out, `port`, port)
+        dict_set(out, `host`, ``)
+        dict_set(out, `hostport`, 0)
+        return out
+    }
+    if (ft == `L` || ft == `R`) {
+        var string bind2 = `127.0.0.1`
+        var string portstr2 = ``
+        var string host = ``
+        var string hpstr = ``
+        if (n == 3) {
+            portstr2 = to_string(list_get(parts, 0))
+            host = to_string(list_get(parts, 1))
+            hpstr = to_string(list_get(parts, 2))
+        } else {
+            if (n == 4) {
+                bind2 = to_string(list_get(parts, 0))
+                portstr2 = to_string(list_get(parts, 1))
+                host = to_string(list_get(parts, 2))
+                hpstr = to_string(list_get(parts, 3))
+            } else {
+                return fwd_nf()
+            }
+        }
+        if (fwd_is_digits(portstr2) == 0 || fwd_is_digits(hpstr) == 0) {
+            return fwd_nf()
+        }
+        var int port2 = str_to_int(portstr2)
+        var int hostport = str_to_int(hpstr)
+        if (ft == `L` && (port2 < 1 || port2 > 65535)) {
+            return fwd_nf()
+        }
+        if (ft == `R` && (port2 < 0 || port2 > 65535)) {
+            return fwd_nf()
+        }
+        if (hostport < 1 || hostport > 65535) {
+            return fwd_nf()
+        }
+        if (host == ``) {
+            return fwd_nf()
+        }
+        if (bind2 == ``) {
+            bind2 = `127.0.0.1`
+        }
+        dict_set(out, `bind`, bind2)
+        dict_set(out, `port`, port2)
+        dict_set(out, `host`, host)
+        dict_set(out, `hostport`, hostport)
+        return out
+    }
+    return fwd_nf()
+}
+
+// ==================== 纯函数：SOCKS5 报文解析（docs/01 §14.3）====================
+
+// fwd_socks5_greeting(stream) → dict {ok, consumed} | nf(need_more)
+//   解析 `05 NMETHODS METHODS…`；ok=1 表示含 00（NO AUTH），可回 `05 00`；ok=0 无可用方法或版本错。
+//   字节不足 → nf（继续缓冲）。
+function fwd_socks5_greeting(s) :
+{
+    var int n = stream_size(s)
+    if (n < 2) {
+        return fwd_nf()
+    }
+    var dict out = dict_new()
+    if (list_get(s, 0) != 5) {
+        dict_set(out, `ok`, 0)
+        dict_set(out, `consumed`, n)
+        return out
+    }
+    var int nmethods = list_get(s, 1)
+    if (n < 2 + nmethods) {
+        return fwd_nf()
+    }
+    var int has_noauth = 0
+    var int i = 0
+    while (i < nmethods) {
+        if (list_get(s, 2 + i) == 0) {
+            has_noauth = 1
+        }
+        i = i + 1
+    }
+    dict_set(out, `ok`, has_noauth)
+    dict_set(out, `consumed`, 2 + nmethods)
+    return out
+}
+
+// fwd_socks5_method_reply() → stream `05 00`（选定 NO AUTHENTICATION REQUIRED）
+function fwd_socks5_method_reply() :
+{
+    var list buf = list_new()
+    list_push(buf, 5)
+    list_push(buf, 0)
+    return list_to_stream(buf)
+}
+
+// fwd_socks5_request(stream) → dict {ok, cmd, atyp, host?, port?, reply_code?, consumed} | nf(need_more)
+//   解析 `05 CMD RSV(00) ATYP DST.ADDR DST.PORT`；CMD=01(CONNECT) 才支持（否则 reply_code=07）；
+//   ATYP 01 IPv4(4B)/03 域名(1B len+nB) 解析出 host/port；04 IPv6 → reply_code=08 unsupported。
+//   ok=1 → host/port 有效可开 channel；ok=0 → 回 reply_code 后关闭。字节不足 → nf。
+function fwd_socks5_request(s) :
+{
+    var int n = stream_size(s)
+    if (n < 2) {
+        return fwd_nf()
+    }
+    var dict out = dict_new()
+    var int ver = list_get(s, 0)
+    var int cmd = list_get(s, 1)
+    dict_set(out, `cmd`, cmd)
+    if (ver != 5) {
+        dict_set(out, `ok`, 0)
+        dict_set(out, `reply_code`, SOCKS5_GENERAL_FAILURE)
+        dict_set(out, `consumed`, n)
+        return out
+    }
+    if (cmd != 1) {
+        dict_set(out, `ok`, 0)
+        dict_set(out, `reply_code`, SOCKS5_CMD_NOT_SUPPORTED)
+        dict_set(out, `consumed`, n)
+        return out
+    }
+    if (n < 4) {
+        return fwd_nf()
+    }
+    var int atyp = list_get(s, 3)
+    dict_set(out, `atyp`, atyp)
+    if (atyp == 1) {
+        if (n < 10) {
+            return fwd_nf()
+        }
+        var string h = to_string(list_get(s, 4)) + `.` + to_string(list_get(s, 5)) + `.` + to_string(list_get(s, 6)) + `.` + to_string(list_get(s, 7))
+        var int p = list_get(s, 8) * 256 + list_get(s, 9)
+        dict_set(out, `ok`, 1)
+        dict_set(out, `host`, h)
+        dict_set(out, `port`, p)
+        dict_set(out, `consumed`, 10)
+        return out
+    }
+    if (atyp == 3) {
+        var int dl = list_get(s, 4)
+        if (n < 7 + dl) {
+            return fwd_nf()
+        }
+        var string dom = stream_to_str(stream_slice(s, 5, dl))
+        var int dp = list_get(s, 5 + dl) * 256 + list_get(s, 6 + dl)
+        dict_set(out, `ok`, 1)
+        dict_set(out, `host`, dom)
+        dict_set(out, `port`, dp)
+        dict_set(out, `consumed`, 7 + dl)
+        return out
+    }
+    // ATYP 04（IPv6）或未知 → 地址类型不支持
+    dict_set(out, `ok`, 0)
+    dict_set(out, `reply_code`, SOCKS5_ATYP_NOT_SUPPORTED)
+    dict_set(out, `consumed`, n)
+    return out
+}
+
+// fwd_socks5_reply(code) → stream `05 code 00 01 00000000 0000`（BND.ADDR/PORT 占位，RFC 1928 §6）
+function fwd_socks5_reply(code) :
+{
+    var list buf = list_new()
+    list_push(buf, 5)
+    list_push(buf, code)
+    list_push(buf, 0)
+    list_push(buf, 1)
+    list_push(buf, 0)
+    list_push(buf, 0)
+    list_push(buf, 0)
+    list_push(buf, 0)
+    list_push(buf, 0)
+    list_push(buf, 0)
+    return list_to_stream(buf)
+}
+
+// ==================== 纯函数：显示辅助（docs/02 §6.4）====================
+
+// fwd_one_decimal(value, unit)：整数运算得一位小数（避免 real 格式问题，同 tasks 口径）
+function fwd_one_decimal(value, unit) :
+{
+    var int scaled = value * 10 / unit
+    var int whole = scaled / 10
+    var int frac = scaled % 10
+    return to_string(whole) + `.` + to_string(frac)
+}
+
+// fwd_format_traffic(bytes) → 1024 进制一位小数字符串（"0 B"/"1.5 KB"/"214.0 MB"/"1.2 GB"）
+function fwd_format_traffic(bytes) :
+{
+    var int b = bytes
+    if (b < 0) {
+        b = 0
+    }
+    if (b < 1024) {
+        return to_string(b) + ` B`
+    }
+    if (b < 1048576) {
+        return fwd_one_decimal(b, 1024) + ` KB`
+    }
+    if (b < 1073741824) {
+        return fwd_one_decimal(b, 1048576) + ` MB`
+    }
+    return fwd_one_decimal(b, 1073741824) + ` GB`
+}
+
+// fwd_format_rule(rule) → 显示 dict {id, type, local, target, conns, traffic, enabled}（纯函数，可单测）
+//   rule: {id, kind(L/R/D), bind, port, host, hostport, conns, bytes_up, bytes_down, enabled, remote_port?}
+function fwd_format_rule(rule) :
+{
+    var dict out = dict_new()
+    var string kind = to_string(dict_get(rule, `kind`))
+    var string bind = to_string(dict_get(rule, `bind`))
+    var int port = dict_get(rule, `port`)
+    // -R 且服务端已分配端口（port=0 请求）→ 显示实际端口
+    var any rp = dict_get(rule, `remote_port`)
+    if (kind == `R` && type_of(rp) != `notfound` && rp > 0) {
+        port = rp
+    }
+    dict_set(out, `id`, dict_get(rule, `id`))
+    dict_set(out, `enabled`, dict_get(rule, `enabled`))
+    dict_set(out, `conns`, dict_get(rule, `conns`))
+    var int up = dict_get(rule, `bytes_up`)
+    var int down = dict_get(rule, `bytes_down`)
+    dict_set(out, `traffic`, fwd_format_traffic(up + down))
+    var string tgt = to_string(dict_get(rule, `host`)) + `:` + to_string(dict_get(rule, `hostport`))
+    if (kind == `L`) {
+        dict_set(out, `type`, `-L`)
+        dict_set(out, `local`, bind + `:` + to_string(port))
+        dict_set(out, `target`, tgt)
+    }
+    if (kind == `D`) {
+        dict_set(out, `type`, `-D`)
+        dict_set(out, `local`, bind + `:` + to_string(port))
+        dict_set(out, `target`, `SOCKS5`)
+    }
+    if (kind == `R`) {
+        dict_set(out, `type`, `-R`)
+        dict_set(out, `local`, `远端 ` + bind + `:` + to_string(port))
+        dict_set(out, `target`, tgt)
+    }
+    return out
+}
+
+// ==================== FWD_MOCK 层：本地 socket wrapper ====================
+// 正常运行（FWD_MOCK==0）直落 tcp_*/io_wait；mock 模式查 MOCK_SOCK 假表。
+// 真实签名：tcp_listen(port[,host])、tcp_accept(srv[,timeout])、tcp_connect(host,port[,timeout])、
+//           tcp_recv_bytes(id[,timeout])→stream/notfound、tcp_send_bytes(id,bytes)→int、io_wait(watch,timeout)。
+
+// mock：新建一个已连接假 socket 条目 → id
+function fwd_mock_new_conn(host, port) :
+{
+    var int id = MOCK_NEXT_SOCK
+    MOCK_NEXT_SOCK = MOCK_NEXT_SOCK + 1
+    var dict s = dict_new()
+    dict_set(s, `kind`, `conn`)
+    dict_set(s, `host`, to_string(host))
+    dict_set(s, `port`, port)
+    dict_set(s, `inbox`, stream_new())
+    dict_set(s, `sent`, list_new())
+    dict_set(s, `accept_q`, list_new())
+    dict_set(s, `closed`, 0)
+    dict_set(s, `eof`, 0)
+    dict_set(MOCK_SOCK, to_string(id), s)
+    return id
+}
+
+function fwd_net_listen(host, port) :
+{
+    if (FWD_MOCK == 1) {
+        if (FWD_MOCK_LISTEN_FAIL == 1) {
+            return -1
+        }
+        var int id = MOCK_NEXT_SOCK
+        MOCK_NEXT_SOCK = MOCK_NEXT_SOCK + 1
+        var dict s = dict_new()
+        dict_set(s, `kind`, `listen`)
+        dict_set(s, `host`, to_string(host))
+        dict_set(s, `port`, port)
+        dict_set(s, `inbox`, stream_new())
+        dict_set(s, `sent`, list_new())
+        dict_set(s, `accept_q`, list_new())
+        dict_set(s, `closed`, 0)
+        dict_set(s, `eof`, 0)
+        dict_set(MOCK_SOCK, to_string(id), s)
+        return id
+    }
+    return tcp_listen(port, host)
+}
+
+function fwd_net_accept(srv, timeout_ms) :
+{
+    if (FWD_MOCK == 1) {
+        var any sv = dict_get(MOCK_SOCK, to_string(srv))
+        if (type_of(sv) == `notfound`) {
+            return -1
+        }
+        var list q = dict_get(sv, `accept_q`)
+        if (list_size(q) == 0) {
+            return -1
+        }
+        var int cid = list_get(q, 0)
+        dict_set(sv, `accept_q`, list_slice(q, 1, list_size(q) - 1))
+        return cid
+    }
+    return tcp_accept(srv, timeout_ms)
+}
+
+function fwd_net_connect(host, port, timeout_ms) :
+{
+    if (FWD_MOCK == 1) {
+        if (FWD_MOCK_CONNECT_FAIL == 1) {
+            return -1
+        }
+        return fwd_mock_new_conn(host, port)
+    }
+    return tcp_connect(host, port, timeout_ms)
+}
+
+// → stream（数据/超时空 stream）| notfound（对端断开/无效 id）
+function fwd_net_recv(id, timeout_ms) :
+{
+    if (FWD_MOCK == 1) {
+        var any sv = dict_get(MOCK_SOCK, to_string(id))
+        if (type_of(sv) == `notfound`) {
+            return fwd_nf()
+        }
+        if (dict_get(sv, `closed`) == 1) {
+            return fwd_nf()
+        }
+        var stream inbox = dict_get(sv, `inbox`)
+        if (stream_size(inbox) > 0) {
+            dict_set(sv, `inbox`, stream_new())
+            return inbox
+        }
+        if (dict_get(sv, `eof`) == 1) {
+            return fwd_nf()
+        }
+        return stream_new()
+    }
+    return tcp_recv_bytes(id, timeout_ms)
+}
+
+function fwd_net_send(id, data) :
+{
+    if (FWD_MOCK == 1) {
+        var any sv = dict_get(MOCK_SOCK, to_string(id))
+        if (type_of(sv) == `notfound`) {
+            return -1
+        }
+        if (dict_get(sv, `closed`) == 1) {
+            return -1
+        }
+        var any ds = data
+        if (type_of(data) == `string`) {
+            ds = str_to_stream(data)
+        }
+        if (type_of(data) == `list`) {
+            ds = list_to_stream(data)
+        }
+        list_push(dict_get(sv, `sent`), ds)
+        return stream_size(ds)
+    }
+    return tcp_send_bytes(id, data)
+}
+
+// io_wait 就绪子集：mock 按假 socket 状态自动派生（listen 有 accept_q / conn 有 inbox 或 eof/closed）
+function fwd_net_wait(watch, timeout_ms) :
+{
+    if (FWD_MOCK == 1) {
+        var list ready = list_new()
+        var int i = 0
+        while (i < list_size(watch)) {
+            var int sid = list_get(watch, i)
+            var any sv = dict_get(MOCK_SOCK, to_string(sid))
+            if (type_of(sv) == `notfound`) {
+                list_push(ready, sid)   // 失效 id → 就绪（随后 recv 返回 notfound），对齐真实 io_wait
+            } else {
+                var int rdy = 0
+                if (to_string(dict_get(sv, `kind`)) == `listen`) {
+                    if (list_size(dict_get(sv, `accept_q`)) > 0) {
+                        rdy = 1
+                    }
+                } else {
+                    if (stream_size(dict_get(sv, `inbox`)) > 0) {
+                        rdy = 1
+                    }
+                    if (dict_get(sv, `eof`) == 1) {
+                        rdy = 1
+                    }
+                    if (dict_get(sv, `closed`) == 1) {
+                        rdy = 1
+                    }
+                }
+                if (rdy == 1) {
+                    list_push(ready, sid)
+                }
+            }
+            i = i + 1
+        }
+        return ready
+    }
+    return io_wait(watch, timeout_ms)
+}
+
+function fwd_net_close(id) :
+{
+    if (FWD_MOCK == 1) {
+        var any sv = dict_get(MOCK_SOCK, to_string(id))
+        if (type_of(sv) != `notfound`) {
+            dict_set(sv, `closed`, 1)
+            dict_set(sv, `eof`, 1)
+        }
+        return 1
+    }
+    return tcp_close_with_linger(id)
+}
+
+// ==================== FWD_MOCK 层：channel / 全局请求 wrapper ====================
+// 真实 chan_* 发送路径离线会抛（transport_send_packet 读未初始化 CONN.seq_out）；mock 分支不发真实包。
+
+// 异步开 direct-tcpip channel：mock alloc + 捕获 OPEN（state=opening，待测试注入 CONFIRMATION）
+function fwd_chan_open_async(dest_host, dest_port, orig_ip, orig_port) :
+{
+    if (FWD_MOCK == 1) {
+        var int local = ch.chan_alloc(`direct-tcpip`)
+        var stream op = ch.chan_build_open_direct_tcpip(local, ch.CHAN_WINDOW, ch.CHAN_MAXPKT, dest_host, dest_port, orig_ip, orig_port)
+        list_push(FWD_MOCK_CHAN_OPEN, op)
+        return local
+    }
+    return ch.chan_open_direct_tcpip_async(dest_host, dest_port, orig_ip, orig_port)
+}
+
+// 发一片数据到 channel（fwd 已预切片 ≤ win_out）→ 已发字节 | nf；mock 捕获 + 模拟窗口消耗
+function fwd_chan_send(chan, slice) :
+{
+    if (FWD_MOCK == 1) {
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) == `notfound`) {
+            return fwd_nf()
+        }
+        var int sz = stream_size(slice)
+        var any bucket = dict_get(FWD_MOCK_CHAN_SENT, to_string(chan))
+        if (type_of(bucket) == `notfound`) {
+            bucket = list_new()
+            dict_set(FWD_MOCK_CHAN_SENT, to_string(chan), bucket)
+        }
+        list_push(bucket, slice)
+        dict_set(chv, `win_out`, dict_get(chv, `win_out`) - sz)
+        return sz
+    }
+    return ch.chan_send_data(chan, slice)
+}
+
+// 消费回报（累计到阈值回补 win_in）；mock 复算累计但不发 WINDOW_ADJUST
+function fwd_chan_consumed(chan, n) :
+{
+    if (FWD_MOCK == 1) {
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) == `notfound`) {
+            return 0
+        }
+        var int acc = dict_get(chv, `consumed_acc`) + n
+        if (acc >= ch.CHAN_ADJUST_THRESH) {
+            dict_set(chv, `win_in`, dict_get(chv, `win_in`) + acc)
+            acc = 0
+        }
+        dict_set(chv, `consumed_acc`, acc)
+        return 0
+    }
+    return ch.chan_consumed(chan, n)
+}
+
+// 确认入站 channel（-R forwarded-tcpip）→ local id | nf
+function fwd_chan_confirm(chan) :
+{
+    if (FWD_MOCK == 1) {
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) == `notfound`) {
+            return fwd_nf()
+        }
+        list_push(FWD_MOCK_CHAN_CONFIRM, chan)
+        dict_set(chv, `state`, `open`)
+        return chan
+    }
+    return ch.chan_open_confirm(chan)
+}
+
+// 拒绝入站 channel → 0
+function fwd_chan_fail(chan, reason, desc) :
+{
+    if (FWD_MOCK == 1) {
+        var dict rec = dict_new()
+        dict_set(rec, `chan`, chan)
+        dict_set(rec, `reason`, reason)
+        list_push(FWD_MOCK_CHAN_FAIL, rec)
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) != `notfound`) {
+            dict_set(chv, `state`, `closed`)
+        }
+        return 0
+    }
+    return ch.chan_open_fail(chan, reason, desc)
+}
+
+// 关闭 channel（teardown）→ 0
+function fwd_chan_close(chan) :
+{
+    if (FWD_MOCK == 1) {
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) != `notfound`) {
+            dict_set(chv, `state`, `closed`)
+        }
+        list_push(FWD_MOCK_CHAN_CLOSE, chan)
+        return 0
+    }
+    return ch.chan_close(chan)
+}
+
+// 发全局请求（-R tcpip-forward / cancel-tcpip-forward）→ >=0 成功 | <0 失败
+function fwd_send_global_request(kind, payload) :
+{
+    if (FWD_MOCK == 1) {
+        var dict rec = dict_new()
+        dict_set(rec, `kind`, to_string(kind))
+        dict_set(rec, `payload`, payload)
+        list_push(FWD_MOCK_GREQ, rec)
+        return 0
+    }
+    return conn.conn_send_global_request(kind, payload)
+}
+
+// ==================== FWD_MOCK 层：测试注入 / 捕获辅助 ====================
+
+function fwd_mock_reset() :
+{
+    MOCK_SOCK = dict_new()
+    MOCK_NEXT_SOCK = 900000
+    FWD_MOCK_LISTEN_FAIL = 0
+    FWD_MOCK_CONNECT_FAIL = 0
+    FWD_MOCK_CHAN_OPEN = list_new()
+    FWD_MOCK_CHAN_SENT = dict_new()
+    FWD_MOCK_CHAN_CONFIRM = list_new()
+    FWD_MOCK_CHAN_FAIL = list_new()
+    FWD_MOCK_CHAN_CLOSE = list_new()
+    FWD_MOCK_GREQ = list_new()
+    return 0
+}
+
+function fwd_mock_enable() :
+{
+    FWD_MOCK = 1
+    fwd_mock_reset()
+    return 0
+}
+
+function fwd_mock_disable() :
+{
+    FWD_MOCK = 0
+    return 0
+}
+
+// 设置端口占用模拟（1 → fwd_net_listen 返回 -1）
+function fwd_mock_listen_fail(n) :
+{
+    FWD_MOCK_LISTEN_FAIL = n
+    return 0
+}
+
+// 设置本地目标不可达模拟（1 → fwd_net_connect 返回 -1）
+function fwd_mock_connect_fail(n) :
+{
+    FWD_MOCK_CONNECT_FAIL = n
+    return 0
+}
+
+// 在监听假 socket 上排入 n 条待接受连接 → list[conn_id]（测试随后 inject_recv）
+function fwd_mock_queue_accept(srv_id, n) :
+{
+    var list ids = list_new()
+    var any sv = dict_get(MOCK_SOCK, to_string(srv_id))
+    if (type_of(sv) == `notfound`) {
+        return ids
+    }
+    var int i = 0
+    while (i < n) {
+        var int cid = fwd_mock_new_conn(`127.0.0.1`, 0)
+        list_push(dict_get(sv, `accept_q`), cid)
+        list_push(ids, cid)
+        i = i + 1
+    }
+    return ids
+}
+
+// 向假 socket 的 inbox 注入待收数据（string/stream/list）
+function fwd_mock_inject_recv(sock_id, data) :
+{
+    var any sv = dict_get(MOCK_SOCK, to_string(sock_id))
+    if (type_of(sv) == `notfound`) {
+        return 0
+    }
+    var any ds = data
+    if (type_of(data) == `string`) {
+        ds = str_to_stream(data)
+    }
+    if (type_of(data) == `list`) {
+        ds = list_to_stream(data)
+    }
+    dict_set(sv, `inbox`, stream_concat(dict_get(sv, `inbox`), ds))
+    return 0
+}
+
+// 标记假 socket 对端断开（recv 返回 notfound）
+function fwd_mock_inject_eof(sock_id) :
+{
+    var any sv = dict_get(MOCK_SOCK, to_string(sock_id))
+    if (type_of(sv) == `notfound`) {
+        return 0
+    }
+    dict_set(sv, `eof`, 1)
+    return 0
+}
+
+// 取出并清空某本地假 socket 已捕获的发送数据 → stream
+function fwd_mock_take_sent(sock_id) :
+{
+    var any sv = dict_get(MOCK_SOCK, to_string(sock_id))
+    if (type_of(sv) == `notfound`) {
+        return stream_new()
+    }
+    var list sent = dict_get(sv, `sent`)
+    var stream out = stream_new()
+    var int i = 0
+    while (i < list_size(sent)) {
+        out = stream_concat(out, list_get(sent, i))
+        i = i + 1
+    }
+    dict_set(sv, `sent`, list_new())
+    return out
+}
+
+// 取出并清空某 channel 已捕获的发送数据 → stream
+function fwd_mock_chan_take_sent(chan) :
+{
+    var any lv = dict_get(FWD_MOCK_CHAN_SENT, to_string(chan))
+    if (type_of(lv) == `notfound`) {
+        return stream_new()
+    }
+    var stream out = stream_new()
+    var int i = 0
+    while (i < list_size(lv)) {
+        out = stream_concat(out, list_get(lv, i))
+        i = i + 1
+    }
+    dict_set(FWD_MOCK_CHAN_SENT, to_string(chan), list_new())
+    return out
+}
+
+// 假 socket 是否已关闭 → 0/1
+function fwd_mock_sock_closed(sock_id) :
+{
+    var any sv = dict_get(MOCK_SOCK, to_string(sock_id))
+    if (type_of(sv) == `notfound`) {
+        return 1
+    }
+    return dict_get(sv, `closed`)
+}
+
+// ==================== 规则生命周期（-L/-D 监听；-R 见阶段6）====================
+
+function fwd_rule_get(id) :
+{
+    return dict_get(FWD, to_string(id))
+}
+
+// WATCH 增删（本地 socket id 列表，io_wait 监视）
+function fwd_watch_add(sock) :
+{
+    var int i = 0
+    while (i < list_size(WATCH)) {
+        if (list_get(WATCH, i) == sock) {
+            return 0
+        }
+        i = i + 1
+    }
+    list_push(WATCH, sock)
+    return 0
+}
+
+function fwd_watch_remove(sock) :
+{
+    var list nw = list_new()
+    var int i = 0
+    while (i < list_size(WATCH)) {
+        if (list_get(WATCH, i) != sock) {
+            list_push(nw, list_get(WATCH, i))
+        }
+        i = i + 1
+    }
+    WATCH = nw
+    return 0
+}
+
+// tasks 行标题（docs/02 §6.3）
+function fwd_rule_title(rule) :
+{
+    var string kind = to_string(dict_get(rule, `kind`))
+    var string local = to_string(dict_get(rule, `bind`)) + `:` + to_string(dict_get(rule, `port`))
+    var string tgt = to_string(dict_get(rule, `host`)) + `:` + to_string(dict_get(rule, `hostport`))
+    if (kind == `D`) {
+        return `-D ` + local + ` SOCKS5`
+    }
+    if (kind == `R`) {
+        return `-R ` + local + ` -> ` + tgt
+    }
+    return `-L ` + local + ` -> ` + tgt
+}
+
+// fwd_build_forward_payload(bind_addr, port) → stream（tcpip-forward / cancel-tcpip-forward 专有字段：
+//   string bind_addr + u32 port，RFC 4254 §7.1/§7.2；追加在 GLOBAL_REQUEST 的 want_reply 之后）
+function fwd_build_forward_payload(bind_addr, port) :
+{
+    var list buf = list_new()
+    w.wire_put_string(buf, to_string(bind_addr))
+    w.wire_put_u32(buf, port)
+    return list_to_stream(buf)
+}
+
+// fwd_send_cancel(bind, remote_port, req_port)：发 cancel-tcpip-forward（端口取 remote_port，回退 req_port）
+function fwd_send_cancel(bind, remote_port, req_port) :
+{
+    var int rp = remote_port
+    if (rp <= 0) {
+        rp = req_port
+    }
+    var int crc = fwd_send_global_request(`cancel-tcpip-forward`, fwd_build_forward_payload(bind, rp))
+    if (crc >= 0) {
+        FWD_GREQ_KIND = `cancel-tcpip-forward`
+        FWD_GREQ_RULE = -1
+    }
+    return crc
+}
+
+// fwd_add_rule(ftype, spec) → rule_id | nf（解析失败 / 端口占用 / 超上限）
+//   -L/-D：本地监听 bind:port（加入 WATCH，accept 后建桥）；-R：发 tcpip-forward 全局请求（无本地监听）。
+function fwd_add_rule(ftype, spec) :
+{
+    var string kind = to_string(ftype)
+    var any parsed = fwd_parse_spec(kind, spec)
+    if (type_of(parsed) == `notfound`) {
+        return fwd_nf()
+    }
+    if (dict_size(FWD) >= FWD_MAX_RULES) {
+        return fwd_nf()
+    }
+    if (kind == `L` || kind == `D`) {
+        var int lsock = fwd_net_listen(dict_get(parsed, `bind`), dict_get(parsed, `port`))
+        if (lsock < 0) {
+            return fwd_nf()
+        }
+        var int rid = NEXT_RULE
+        NEXT_RULE = NEXT_RULE + 1
+        var dict rule = dict_new()
+        dict_set(rule, `id`, rid)
+        dict_set(rule, `kind`, kind)
+        dict_set(rule, `bind`, dict_get(parsed, `bind`))
+        dict_set(rule, `port`, dict_get(parsed, `port`))
+        dict_set(rule, `host`, dict_get(parsed, `host`))
+        dict_set(rule, `hostport`, dict_get(parsed, `hostport`))
+        dict_set(rule, `listen_sock`, lsock)
+        dict_set(rule, `enabled`, 1)
+        dict_set(rule, `conns`, 0)
+        dict_set(rule, `bytes_up`, 0)
+        dict_set(rule, `bytes_down`, 0)
+        var int tid = tasks.tasks_register(`fwd`, fwd_rule_title(rule))
+        dict_set(rule, `task`, tid)
+        dict_set(FWD, to_string(rid), rule)
+        fwd_watch_add(lsock)
+        FWD_RUNNING = 1
+        return rid
+    }
+    if (kind == `R`) {
+        // -R：服务端监听 bind:port，无本地监听 socket（listen_sock=-1）。发 tcpip-forward 全局请求，
+        //   port=0 时由 REQUEST_SUCCESS 回带实际端口（fwd_on_global_reply 回写 remote_port）。
+        var int rid = NEXT_RULE
+        NEXT_RULE = NEXT_RULE + 1
+        var dict rule = dict_new()
+        dict_set(rule, `id`, rid)
+        dict_set(rule, `kind`, `R`)
+        dict_set(rule, `bind`, dict_get(parsed, `bind`))
+        dict_set(rule, `port`, dict_get(parsed, `port`))
+        dict_set(rule, `host`, dict_get(parsed, `host`))
+        dict_set(rule, `hostport`, dict_get(parsed, `hostport`))
+        dict_set(rule, `listen_sock`, -1)
+        dict_set(rule, `remote_port`, dict_get(parsed, `port`))
+        dict_set(rule, `greq_state`, `pending`)
+        dict_set(rule, `enabled`, 1)
+        dict_set(rule, `conns`, 0)
+        dict_set(rule, `bytes_up`, 0)
+        dict_set(rule, `bytes_down`, 0)
+        var int tid = tasks.tasks_register(`fwd`, fwd_rule_title(rule))
+        dict_set(rule, `task`, tid)
+        dict_set(FWD, to_string(rid), rule)
+        FWD_RUNNING = 1
+        var stream pl = fwd_build_forward_payload(dict_get(rule, `bind`), dict_get(rule, `port`))
+        var int rc = fwd_send_global_request(`tcpip-forward`, pl)
+        if (rc < 0) {
+            dict_set(rule, `greq_state`, `failed`)
+        } else {
+            FWD_GREQ_RULE = rid
+            FWD_GREQ_KIND = `tcpip-forward`
+        }
+        return rid
+    }
+    return fwd_nf()
+}
+
+// fwd_del_rule(id) → 0 | nf。关监听（停 accept）+ task done；活动 bridge 继续排空至自然关闭。
+function fwd_del_rule(id) :
+{
+    var any rule = fwd_rule_get(id)
+    if (type_of(rule) == `notfound`) {
+        return fwd_nf()
+    }
+    var int lsock = dict_get(rule, `listen_sock`)
+    if (lsock >= 0) {
+        fwd_net_close(lsock)
+        fwd_watch_remove(lsock)
+    }
+    // -R：发 cancel-tcpip-forward（用实际端口 remote_port；断线清理时同样发送，docs/01 §14.2）
+    if (to_string(dict_get(rule, `kind`)) == `R`) {
+        fwd_send_cancel(dict_get(rule, `bind`), dict_get(rule, `remote_port`), dict_get(rule, `port`))
+    }
+    tasks.tasks_set_state(dict_get(rule, `task`), `done`)
+    dict_remove(FWD, to_string(id))
+    if (dict_size(FWD) == 0 && dict_size(BRIDGE) == 0) {
+        FWD_RUNNING = 0
+    }
+    return 0
+}
+
+// fwd_toggle_rule(id) → 新 enabled(0/1) | nf。停用=移出 WATCH（停 accept），活动 bridge 继续。
+function fwd_toggle_rule(id) :
+{
+    var any rule = fwd_rule_get(id)
+    if (type_of(rule) == `notfound`) {
+        return fwd_nf()
+    }
+    var int en = dict_get(rule, `enabled`)
+    var int lsock = dict_get(rule, `listen_sock`)
+    if (en == 1) {
+        dict_set(rule, `enabled`, 0)
+        if (lsock >= 0) {
+            fwd_watch_remove(lsock)
+        }
+    } else {
+        dict_set(rule, `enabled`, 1)
+        if (lsock >= 0) {
+            fwd_watch_add(lsock)
+        }
+    }
+    return dict_get(rule, `enabled`)
+}
+
+// fwd_edit_rule(id, spec) → 新 rule_id | nf（删重建；旧 bridge 继续排空）
+function fwd_edit_rule(id, spec) :
+{
+    var any rule = fwd_rule_get(id)
+    if (type_of(rule) == `notfound`) {
+        return fwd_nf()
+    }
+    var string kind = to_string(dict_get(rule, `kind`))
+    fwd_del_rule(id)
+    return fwd_add_rule(kind, spec)
+}
+
+// ==================== bridge（每条转发连接）====================
+
+function fwd_bridge_get(id) :
+{
+    return dict_get(BRIDGE, to_string(id))
+}
+
+// 收集当前 bridge id 列表（供 fwd_poll 安全迭代——teardown 会 dict_remove）
+function fwd_bridge_ids() :
+{
+    var list ids = list_new()
+    for each (k in BRIDGE) {
+        var any brv = dict_get(BRIDGE, k)
+        list_push(ids, dict_get(brv, `id`))
+    }
+    return ids
+}
+
+// 建 bridge（accept 后）：加入 BRIDGE 表 + WATCH，rule.conns++
+function fwd_bridge_alloc(rule, local_sock, chan, kind, state) :
+{
+    var int bid = NEXT_BRIDGE
+    NEXT_BRIDGE = NEXT_BRIDGE + 1
+    var dict br = dict_new()
+    dict_set(br, `id`, bid)
+    dict_set(br, `rule_id`, dict_get(rule, `id`))
+    dict_set(br, `kind`, kind)
+    dict_set(br, `local_sock`, local_sock)
+    dict_set(br, `chan`, chan)
+    dict_set(br, `state`, state)
+    dict_set(br, `pending_out`, stream_new())
+    dict_set(br, `pending_in`, stream_new())
+    dict_set(br, `dest_host`, dict_get(rule, `host`))
+    dict_set(br, `dest_port`, dict_get(rule, `hostport`))
+    dict_set(br, `bytes_up`, 0)
+    dict_set(br, `bytes_down`, 0)
+    dict_set(BRIDGE, to_string(bid), br)
+    if (local_sock >= 0) {
+        fwd_watch_add(local_sock)
+    }
+    dict_set(rule, `conns`, dict_get(rule, `conns`) + 1)
+    return bid
+}
+
+// 上行流量记账（local→channel）
+function fwd_account_up(br, n) :
+{
+    dict_set(br, `bytes_up`, dict_get(br, `bytes_up`) + n)
+    var any rule = fwd_rule_get(dict_get(br, `rule_id`))
+    if (type_of(rule) != `notfound`) {
+        dict_set(rule, `bytes_up`, dict_get(rule, `bytes_up`) + n)
+        tasks.tasks_add_bytes(dict_get(rule, `task`), n)
+    }
+    return 0
+}
+
+// 下行流量记账（channel→local）
+function fwd_account_down(br, n) :
+{
+    dict_set(br, `bytes_down`, dict_get(br, `bytes_down`) + n)
+    var any rule = fwd_rule_get(dict_get(br, `rule_id`))
+    if (type_of(rule) != `notfound`) {
+        dict_set(rule, `bytes_down`, dict_get(rule, `bytes_down`) + n)
+        tasks.tasks_add_bytes(dict_get(rule, `task`), n)
+    }
+    return 0
+}
+
+// teardown：关 channel + 关本地 socket + 移出 WATCH + rule.conns-- + 删 bridge
+function fwd_bridge_teardown(bid) :
+{
+    var any brv = fwd_bridge_get(bid)
+    if (type_of(brv) == `notfound`) {
+        return 0
+    }
+    var int chan = dict_get(brv, `chan`)
+    var int sock = dict_get(brv, `local_sock`)
+    if (chan >= 0) {
+        fwd_chan_close(chan)
+    }
+    if (sock >= 0) {
+        fwd_net_close(sock)
+        fwd_watch_remove(sock)
+    }
+    var any rule = fwd_rule_get(dict_get(brv, `rule_id`))
+    if (type_of(rule) != `notfound`) {
+        var int c = dict_get(rule, `conns`) - 1
+        if (c < 0) {
+            c = 0
+        }
+        dict_set(rule, `conns`, c)
+    }
+    dict_remove(BRIDGE, to_string(bid))
+    return 0
+}
+
+// ==================== fwd_poll 数据泵 ====================
+
+// flush pending_out：按窗口切片发往 channel（win_out 由 fwd_chan_send 消耗），窗口耗尽即停（背压）
+function fwd_flush_pending(br) :
+{
+    var int chan = dict_get(br, `chan`)
+    if (chan < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(chan)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var stream pend = dict_get(br, `pending_out`)
+    var int guard = 0
+    while (stream_size(pend) > 0 && guard < 4096) {
+        guard = guard + 1
+        var int win = dict_get(chv, `win_out`)
+        if (win <= 0) {
+            return 0
+        }
+        var int n = win
+        var int maxpkt = dict_get(chv, `win_out_max`)
+        if (maxpkt < n) {
+            n = maxpkt
+        }
+        if (FWD_SEND_CAP < n) {
+            n = FWD_SEND_CAP
+        }
+        if (stream_size(pend) < n) {
+            n = stream_size(pend)
+        }
+        var stream slice = stream_slice(pend, 0, n)
+        var any rc = fwd_chan_send(chan, slice)
+        if (type_of(rc) == `notfound`) {
+            return 0
+        }
+        if (to_string(rc) == `blocked`) {
+            return 0
+        }
+        pend = stream_slice(pend, n, stream_size(pend) - n)
+        dict_set(br, `pending_out`, pend)
+        fwd_account_up(br, n)
+    }
+    return 0
+}
+
+// local→channel：背压（pending_out 非空则停读），recv 后置 pending_out 并 flush
+function fwd_recv_local(br) :
+{
+    if (stream_size(dict_get(br, `pending_out`)) > 0) {
+        return 0
+    }
+    var int sock = dict_get(br, `local_sock`)
+    var any data = fwd_net_recv(sock, 0)
+    if (type_of(data) == `notfound`) {
+        fwd_bridge_teardown(dict_get(br, `id`))
+        return 0
+    }
+    if (stream_size(data) > 0) {
+        dict_set(br, `pending_out`, data)
+        fwd_flush_pending(br)
+    }
+    return 0
+}
+
+// ==================== -D SOCKS5 握手状态机（docs/01 §14.3）====================
+
+// 消费 pending_in 前 n 字节
+function fwd_pin_consume(br, n) :
+{
+    var stream pin = dict_get(br, `pending_in`)
+    var int sz = stream_size(pin)
+    if (n >= sz) {
+        dict_set(br, `pending_in`, stream_new())
+    } else {
+        dict_set(br, `pending_in`, stream_slice(pin, n, sz - n))
+    }
+    return 0
+}
+
+// socks5_opening 期间本地早期数据：缓冲入 pending_out（channel 未就绪，不 flush）
+function fwd_recv_early(br) :
+{
+    var int sock = dict_get(br, `local_sock`)
+    var any data = fwd_net_recv(sock, 0)
+    if (type_of(data) == `notfound`) {
+        fwd_bridge_teardown(dict_get(br, `id`))
+        return 0
+    }
+    if (stream_size(data) > 0) {
+        dict_set(br, `pending_out`, stream_concat(dict_get(br, `pending_out`), data))
+    }
+    return 0
+}
+
+// 推进 SOCKS5 握手（粘包可一次 s1→s2→socks5_opening）
+function fwd_socks5_advance(br) :
+{
+    var int sock = dict_get(br, `local_sock`)
+    var string st = to_string(dict_get(br, `state`))
+    if (st == `socks5_s1`) {
+        var any g = fwd_socks5_greeting(dict_get(br, `pending_in`))
+        if (type_of(g) == `notfound`) {
+            return 0
+        }
+        if (dict_get(g, `ok`) == 0) {
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        fwd_pin_consume(br, dict_get(g, `consumed`))
+        fwd_net_send(sock, fwd_socks5_method_reply())
+        dict_set(br, `state`, `socks5_s2`)
+        st = `socks5_s2`
+    }
+    if (st == `socks5_s2`) {
+        var any rq = fwd_socks5_request(dict_get(br, `pending_in`))
+        if (type_of(rq) == `notfound`) {
+            return 0
+        }
+        if (dict_get(rq, `ok`) == 0) {
+            fwd_net_send(sock, fwd_socks5_reply(dict_get(rq, `reply_code`)))
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        fwd_pin_consume(br, dict_get(rq, `consumed`))
+        dict_set(br, `dest_host`, to_string(dict_get(rq, `host`)))
+        dict_set(br, `dest_port`, dict_get(rq, `port`))
+        var stream leftover = dict_get(br, `pending_in`)
+        if (stream_size(leftover) > 0) {
+            dict_set(br, `pending_out`, stream_concat(dict_get(br, `pending_out`), leftover))
+        }
+        dict_set(br, `pending_in`, stream_new())
+        var any chan = fwd_chan_open_async(dict_get(br, `dest_host`), dict_get(br, `dest_port`), `127.0.0.1`, 0)
+        var int okc = 0
+        if (type_of(chan) != `notfound`) {
+            if (chan >= 0) {
+                okc = 1
+            }
+        }
+        if (okc == 0) {
+            fwd_net_send(sock, fwd_socks5_reply(SOCKS5_GENERAL_FAILURE))
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        dict_set(br, `chan`, chan)
+        dict_set(br, `state`, `socks5_opening`)
+        return 0
+    }
+    return 0
+}
+
+// -D 已连接 socket 就绪：recv 喂握手缓冲并推进
+function fwd_socks5_feed(br) :
+{
+    var int sock = dict_get(br, `local_sock`)
+    var any data = fwd_net_recv(sock, 0)
+    if (type_of(data) == `notfound`) {
+        fwd_bridge_teardown(dict_get(br, `id`))
+        return 0
+    }
+    if (stream_size(data) > 0) {
+        dict_set(br, `pending_in`, stream_concat(dict_get(br, `pending_in`), data))
+    }
+    fwd_socks5_advance(br)
+    return 0
+}
+
+// channel→local：排空 channel rxq（仿 sftp_pump_once），DATA→本地 socket + 消费窗口 + 记账；EOF/CLOSE→teardown
+function fwd_pump_chan_to_local(br) :
+{
+    var int chan = dict_get(br, `chan`)
+    if (chan < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(chan)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var list q = dict_get(chv, `rxq`)
+    var int n = list_size(q)
+    if (n == 0) {
+        return 0
+    }
+    var int i = 0
+    var int kill = 0
+    while (i < n) {
+        var any e = list_get(q, i)
+        var string ek = to_string(dict_get(e, `kind`))
+        if (ek == `data`) {
+            var stream dd = dict_get(e, `data`)
+            var int sz = stream_size(dd)
+            var int wrc = fwd_net_send(dict_get(br, `local_sock`), dd)
+            if (wrc < 0) {
+                kill = 1
+            } else {
+                fwd_chan_consumed(chan, sz)
+                fwd_account_down(br, sz)
+            }
+        }
+        if (ek == `stderr`) {
+            var stream xd = dict_get(e, `data`)
+            fwd_chan_consumed(chan, stream_size(xd))
+        }
+        if (ek == `eof`) {
+            kill = 1
+        }
+        if (ek == `close`) {
+            kill = 1
+        }
+        i = i + 1
+    }
+    dict_set(chv, `rxq`, list_new())
+    if (kill == 1) {
+        fwd_bridge_teardown(dict_get(br, `id`))
+    }
+    return 0
+}
+
+// 每帧推进单个 bridge：opening 解析（open→established / closed→teardown）；established flush + 下行泵
+function fwd_bridge_tick(br) :
+{
+    var string st = to_string(dict_get(br, `state`))
+    if (st == `opening`) {
+        var int chan = dict_get(br, `chan`)
+        var any chv = ch.chan_get(chan)
+        if (type_of(chv) == `notfound`) {
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        var string cst = to_string(dict_get(chv, `state`))
+        if (cst == `open`) {
+            dict_set(br, `state`, `established`)
+            fwd_flush_pending(br)
+            return 0
+        }
+        if (cst == `closed`) {
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        return 0
+    }
+    if (st == `established`) {
+        fwd_flush_pending(br)
+        fwd_pump_chan_to_local(br)
+        return 0
+    }
+    if (st == `socks5_opening`) {
+        var int dchan = dict_get(br, `chan`)
+        var any dchv = ch.chan_get(dchan)
+        if (type_of(dchv) == `notfound`) {
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        var string dcst = to_string(dict_get(dchv, `state`))
+        if (dcst == `open`) {
+            fwd_net_send(dict_get(br, `local_sock`), fwd_socks5_reply(SOCKS5_SUCCEEDED))
+            dict_set(br, `state`, `established`)
+            fwd_flush_pending(br)
+            return 0
+        }
+        if (dcst == `closed`) {
+            fwd_net_send(dict_get(br, `local_sock`), fwd_socks5_reply(SOCKS5_HOST_UNREACHABLE))
+            fwd_bridge_teardown(dict_get(br, `id`))
+            return 0
+        }
+        return 0
+    }
+    // socks5_s1 / socks5_s2：由 ② recv 路径喂 fwd_socks5_advance 推进，无每帧动作
+    return 0
+}
+
+// 监听 socket 就绪：accept 全部待接入连接，每条建桥 + 异步开 direct-tcpip channel
+function fwd_accept_ready(rule, listen_sock) :
+{
+    var string kind = to_string(dict_get(rule, `kind`))
+    var int guard = 0
+    while (guard < 64) {
+        guard = guard + 1
+        var int cid = fwd_net_accept(listen_sock, 0)
+        if (cid < 0) {
+            return 0
+        }
+        if (kind == `L`) {
+            var any chan = fwd_chan_open_async(dict_get(rule, `host`), dict_get(rule, `hostport`), `127.0.0.1`, 0)
+            var int ok = 0
+            if (type_of(chan) != `notfound`) {
+                if (chan >= 0) {
+                    ok = 1
+                }
+            }
+            if (ok == 1) {
+                fwd_bridge_alloc(rule, cid, chan, `L`, `opening`)
+            } else {
+                fwd_net_close(cid)
+            }
+        }
+        if (kind == `D`) {
+            fwd_bridge_alloc(rule, cid, -1, `D`, `socks5_s1`)
+        }
+    }
+    return 0
+}
+
+// 按 listen_sock 找 rule id（-1 无）
+function fwd_find_rule_by_listen(sock) :
+{
+    for each (k in FWD) {
+        var any rule = dict_get(FWD, k)
+        if (dict_get(rule, `listen_sock`) == sock) {
+            return dict_get(rule, `id`)
+        }
+    }
+    return -1
+}
+
+// 按 local_sock 找 bridge id（-1 无）
+function fwd_find_bridge_by_sock(sock) :
+{
+    for each (k in BRIDGE) {
+        var any brv = dict_get(BRIDGE, k)
+        if (dict_get(brv, `local_sock`) == sock) {
+            return dict_get(brv, `id`)
+        }
+    }
+    return -1
+}
+
+// 按服务端监听端口找 -R rule id（remote_port 优先，回退请求 port；-1 无）
+function fwd_find_rule_by_remote_port(port) :
+{
+    for each (k in FWD) {
+        var any rule = dict_get(FWD, k)
+        if (to_string(dict_get(rule, `kind`)) == `R`) {
+            var int rp = dict_get(rule, `remote_port`)
+            if (rp <= 0) {
+                rp = dict_get(rule, `port`)
+            }
+            if (rp == port) {
+                return dict_get(rule, `id`)
+            }
+        }
+    }
+    return -1
+}
+
+// 处理一条入站 CHANNEL_OPEN（-R forwarded-tcpip）：解析 port_connected → 匹配 -R 规则 →
+//   客户端本地 tcp_connect(rule.host:rule.hostport) → 成功 chan_open_confirm + 建 bridge(R,established)；
+//   无匹配/未启用/连接失败 → chan_open_fail。非 forwarded-tcpip 类型一律拒绝（客户端只应收到 forwarded-tcpip）。
+function fwd_handle_inbound_open(io) :
+{
+    var int local_id = dict_get(io, `local_id`)
+    var string otype = to_string(dict_get(io, `type`))
+    if (otype != `forwarded-tcpip`) {
+        fwd_chan_fail(local_id, OPEN_REASON_UNKNOWN_CHANNEL, `unsupported channel type`)
+        return 0
+    }
+    var stream pl = dict_get(io, `payload`)
+    var list a1 = w.wire_take_string(pl, 0)
+    var list a2 = w.wire_take_u32(pl, list_get(a1, 1))
+    var int port_connected = list_get(a2, 0)
+    var int rid = fwd_find_rule_by_remote_port(port_connected)
+    if (rid < 0) {
+        fwd_chan_fail(local_id, OPEN_REASON_ADMIN_PROHIBITED, `no matching forward`)
+        return 0
+    }
+    var any rule = fwd_rule_get(rid)
+    if (dict_get(rule, `enabled`) != 1) {
+        fwd_chan_fail(local_id, OPEN_REASON_ADMIN_PROHIBITED, `forward disabled`)
+        return 0
+    }
+    var int lsock = fwd_net_connect(dict_get(rule, `host`), dict_get(rule, `hostport`), FWD_CONNECT_TIMEOUT)
+    if (lsock < 0) {
+        fwd_chan_fail(local_id, OPEN_REASON_CONNECT_FAILED, `local connect failed`)
+        return 0
+    }
+    var any cfm = fwd_chan_confirm(local_id)
+    if (type_of(cfm) == `notfound`) {
+        fwd_net_close(lsock)
+        return 0
+    }
+    fwd_bridge_alloc(rule, lsock, local_id, `R`, `established`)
+    return 0
+}
+
+// ==================== fwd_poll（main.tick_timers 每帧调用）====================
+//   ① 入站 CHANNEL_OPEN（-R forwarded-tcpip）：排空 chan 入站队列 → confirm+桥接 / fail
+//   ② io_wait 就绪子集：监听→accept；已连接（established）→local→channel recv
+//   ③ 每个 bridge：推进状态（opening 解析 / established flush + channel→local / teardown）
+function fwd_poll() :
+{
+    // ① 入站 CHANNEL_OPEN：即使无本地规则也需排空以拒绝（客户端正常只收 forwarded-tcpip）
+    var list opens = ch.chan_take_inbound_opens()
+    var int oi = 0
+    while (oi < list_size(opens)) {
+        fwd_handle_inbound_open(list_get(opens, oi))
+        oi = oi + 1
+    }
+    if (dict_size(FWD) == 0 && dict_size(BRIDGE) == 0) {
+        return 0
+    }
+    var list ready = fwd_net_wait(WATCH, 0)
+    var int ri = 0
+    while (ri < list_size(ready)) {
+        var int sid = list_get(ready, ri)
+        ri = ri + 1
+        var int rid = fwd_find_rule_by_listen(sid)
+        if (rid >= 0) {
+            var any rule = fwd_rule_get(rid)
+            if (dict_get(rule, `enabled`) == 1) {
+                fwd_accept_ready(rule, sid)
+            }
+        } else {
+            var int bid = fwd_find_bridge_by_sock(sid)
+            if (bid >= 0) {
+                var any brv = fwd_bridge_get(bid)
+                var string bst = to_string(dict_get(brv, `state`))
+                if (bst == `established`) {
+                    fwd_recv_local(brv)
+                }
+                if (bst == `socks5_s1` || bst == `socks5_s2`) {
+                    fwd_socks5_feed(brv)
+                }
+                if (bst == `socks5_opening`) {
+                    fwd_recv_early(brv)
+                }
+            }
+        }
+    }
+    var list bids = fwd_bridge_ids()
+    var int bi = 0
+    while (bi < list_size(bids)) {
+        var int bid2 = list_get(bids, bi)
+        bi = bi + 1
+        var any brv2 = fwd_bridge_get(bid2)
+        if (type_of(brv2) != `notfound`) {
+            fwd_bridge_tick(brv2)
+        }
+    }
+    return 0
+}
+
+// ==================== 快照 / 统计 / shutdown ====================
+
+function fwd_rules_snapshot() :
+{
+    var list out = list_new()
+    for each (k in FWD) {
+        list_push(out, fwd_format_rule(dict_get(FWD, k)))
+    }
+    return out
+}
+
+function fwd_stats(id) :
+{
+    var any rule = fwd_rule_get(id)
+    if (type_of(rule) == `notfound`) {
+        return fwd_nf()
+    }
+    var dict out = dict_new()
+    dict_set(out, `conns`, dict_get(rule, `conns`))
+    dict_set(out, `bytes`, dict_get(rule, `bytes_up`) + dict_get(rule, `bytes_down`))
+    return out
+}
+
+// fwd_on_global_reply(ev)：main.dispatch_event 路由 global_reply 至此（-R tcpip-forward 结果）。
+//   ev = {type:global_reply, success:0/1, port?}。success=1 → 回写 remote_port（port=0 请求时携带实际端口）
+//   + greq_state=ok；success=0 → greq_state=failed（规则保留，状态栏标注，不致命）。cancel 回复仅清关联。
+function fwd_on_global_reply(ev) :
+{
+    var string kind = FWD_GREQ_KIND
+    if (kind == ``) {
+        return 0
+    }
+    if (kind == `cancel-tcpip-forward`) {
+        FWD_GREQ_KIND = ``
+        FWD_GREQ_RULE = -1
+        return 0
+    }
+    var int rid = FWD_GREQ_RULE
+    FWD_GREQ_KIND = ``
+    FWD_GREQ_RULE = -1
+    if (rid < 0) {
+        return 0
+    }
+    var any rule = fwd_rule_get(rid)
+    if (type_of(rule) == `notfound`) {
+        return 0
+    }
+    if (dict_get(ev, `success`) == 1) {
+        var any pv = dict_get(ev, `port`)
+        if (type_of(pv) != `notfound`) {
+            if (pv > 0) {
+                dict_set(rule, `remote_port`, pv)
+            }
+        }
+        if (dict_get(rule, `remote_port`) <= 0) {
+            dict_set(rule, `remote_port`, dict_get(rule, `port`))
+        }
+        dict_set(rule, `greq_state`, `ok`)
+        dict_set(rule, `enabled`, 1)
+    } else {
+        dict_set(rule, `greq_state`, `failed`)
+    }
+    return 0
+}
+
+// 关闭全部：teardown 全部 bridge + 关全部监听 + cancel 全部 -R + task done
+function fwd_shutdown() :
+{
+    var list bids = fwd_bridge_ids()
+    var int i = 0
+    while (i < list_size(bids)) {
+        fwd_bridge_teardown(list_get(bids, i))
+        i = i + 1
+    }
+    for each (k in FWD) {
+        var any rule = dict_get(FWD, k)
+        if (to_string(dict_get(rule, `kind`)) == `R`) {
+            fwd_send_cancel(dict_get(rule, `bind`), dict_get(rule, `remote_port`), dict_get(rule, `port`))
+        }
+        var int lsock = dict_get(rule, `listen_sock`)
+        if (lsock >= 0) {
+            fwd_net_close(lsock)
+            fwd_watch_remove(lsock)
+        }
+        tasks.tasks_set_state(dict_get(rule, `task`), `done`)
+    }
+    FWD = dict_new()
+    BRIDGE = dict_new()
+    WATCH = list_new()
+    FWD_RUNNING = 0
+    FWD_GREQ_KIND = ``
+    FWD_GREQ_RULE = -1
+    return 0
+}

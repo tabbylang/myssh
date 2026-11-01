@@ -4,6 +4,8 @@
 // 覆盖：CHANNEL_* 报文构造逐字段回解 / 发送分片窗口数学 / 终端模式串 / 派发路由
 //       （OPEN_CONFIRMATION 建链、WINDOW_ADJUST 加窗、DATA/EXTENDED_DATA 入队并减 win_in、
 //        EOF/CLOSE 状态迁移、exit-status 请求解析）。
+// M5 新增：direct-tcpip OPEN 构造 / OPEN_FAILURE 构造 / 入站 CHANNEL_OPEN(90) 派发→alloc+入队+open_payload
+//       再解析 / take_inbound_opens 清空 / open_confirm（离线 nf）/ open_fail（置 closed）。
 // 真实 exec/shell 收发需连 sshd，属 M2 验收步骤（test_channel_live.tb）。
 
 use ssh_wire as w
@@ -186,6 +188,79 @@ check(`CLOSE 后 state=closed`, to_string(dict_get(ch.chan_get(id), `state`)) ==
 // chan_next_event 按序弹出（前面 dispatch 累积的事件）
 var dict e_first = ch.chan_next_event(id, 100)
 check(`next_event 首个=open_confirmation`, to_string(dict_get(e_first, `kind`)) == `open_confirmation`)
+
+// ==================== 7. M5：direct-tcpip OPEN 构造 ====================
+print(`== build_open_direct_tcpip ==`)
+var stream dtop = ch.chan_build_open_direct_tcpip(5, 2097152, 32768, `localhost`, 80, `127.0.0.1`, 44000)
+check(`dtcpip msg=90`, list_get(dtop, 0) == 90)
+var list dd1 = w.wire_take_string(dtop, 1)
+check(`dtcpip type=direct-tcpip`, stream_to_str(list_get(dd1, 0)) == `direct-tcpip`)
+var list dd2 = w.wire_take_u32(dtop, list_get(dd1, 1))
+check(`dtcpip sender=5`, list_get(dd2, 0) == 5)
+var list dd3 = w.wire_take_u32(dtop, list_get(dd2, 1))
+check(`dtcpip window=2MB`, list_get(dd3, 0) == 2097152)
+var list dd4 = w.wire_take_u32(dtop, list_get(dd3, 1))
+check(`dtcpip maxpkt=32KB`, list_get(dd4, 0) == 32768)
+var list dd5 = w.wire_take_string(dtop, list_get(dd4, 1))
+check(`dtcpip dest_host=localhost`, stream_to_str(list_get(dd5, 0)) == `localhost`)
+var list dd6 = w.wire_take_u32(dtop, list_get(dd5, 1))
+check(`dtcpip dest_port=80`, list_get(dd6, 0) == 80)
+var list dd7 = w.wire_take_string(dtop, list_get(dd6, 1))
+check(`dtcpip orig_ip=127.0.0.1`, stream_to_str(list_get(dd7, 0)) == `127.0.0.1`)
+var list dd8 = w.wire_take_u32(dtop, list_get(dd7, 1))
+check(`dtcpip orig_port=44000`, list_get(dd8, 0) == 44000)
+
+// ==================== 8. M5：OPEN_FAILURE 构造 ====================
+print(`== build_open_failure ==`)
+var stream ofb = ch.chan_build_open_failure(9, 2, `connect failed`)
+check(`openfail msg=92`, list_get(ofb, 0) == 92)
+var list ff1 = w.wire_take_u32(ofb, 1)
+check(`openfail recipient=9`, list_get(ff1, 0) == 9)
+var list ff2 = w.wire_take_u32(ofb, list_get(ff1, 1))
+check(`openfail reason=2`, list_get(ff2, 0) == 2)
+var list ff3 = w.wire_take_string(ofb, list_get(ff2, 1))
+check(`openfail desc 回解`, stream_to_str(list_get(ff3, 0)) == `connect failed`)
+
+// ==================== 9. M5：入站 CHANNEL_OPEN(90) 派发 ====================
+print(`== dispatch inbound OPEN(90) forwarded-tcpip ==`)
+var list ib = list_new()
+list_push(ib, 90)
+w.wire_put_string(ib, `forwarded-tcpip`)
+w.wire_put_u32(ib, 55)                    // sender_chan（对端号）
+w.wire_put_u32(ib, 65536)                 // window
+w.wire_put_u32(ib, 16384)                 // maxpkt
+w.wire_put_string(ib, `server.example`)   // host_connected
+w.wire_put_u32(ib, 9000)                  // port
+w.wire_put_string(ib, `10.0.0.7`)         // originator_ip
+w.wire_put_u32(ib, 51000)                 // originator_port
+ch.chan_dispatch(list_to_stream(ib))
+var list inb = ch.chan_take_inbound_opens()
+check(`inbound 队列 1 项`, list_size(inb) == 1)
+var dict io0 = list_get(inb, 0)
+check(`inbound type=forwarded-tcpip`, to_string(dict_get(io0, `type`)) == `forwarded-tcpip`)
+var int inlocal = dict_get(io0, `local_id`)
+var dict ich = ch.chan_get(inlocal)
+check(`inbound state=open_inbound`, to_string(dict_get(ich, `state`)) == `open_inbound`)
+check(`inbound remote=55`, dict_get(ich, `remote`) == 55)
+check(`inbound win_out=65536`, dict_get(ich, `win_out`) == 65536)
+check(`inbound win_out_max=16384`, dict_get(ich, `win_out_max`) == 16384)
+var stream opay = dict_get(io0, `payload`)
+var list gg1 = w.wire_take_string(opay, 0)
+check(`open_payload host_connected`, stream_to_str(list_get(gg1, 0)) == `server.example`)
+var list gg2 = w.wire_take_u32(opay, list_get(gg1, 1))
+check(`open_payload port=9000`, list_get(gg2, 0) == 9000)
+var list gg3 = w.wire_take_string(opay, list_get(gg2, 1))
+check(`open_payload originator_ip`, stream_to_str(list_get(gg3, 0)) == `10.0.0.7`)
+var list gg4 = w.wire_take_u32(opay, list_get(gg3, 1))
+check(`open_payload originator_port=51000`, list_get(gg4, 0) == 51000)
+check(`take 后队列空`, list_size(ch.chan_take_inbound_opens()) == 0)
+// confirm 在离线（传输未连）下返回 nf、状态不变
+var any cfm = ch.chan_open_confirm(inlocal)
+check(`离线 confirm 返回 nf`, type_of(cfm) == `notfound`)
+check(`离线 confirm 后 state 仍 open_inbound`, to_string(dict_get(ch.chan_get(inlocal), `state`)) == `open_inbound`)
+// fail 置 closed（发送异常被 try/catch 吞掉，仍完成本地清理）
+ch.chan_open_fail(inlocal, 2, `no route`)
+check(`open_fail 后 state=closed`, to_string(dict_get(ch.chan_get(inlocal), `state`)) == `closed`)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

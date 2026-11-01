@@ -1,25 +1,722 @@
-// view_tasks.tb — L2 tasks tab 桩视图（docs/02 §6.3）
+// view_tasks.tb — L2 tasks tab（docs/02 §6.3）
 //
-// M3 桩：仅满足切 tab 演示。真实任务列表/日志尾随渲染属 M4/M5。零依赖。
+// 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
+//   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_focus/on_blur/on_event。
+// 依赖：tui（尺寸/强制全刷）、tasks（注册表快照 tasks_snapshot + 环形日志 tasks_log_tail +
+//   终止 tasks_request_stop + 清理 tasks_prune_done + 进度格式化 format_bytes/format_speed）。
+//   tasks tab 与连接态无关（注册表由 sftp/scp/fwd/view_shell 填充），故不 import ssh_conn。
+// 状态：ST dict（view(browse|log|confirm)/cursor/top/logtop/pending_id/confirm_text/msg）。
+//   数据全部来自 tasks 注册表快照（§6.3「视图无自有状态（除光标）」），每帧重拉，无自有缓存。
+// 键位（docs/02 §6.3）：↑↓ 选任务 / l·L·⏎ 查看日志尾随（全屏翻页）/ k 终止（确认框）/ r·F5 刷新（清理历史）。
+// 偏离记录：①l/L/⏎ 均进全屏日志视图、esc/l/L 返回（终端 shift+l 未必可辨）；底部 pane 常态显示尾随；
+//   ②k 经确认框 → tasks_request_stop 置 stop_flag，本地传输/转发由各 poll 消费；远端 agent TASK_STOP 随 M6 点亮；
+//   ③r → tasks_prune_done(100)（§6.3「清理已完成超过 100 条的历史」）；
+//   ④进度列：活动且有总量→「N% 已传/总量」；错误→「title（error）」；无总量有字节→「title（已传）」；否则→title。
+//     转发连接数不入注册表（避免 fwd 耦合，违背「数据全部来自 tasks」），故不显示「N 连接」；
+//   ⑤渲染铁律纯文本无 SGR、光标 ▸、CJK 双宽未特判（按码点计数，同 view_files/view_ports，v1 接受）。
+
+use tui
+use tasks
+
+var dict ST = dict_new()
+var dict __VT_NF_SRC = dict_new()
+
+// ==================== 惰性状态存取 ====================
+
+function vt_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+function vt_set(key, val) :
+{
+    dict_set(ST, key, val)
+    return 0
+}
+
+function vt_nf() :
+{
+    return dict_get(__VT_NF_SRC, `__vt_missing__`)
+}
+
+function vt_ensure() :
+{
+    if (dict_has(ST, `init`)) {
+        return 0
+    }
+    dict_set(ST, `init`, 1)
+    vt_set(`view`, `browse`)
+    vt_set(`cursor`, 0)
+    vt_set(`top`, 0)
+    vt_set(`logtop`, 0)
+    vt_set(`pending_id`, -1)
+    vt_set(`confirm_text`, ``)
+    vt_set(`msg`, ``)
+    return 0
+}
+
+// ==================== 纯函数（离线可测）====================
+
+// vt_type_disp：注册 type → 中文短标签
+function vt_type_disp(ty) :
+{
+    var string t = to_string(ty)
+    if (t == `download` || t == `sftp_get`) {
+        return `下载`
+    }
+    if (t == `upload` || t == `sftp_put`) {
+        return `上传`
+    }
+    if (t == `remote`) {
+        return `远端`
+    }
+    if (t == `fwd`) {
+        return `转发`
+    }
+    if (t == `sync`) {
+        return `同步`
+    }
+    return t
+}
+
+// vt_state_disp：注册 state → 中文短标签
+function vt_state_disp(st) :
+{
+    var string s = to_string(st)
+    if (s == `active`) {
+        return `活动`
+    }
+    if (s == `queued`) {
+        return `排队`
+    }
+    if (s == `done`) {
+        return `完成`
+    }
+    if (s == `error`) {
+        return `错误`
+    }
+    if (s == `cancelled`) {
+        return `取消`
+    }
+    return s
+}
+
+// vt_is_active：活动/排队 → 1（未终结，可显示速度、可终止）
+function vt_is_active(state) :
+{
+    var string s = to_string(state)
+    if (s == `active` || s == `queued`) {
+        return 1
+    }
+    return 0
+}
+
+// vt_pad：按码点宽度补齐/截断（CJK 双宽未特判，v1 接受）
+function vt_pad(str, width) :
+{
+    var string t = to_string(str)
+    var int n = str_len(t)
+    if (n >= width) {
+        return str_sub(t, 0, width)
+    }
+    return t + str_repeat(` `, width - n)
+}
+
+// vt_window：给定光标/当前 top/可视行数/总数 → 调整后的 top（保证光标可见）
+function vt_window(cursor, top, nrows, total) :
+{
+    if (nrows <= 0) {
+        nrows = 1
+    }
+    var int t = top
+    if (t < 0) {
+        t = 0
+    }
+    if (total <= nrows) {
+        return 0
+    }
+    if (cursor < t) {
+        t = cursor
+    }
+    if (cursor >= t + nrows) {
+        t = cursor - nrows + 1
+    }
+    if (t + nrows > total) {
+        t = total - nrows
+    }
+    if (t < 0) {
+        t = 0
+    }
+    return t
+}
+
+// vt_log_window：全屏日志滚动位置 clamp（无光标，仅保证 [top, top+nrows) ⊆ [0, n)）
+function vt_log_window(logtop, n, nrows) :
+{
+    if (nrows <= 0) {
+        nrows = 1
+    }
+    var int t = logtop
+    if (t < 0) {
+        t = 0
+    }
+    if (n <= nrows) {
+        return 0
+    }
+    if (t + nrows > n) {
+        t = n - nrows
+    }
+    if (t < 0) {
+        t = 0
+    }
+    return t
+}
+
+// vt_progress：进度列文本（偏离记录④）
+function vt_progress(tsk) :
+{
+    var string title = to_string(dict_get(tsk, `title`))
+    var string state = to_string(dict_get(tsk, `state`))
+    var int total = dict_get(tsk, `total`)
+    var int bytes = dict_get(tsk, `bytes`)
+    var string err = to_string(dict_get(tsk, `error`))
+    if (vt_is_active(state) == 1 && total > 0) {
+        var int pct = bytes * 100 / total
+        return to_string(pct) + `% ` + tasks.format_bytes(bytes) + `/` + tasks.format_bytes(total)
+    }
+    if (state == `error` && err != ``) {
+        return title + `（` + err + `）`
+    }
+    if (total <= 0 && bytes > 0) {
+        return title + `（` + tasks.format_bytes(bytes) + `）`
+    }
+    return title
+}
+
+// vt_speed：速度列文本（仅活动且已产快照 → format_speed，否则空）
+function vt_speed(tsk) :
+{
+    var string state = to_string(dict_get(tsk, `state`))
+    if (vt_is_active(state) == 1 && dict_get(tsk, `has_speed`) == 1) {
+        return tasks.format_speed(dict_get(tsk, `speed_bps`))
+    }
+    return ``
+}
+
+// vt_task_line：一条任务 → 表格行（marker + # + 类型 + 状态 + 进度 + 速度）
+function vt_task_line(tsk, marker) :
+{
+    var int id = dict_get(tsk, `id`)
+    var string ty = vt_type_disp(to_string(dict_get(tsk, `type`)))
+    var string st = vt_state_disp(to_string(dict_get(tsk, `state`)))
+    var string prog = vt_progress(tsk)
+    var string sp = vt_speed(tsk)
+    return marker + vt_pad(to_string(id), 4) + vt_pad(ty, 6) + vt_pad(st, 6) + vt_pad(prog, 30) + sp
+}
+
+// vt_header_line：列头（与 vt_task_line 同宽）
+function vt_header_line() :
+{
+    return ` ` + vt_pad(`#`, 4) + vt_pad(`类型`, 6) + vt_pad(`状态`, 6) + vt_pad(`进度`, 30) + `速度`
+}
+
+// vt_counts：快照统计 → list[活动数, 完成数]（非活动/排队皆计入完成侧）
+function vt_counts(snap) :
+{
+    var int na = 0
+    var int nd = 0
+    var int i = 0
+    while (i < list_size(snap)) {
+        var dict tsk = list_get(snap, i)
+        if (vt_is_active(to_string(dict_get(tsk, `state`))) == 1) {
+            na = na + 1
+        } else {
+            nd = nd + 1
+        }
+        i = i + 1
+    }
+    var list out = list_new()
+    list_push(out, na)
+    list_push(out, nd)
+    return out
+}
+
+// vt_append_all：把 src 各行（to_string）追加到 dst
+function vt_append_all(dst, src) :
+{
+    var int i = 0
+    while (i < list_size(src)) {
+        list_push(dst, to_string(list_get(src, i)))
+        i = i + 1
+    }
+    return 0
+}
+
+// vt_render_rows：任务表格 rows 行（RETURN 新 list，不 mutate）；空表 → 占位提示 + 补空行
+function vt_render_rows(snap, total, cur, top, rows) :
+{
+    var list out = list_new()
+    if (rows < 1) {
+        rows = 1
+    }
+    if (total == 0) {
+        list_push(out, `  （无任务）传输 / 转发 / 远端任务将在此显示`)
+        var int b = 1
+        while (b < rows) {
+            list_push(out, ``)
+            b = b + 1
+        }
+        return out
+    }
+    var int r = 0
+    while (r < rows) {
+        var int idx = top + r
+        if (idx < total) {
+            var dict tsk = list_get(snap, idx)
+            var string marker = ` `
+            if (idx == cur) {
+                marker = `▸`
+            }
+            list_push(out, vt_task_line(tsk, marker))
+        } else {
+            list_push(out, ``)
+        }
+        r = r + 1
+    }
+    return out
+}
+
+// ==================== 数据访问 / 光标 / 分页 ====================
+
+function vt_snap() :
+{
+    return tasks.tasks_snapshot()
+}
+
+// vt_task_at：光标处任务 dict | nf（越界/空表 → nf）
+function vt_task_at(idx) :
+{
+    var list snap = vt_snap()
+    if (idx < 0 || idx >= list_size(snap)) {
+        return vt_nf()
+    }
+    return list_get(snap, idx)
+}
+
+// vt_selected_id：光标处任务 id | -1
+function vt_selected_id() :
+{
+    var list snap = vt_snap()
+    var int cur = vt_get(`cursor`, 0)
+    if (cur < 0 || cur >= list_size(snap)) {
+        return -1
+    }
+    var dict tsk = list_get(snap, cur)
+    return dict_get(tsk, `id`)
+}
+
+// vt_log_lines：browse 底部日志 pane 行数（与 render 预算一致）
+function vt_log_lines() :
+{
+    var int avail = tui.tui_content_rows() - 4
+    if (avail < 2) {
+        avail = 2
+    }
+    var int loglines = avail / 3
+    if (loglines < 2) {
+        loglines = 2
+    }
+    return loglines
+}
+
+// vt_task_rows：browse 任务表行数（与 render 预算一致，pgup/pgdn 用）
+function vt_task_rows() :
+{
+    var int avail = tui.tui_content_rows() - 4
+    if (avail < 2) {
+        avail = 2
+    }
+    var int taskrows = avail - vt_log_lines()
+    if (taskrows < 1) {
+        taskrows = 1
+    }
+    return taskrows
+}
+
+function vt_move_cursor(delta) :
+{
+    var list snap = vt_snap()
+    var int total = list_size(snap)
+    if (total == 0) {
+        return 0
+    }
+    var int cur = vt_get(`cursor`, 0) + delta
+    if (cur < 0) {
+        cur = 0
+    }
+    if (cur >= total) {
+        cur = total - 1
+    }
+    vt_set(`cursor`, cur)
+    return 0
+}
+
+// vt_move_log：全屏日志滚动（clamp 到 [0, max(0, n-bodyrows)]）
+function vt_move_log(delta) :
+{
+    var int sid = vt_selected_id()
+    var int n = 0
+    if (sid >= 0) {
+        n = list_size(tasks.tasks_log_tail(sid, 200))
+    }
+    var int bodyrows = tui.tui_content_rows() - 2
+    if (bodyrows < 1) {
+        bodyrows = 1
+    }
+    var int t = vt_get(`logtop`, 0) + delta
+    if (t < 0) {
+        t = 0
+    }
+    if (n <= bodyrows) {
+        t = 0
+    }
+    if (n > bodyrows && t + bodyrows > n) {
+        t = n - bodyrows
+    }
+    vt_set(`logtop`, t)
+    return 0
+}
+
+// ==================== 动作 ====================
+
+function vt_open_log() :
+{
+    var int sid = vt_selected_id()
+    if (sid < 0) {
+        vt_set(`msg`, `无任务可查看日志`)
+        return 0
+    }
+    vt_set(`view`, `log`)
+    vt_set(`logtop`, 0)
+    vt_set(`msg`, ``)
+    return 0
+}
+
+function vt_open_kill_at(idx) :
+{
+    var any tsk = vt_task_at(idx)
+    if (type_of(tsk) == `notfound`) {
+        vt_set(`msg`, `无任务可终止`)
+        return 0
+    }
+    var int id = dict_get(tsk, `id`)
+    var string st = to_string(dict_get(tsk, `state`))
+    if (vt_is_active(st) != 1) {
+        vt_set(`msg`, `任务 #` + to_string(id) + ` 已结束（` + vt_state_disp(st) + `）`)
+        return 0
+    }
+    var string ty = vt_type_disp(to_string(dict_get(tsk, `type`)))
+    var string title = to_string(dict_get(tsk, `title`))
+    vt_set(`view`, `confirm`)
+    vt_set(`pending_id`, id)
+    vt_set(`confirm_text`, `终止任务 #` + to_string(id) + `（` + ty + ` ` + title + `）？`)
+    vt_set(`msg`, ``)
+    return 0
+}
+
+function vt_do_kill(id) :
+{
+    if (id < 0) {
+        vt_set(`msg`, `无任务可终止`)
+        return 0
+    }
+    tasks.tasks_request_stop(id)
+    vt_set(`msg`, `已请求终止任务 #` + to_string(id))
+    return 0
+}
+
+function vt_do_refresh() :
+{
+    var int rm = tasks.tasks_prune_done(100)
+    if (rm > 0) {
+        vt_set(`msg`, `已刷新（清理 ` + to_string(rm) + ` 条历史）`)
+    } else {
+        vt_set(`msg`, `已刷新`)
+    }
+    return 0
+}
+
+// ==================== 键处理 ====================
+
+function vt_key_browse(kn) :
+{
+    if (kn == `up`) {
+        return vt_move_cursor(-1)
+    }
+    if (kn == `down`) {
+        return vt_move_cursor(1)
+    }
+    if (kn == `home`) {
+        vt_set(`cursor`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        var list snap = vt_snap()
+        if (list_size(snap) > 0) {
+            vt_set(`cursor`, list_size(snap) - 1)
+        }
+        return 0
+    }
+    if (kn == `pgup`) {
+        return vt_move_cursor(0 - vt_task_rows())
+    }
+    if (kn == `pgdn`) {
+        return vt_move_cursor(vt_task_rows())
+    }
+    if (kn == `l` || kn == `L` || kn == `enter`) {
+        return vt_open_log()
+    }
+    if (kn == `k`) {
+        return vt_open_kill_at(vt_get(`cursor`, 0))
+    }
+    if (kn == `r` || kn == `f5`) {
+        return vt_do_refresh()
+    }
+    return 0
+}
+
+function vt_key_log(kn) :
+{
+    if (kn == `esc` || kn == `l` || kn == `L`) {
+        vt_set(`view`, `browse`)
+        return 0
+    }
+    var int bodyrows = tui.tui_content_rows() - 2
+    if (bodyrows < 1) {
+        bodyrows = 1
+    }
+    if (kn == `up`) {
+        return vt_move_log(-1)
+    }
+    if (kn == `down`) {
+        return vt_move_log(1)
+    }
+    if (kn == `pgup`) {
+        return vt_move_log(0 - bodyrows)
+    }
+    if (kn == `pgdn`) {
+        return vt_move_log(bodyrows)
+    }
+    if (kn == `home`) {
+        vt_set(`logtop`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        var int sid = vt_selected_id()
+        var int n = 0
+        if (sid >= 0) {
+            n = list_size(tasks.tasks_log_tail(sid, 200))
+        }
+        vt_set(`logtop`, n)
+        return 0
+    }
+    return 0
+}
+
+function vt_key_confirm(kn) :
+{
+    if (kn == `n` || kn == `esc`) {
+        vt_set(`view`, `browse`)
+        vt_set(`msg`, `已取消`)
+        return 0
+    }
+    if (kn == `y`) {
+        var int id = vt_get(`pending_id`, -1)
+        vt_set(`view`, `browse`)
+        return vt_do_kill(id)
+    }
+    return 0
+}
+
+// ==================== 视图协议 ====================
+
+// vt_render_log：全屏日志视图（hdr + bodyrows 行 + 位置行，总 == crows）
+function vt_render_log() :
+{
+    var list lines = list_new()
+    var int crows = tui.tui_content_rows()
+    var int bodyrows = crows - 2
+    if (bodyrows < 1) {
+        bodyrows = 1
+    }
+    var list snap = vt_snap()
+    var int total = list_size(snap)
+    var int cur = vt_get(`cursor`, 0)
+    if (cur >= total) {
+        cur = 0
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    var int sid = -1
+    var string ltype = ``
+    var string ltitle = ``
+    if (total > 0) {
+        var dict tsk = list_get(snap, cur)
+        sid = dict_get(tsk, `id`)
+        ltype = vt_type_disp(to_string(dict_get(tsk, `type`)))
+        ltitle = to_string(dict_get(tsk, `title`))
+    }
+    var string hdr = `日志（任务 `
+    if (sid >= 0) {
+        hdr = hdr + to_string(sid) + ` ` + ltype + ` — ` + ltitle
+    } else {
+        hdr = hdr + `-`
+    }
+    hdr = hdr + `）`
+    list_push(lines, hdr)
+
+    var list all = list_new()
+    if (sid >= 0) {
+        all = tasks.tasks_log_tail(sid, 200)
+    }
+    var int n = list_size(all)
+    var int start = vt_log_window(vt_get(`logtop`, 0), n, bodyrows)
+    vt_set(`logtop`, start)
+    var int i = 0
+    while (i < bodyrows) {
+        var int idx = start + i
+        if (idx < n) {
+            list_push(lines, `  ` + to_string(list_get(all, idx)))
+        } else {
+            list_push(lines, ``)
+        }
+        i = i + 1
+    }
+    var int a = 0
+    var int b = 0
+    if (n > 0) {
+        a = start + 1
+        b = start + bodyrows
+        if (b > n) {
+            b = n
+        }
+    }
+    list_push(lines, ` 行 ` + to_string(a) + `-` + to_string(b) + `/` + to_string(n) + `  esc/l 返回`)
+    return lines
+}
 
 function render() :
 {
+    vt_ensure()
+    var string view = to_string(vt_get(`view`, `browse`))
+    if (view == `log`) {
+        return vt_render_log()
+    }
+
     var list lines = list_new()
-    list_push(lines, `tasks tab`)
-    list_push(lines, ``)
-    list_push(lines, `  M4/M5 待实现：任务注册表快照渲染、进度/速度、日志尾随。`)
-    list_push(lines, ``)
-    list_push(lines, `  当前里程碑（M3）仅提供切 tab 演示（tasks 注册表已就绪）。`)
+    var int crows = tui.tui_content_rows()
+    var list snap = vt_snap()
+    var int total = list_size(snap)
+    var list counts = vt_counts(snap)
+    var int na = list_get(counts, 0)
+    var int nd = list_get(counts, 1)
+
+    list_push(lines, `任务（` + to_string(na) + ` 活动 / ` + to_string(nd) + ` 完成）`)
+    list_push(lines, vt_header_line())
+
+    var int cur = vt_get(`cursor`, 0)
+    if (cur >= total) {
+        cur = 0
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    vt_set(`cursor`, cur)
+
+    if (view == `confirm`) {
+        var int trows = crows - 5
+        if (trows < 1) {
+            trows = 1
+        }
+        var int ctop = vt_window(cur, vt_get(`top`, 0), trows, total)
+        vt_set(`top`, ctop)
+        vt_append_all(lines, vt_render_rows(snap, total, cur, ctop, trows))
+        list_push(lines, to_string(vt_get(`confirm_text`, ``)))
+        list_push(lines, `  [y] 确认终止    [n]/[esc] 取消`)
+        list_push(lines, ` ` + to_string(vt_get(`msg`, ``)))
+        return lines
+    }
+
+    // browse：header(1) + colhead(1) + taskrows + loghead(1) + loglines + msg(1) == crows
+    var int avail = crows - 4
+    if (avail < 2) {
+        avail = 2
+    }
+    var int loglines = avail / 3
+    if (loglines < 2) {
+        loglines = 2
+    }
+    var int taskrows = avail - loglines
+    if (taskrows < 1) {
+        taskrows = 1
+    }
+    var int top = vt_window(cur, vt_get(`top`, 0), taskrows, total)
+    vt_set(`top`, top)
+    vt_append_all(lines, vt_render_rows(snap, total, cur, top, taskrows))
+
+    var int sid = -1
+    if (total > 0) {
+        var dict seltask = list_get(snap, cur)
+        sid = dict_get(seltask, `id`)
+    }
+    var list tail = list_new()
+    if (sid >= 0) {
+        tail = tasks.tasks_log_tail(sid, loglines)
+    }
+    var string loghdr = `日志尾随（任务 `
+    if (sid >= 0) {
+        loghdr = loghdr + to_string(sid)
+    } else {
+        loghdr = loghdr + `-`
+    }
+    loghdr = loghdr + `，最近 ` + to_string(loglines) + ` 行）`
+    list_push(lines, loghdr)
+    var int shown = list_size(tail)
+    var int li = 0
+    while (li < loglines) {
+        if (li < shown) {
+            list_push(lines, `  ` + to_string(list_get(tail, li)))
+        } else {
+            list_push(lines, ``)
+        }
+        li = li + 1
+    }
+    list_push(lines, ` ` + to_string(vt_get(`msg`, ``)))
     return lines
 }
 
 function on_key(keyname) :
 {
-    return 0
+    vt_ensure()
+    var string view = to_string(vt_get(`view`, `browse`))
+    if (view == `log`) {
+        return vt_key_log(keyname)
+    }
+    if (view == `confirm`) {
+        return vt_key_confirm(keyname)
+    }
+    return vt_key_browse(keyname)
 }
 
 function on_focus() :
 {
+    vt_ensure()
+    vt_set(`msg`, ``)
+    tui.tui_force_full()
     return 1
 }
 
@@ -28,6 +725,7 @@ function on_blur() :
     return 1
 }
 
+// 任务数据每帧由 render 拉 tasks 快照刷新，无需在此缓存；保留接口对齐视图协议。
 function on_event(ev) :
 {
     return 0

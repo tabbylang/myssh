@@ -1,0 +1,332 @@
+// test_view_ports.tb — view_ports.tb 离线单测（M5 阶段8）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_ports.tb
+//
+// 覆盖（纯离线；fwd 走 mock 层，无连接/无真实 socket）：
+//   1) vp_pad / vp_window 渲染助手
+//   2) vp_all_digits / vp_is_named_key 行输入键分类
+//   3) vp_split_first_space / vp_parse_add 添加行解析
+//   4) vp_spec_from_rule 编辑预填重建（-L/-D/-R，含 `远端 ` 前缀剥离）
+//   5) vp_rule_line 表格行格式化（启用/停用）
+//   6) vp_sort_rules 按 id 稳定排序
+//   7) render 空态 / 有规则态（mock fwd 快照）
+//   8) on_key browse↔input↔confirm 状态迁移（a/esc、enter 提交、d/y/n、e 编辑、⏎ 启停、r 刷新、↑↓ 选）
+// 真实转发链路属 test_fwd.tb / test_fwd_live.tb。
+
+use view_ports as vp
+use fwd
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 构造一个格式化规则 dict（仿 fwd_format_rule 输出，供纯函数测试）
+function mk_rule(id, type, local, target, conns, traffic, enabled) :
+{
+    var dict fr = dict_new()
+    dict_set(fr, `id`, id)
+    dict_set(fr, `type`, type)
+    dict_set(fr, `local`, local)
+    dict_set(fr, `target`, target)
+    dict_set(fr, `conns`, conns)
+    dict_set(fr, `traffic`, traffic)
+    dict_set(fr, `enabled`, enabled)
+    return fr
+}
+
+// 渲染行列表中是否有任一行含子串
+function has_line(lines, sub) :
+{
+    var int i = 0
+    while (i < list_size(lines)) {
+        if (str_contains(to_string(list_get(lines, i)), sub) == 1) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// 取 ST 字段为字符串（缺省 `x` 防 notfound 干扰断言）
+function stv(key) :
+{
+    return to_string(vp.vp_get(key, `x`))
+}
+
+// ==================== 1. vp_pad / vp_window ====================
+print(`== pad / window ==`)
+check(`pad short`, vp.vp_pad(`ab`, 5) == `ab   `)
+check(`pad exact`, vp.vp_pad(`abcde`, 5) == `abcde`)
+check(`pad trunc`, vp.vp_pad(`abcdef`, 3) == `abc`)
+check(`win total<=rows→0`, vp.vp_window(3, 0, 10, 5) == 0)
+check(`win cursor above`, vp.vp_window(2, 8, 5, 100) == 2)
+check(`win cursor below`, vp.vp_window(10, 0, 5, 100) == 6)
+check(`win clamp tail`, vp.vp_window(99, 0, 5, 100) == 95)
+check(`win stable`, vp.vp_window(3, 2, 5, 100) == 2)
+
+// ==================== 2. 键分类 ====================
+print(`== key class ==`)
+check(`digits`, vp.vp_all_digits(`12`) == 1)
+check(`digits neg`, vp.vp_all_digits(`1a`) == 0)
+check(`digits empty`, vp.vp_all_digits(``) == 0)
+check(`named up`, vp.vp_is_named_key(`up`) == 1)
+check(`named f5`, vp.vp_is_named_key(`f5`) == 1)
+check(`named ctrl+c`, vp.vp_is_named_key(`ctrl+c`) == 1)
+check(`named esc`, vp.vp_is_named_key(`esc`) == 1)
+check(`named backspace`, vp.vp_is_named_key(`backspace`) == 1)
+check(`text d`, vp.vp_is_named_key(`d`) == 0)
+check(`text 5`, vp.vp_is_named_key(`5`) == 0)
+check(`text space`, vp.vp_is_named_key(` `) == 0)
+check(`text colon`, vp.vp_is_named_key(`:`) == 0)
+
+// ==================== 3. split_first_space / parse_add ====================
+print(`== parse add ==`)
+var list sp1 = vp.vp_split_first_space(`-L 8080:localhost:80`)
+check(`split head`, to_string(list_get(sp1, 0)) == `-L`)
+check(`split tail`, to_string(list_get(sp1, 1)) == `8080:localhost:80`)
+var list sp2 = vp.vp_split_first_space(`nosep`)
+check(`split no-space head`, to_string(list_get(sp2, 0)) == `nosep`)
+check(`split no-space tail empty`, to_string(list_get(sp2, 1)) == ``)
+var list sp3 = vp.vp_split_first_space(`a b c`)
+check(`split keeps rest`, to_string(list_get(sp3, 1)) == `b c`)
+
+var any pa1 = vp.vp_parse_add(`-L 8080:localhost:80`)
+check(`parse -L type`, type_of(pa1) == `dict` && to_string(dict_get(pa1, `type`)) == `L`)
+check(`parse -L spec`, to_string(dict_get(pa1, `spec`)) == `8080:localhost:80`)
+var any pa2 = vp.vp_parse_add(`D 1080`)
+check(`parse D no-dash`, type_of(pa2) == `dict` && to_string(dict_get(pa2, `type`)) == `D`)
+check(`parse D spec`, to_string(dict_get(pa2, `spec`)) == `1080`)
+var any pa3 = vp.vp_parse_add(`-r 9000:localhost:9000`)
+check(`parse -r lower→R`, type_of(pa3) == `dict` && to_string(dict_get(pa3, `type`)) == `R`)
+var any pa4 = vp.vp_parse_add(`-X 1:2:3`)
+check(`parse bad type→nf`, type_of(pa4) == `notfound`)
+var any pa5 = vp.vp_parse_add(`-L`)
+check(`parse no spec→nf`, type_of(pa5) == `notfound`)
+var any pa6 = vp.vp_parse_add(``)
+check(`parse empty→nf`, type_of(pa6) == `notfound`)
+var any pa7 = vp.vp_parse_add(`  -D   1080  `)
+check(`parse trims`, type_of(pa7) == `dict` && to_string(dict_get(pa7, `spec`)) == `1080`)
+
+// ==================== 4. vp_spec_from_rule ====================
+print(`== spec from rule ==`)
+check(`spec -L`, vp.vp_spec_from_rule(mk_rule(1, `-L`, `127.0.0.1:8080`, `localhost:80`, 0, `0 B`, 1)) == `127.0.0.1:8080:localhost:80`)
+check(`spec -D`, vp.vp_spec_from_rule(mk_rule(2, `-D`, `127.0.0.1:1080`, `SOCKS5`, 0, `0 B`, 1)) == `127.0.0.1:1080`)
+check(`spec -R strips 远端`, vp.vp_spec_from_rule(mk_rule(3, `-R`, `远端 0.0.0.0:9000`, `localhost:9000`, 0, `0 B`, 1)) == `0.0.0.0:9000:localhost:9000`)
+
+// ==================== 5. vp_rule_line ====================
+print(`== rule line ==`)
+var string rl1 = vp.vp_rule_line(mk_rule(1, `-L`, `127.0.0.1:8080`, `localhost:80`, 3, `214 MB`, 1), `▸`)
+check(`line marker+type`, str_starts_with(rl1, `▸-L`) == 1)
+check(`line has local`, str_contains(rl1, `127.0.0.1:8080`) == 1)
+check(`line has target`, str_contains(rl1, `localhost:80`) == 1)
+check(`line has traffic`, str_contains(rl1, `214 MB`) == 1)
+check(`line enabled 启用`, str_contains(rl1, `启用`) == 1)
+var string rl2 = vp.vp_rule_line(mk_rule(2, `-D`, `127.0.0.1:1080`, `SOCKS5`, 0, `0 B`, 0), ` `)
+check(`line disabled 停用`, str_contains(rl2, `停用`) == 1)
+check(`line -D target SOCKS5`, str_contains(rl2, `SOCKS5`) == 1)
+
+// ==================== 6. vp_sort_rules ====================
+print(`== sort rules ==`)
+var list un = list_new()
+list_push(un, mk_rule(3, `-D`, `x`, `y`, 0, `0 B`, 1))
+list_push(un, mk_rule(1, `-L`, `x`, `y`, 0, `0 B`, 1))
+list_push(un, mk_rule(2, `-R`, `x`, `y`, 0, `0 B`, 1))
+var list so = vp.vp_sort_rules(un)
+check(`sort[0]=1`, dict_get(list_get(so, 0), `id`) == 1)
+check(`sort[1]=2`, dict_get(list_get(so, 1), `id`) == 2)
+check(`sort[2]=3`, dict_get(list_get(so, 2), `id`) == 3)
+
+// ==================== 7. render 空态 / 有规则 ====================
+print(`== render ==`)
+fwd.fwd_mock_enable()
+vp.vp_ensure()
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.vp_set(`msg`, ``)
+var list ln1 = vp.render()
+check(`empty header 0 条`, has_line(ln1, `转发规则（0 条）`))
+check(`empty 无规则 hint`, has_line(ln1, `（无规则）`))
+check(`empty col header`, has_line(ln1, `类型`))
+
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+var any ar1 = fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+check(`mock add -L ok`, type_of(ar1) != `notfound`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.vp_set(`msg`, ``)
+var list ln2 = vp.render()
+check(`render header 1 条`, has_line(ln2, `转发规则（1 条）`))
+check(`render shows -L`, has_line(ln2, `-L`))
+check(`render shows target`, has_line(ln2, `localhost:80`))
+check(`render cursor ▸`, has_line(ln2, `▸`))
+
+// ==================== 8a. browse → input（a）+ esc ====================
+print(`== on_key browse/input ==`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`msg`, ``)
+vp.on_key(`a`)
+check(`a → view input`, stv(`view`) == `input`)
+check(`a prefill -L `, stv(`inputbuf`) == `-L `)
+check(`a pending add`, stv(`pending_action`) == `add`)
+vp.on_key(`esc`)
+check(`esc → view browse`, stv(`view`) == `browse`)
+check(`esc msg 已取消输入`, stv(`msg`) == `已取消输入`)
+
+// 行编辑：逐键输入 + backspace + left/right
+vp.vp_set(`view`, `input`)
+vp.vp_set(`inputbuf`, ``)
+vp.vp_set(`inputpos`, 0)
+vp.on_key(`-`)
+vp.on_key(`D`)
+vp.on_key(` `)
+vp.on_key(`1`)
+check(`typing builds buf`, stv(`inputbuf`) == `-D 1`)
+check(`typing pos`, vp.vp_get(`inputpos`, 0) == 4)
+vp.on_key(`backspace`)
+check(`backspace buf`, stv(`inputbuf`) == `-D `)
+check(`backspace pos`, vp.vp_get(`inputpos`, 0) == 3)
+vp.on_key(`left`)
+check(`left pos`, vp.vp_get(`inputpos`, 0) == 2)
+vp.on_key(`home`)
+check(`home pos`, vp.vp_get(`inputpos`, 0) == 0)
+vp.on_key(`end`)
+check(`end pos`, vp.vp_get(`inputpos`, 0) == 3)
+
+// ==================== 8b. input 提交 add（mock 成功）====================
+print(`== on_key input submit ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`msg`, ``)
+vp.on_key(`a`)
+vp.vp_set(`inputbuf`, `-L 8080:localhost:80`)
+vp.vp_set(`inputpos`, 20)
+vp.on_key(`enter`)
+check(`submit → browse`, stv(`view`) == `browse`)
+check(`submit msg 已添加`, str_contains(stv(`msg`), `已添加`) == 1)
+check(`submit rule added`, list_size(fwd.fwd_rules_snapshot()) == 1)
+
+// 格式错误
+vp.on_key(`a`)
+vp.vp_set(`inputbuf`, `garbage`)
+vp.on_key(`enter`)
+check(`bad add → browse`, stv(`view`) == `browse`)
+check(`bad add msg 格式错误`, str_contains(stv(`msg`), `格式错误`) == 1)
+check(`bad add no rule`, list_size(fwd.fwd_rules_snapshot()) == 1)
+
+// 空输入
+vp.on_key(`a`)
+vp.vp_set(`inputbuf`, `   `)
+vp.on_key(`enter`)
+check(`empty submit msg 空输入`, str_contains(stv(`msg`), `空输入`) == 1)
+
+// ==================== 8c. browse → confirm（d）+ y 删除 ====================
+print(`== on_key confirm delete ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.vp_set(`msg`, ``)
+vp.on_key(`d`)
+check(`d → confirm`, stv(`view`) == `confirm`)
+check(`d confirm_text 删除规则`, str_contains(stv(`confirm_text`), `删除规则`) == 1)
+check(`d pending delete`, stv(`pending_action`) == `delete`)
+vp.on_key(`y`)
+check(`y → browse`, stv(`view`) == `browse`)
+check(`y msg 已删除`, str_contains(stv(`msg`), `已删除`) == 1)
+check(`y rule removed`, list_size(fwd.fwd_rules_snapshot()) == 0)
+
+// ==================== 8d. confirm 取消（n / esc）====================
+print(`== on_key confirm cancel ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.on_key(`d`)
+vp.on_key(`n`)
+check(`n → browse`, stv(`view`) == `browse`)
+check(`n rule kept`, list_size(fwd.fwd_rules_snapshot()) == 1)
+vp.on_key(`d`)
+vp.on_key(`esc`)
+check(`esc confirm → browse`, stv(`view`) == `browse`)
+check(`esc rule kept`, list_size(fwd.fwd_rules_snapshot()) == 1)
+
+// ==================== 8e. enter 启停切换 ====================
+print(`== on_key toggle ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.vp_set(`msg`, ``)
+vp.on_key(`enter`)
+check(`toggle msg 已停用`, str_contains(stv(`msg`), `已停用`) == 1)
+var list ts1 = fwd.fwd_rules_snapshot()
+check(`toggle enabled=0`, dict_get(list_get(ts1, 0), `enabled`) == 0)
+vp.on_key(`enter`)
+check(`toggle back msg 已启用`, str_contains(stv(`msg`), `已启用`) == 1)
+var list ts2 = fwd.fwd_rules_snapshot()
+check(`toggle back enabled=1`, dict_get(list_get(ts2, 0), `enabled`) == 1)
+
+// ==================== 8f. e 编辑（预填 + 重建）====================
+print(`== on_key edit ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`cursor`, 0)
+vp.vp_set(`msg`, ``)
+vp.on_key(`e`)
+check(`e → input`, stv(`view`) == `input`)
+check(`e pending edit`, stv(`pending_action`) == `edit`)
+check(`e prefill spec`, stv(`inputbuf`) == `127.0.0.1:8080:localhost:80`)
+vp.vp_set(`inputbuf`, `9090:localhost:90`)
+vp.on_key(`enter`)
+check(`edit → browse`, stv(`view`) == `browse`)
+check(`edit msg 已重建`, str_contains(stv(`msg`), `已重建`) == 1)
+var list es1 = fwd.fwd_rules_snapshot()
+check(`edit still 1 rule`, list_size(es1) == 1)
+check(`edit new local 9090`, str_contains(to_string(dict_get(list_get(es1, 0), `local`)), `9090`) == 1)
+
+// ==================== 8g. r 刷新 + ↑↓/home/end 选择 ====================
+print(`== on_key refresh / cursor ==`)
+fwd.fwd_shutdown()
+fwd.fwd_mock_enable()
+fwd.fwd_add_rule(`L`, `8080:localhost:80`)
+fwd.fwd_add_rule(`L`, `8081:localhost:81`)
+fwd.fwd_add_rule(`D`, `1080`)
+vp.vp_set(`view`, `browse`)
+vp.vp_set(`msg`, ``)
+vp.on_key(`r`)
+check(`r msg 已刷新`, stv(`msg`) == `已刷新`)
+vp.vp_set(`cursor`, 0)
+vp.on_key(`down`)
+check(`down → cursor 1`, vp.vp_get(`cursor`, 0) == 1)
+vp.on_key(`end`)
+check(`end → cursor last`, vp.vp_get(`cursor`, 0) == 2)
+vp.on_key(`down`)
+check(`down clamp last`, vp.vp_get(`cursor`, 0) == 2)
+vp.on_key(`home`)
+check(`home → 0`, vp.vp_get(`cursor`, 0) == 0)
+vp.on_key(`up`)
+check(`up clamp 0`, vp.vp_get(`cursor`, 0) == 0)
+
+// 清理
+fwd.fwd_shutdown()
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

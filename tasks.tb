@@ -145,6 +145,42 @@ function tasks_snapshot() :
     return out
 }
 
+// tasks_prune_done(keep)：清理已终结（非 active/queued）任务，仅保留最近 keep 条 → 返回移除条数。
+//   tasks tab `r` 键用（docs/02 §6.3：清理已完成超过 100 条的历史）。移除最旧者（done_ids 按 id 升序），
+//   id 空间不回收（NEXT_ID 单调，snapshot 迭代时跳过已移除项）。
+function tasks_prune_done(keep) :
+{
+    mutex_lock(MX_TASKS)
+    var list done_ids = list_new()
+    var int id = 1
+    while (id < NEXT_ID) {
+        var any tv = dict_get(REG, to_string(id))
+        if (type_of(tv) != `notfound`) {
+            var string st = to_string(dict_get(tv, `state`))
+            if (st != `active` && st != `queued`) {
+                list_push(done_ids, id)
+            }
+        }
+        id = id + 1
+    }
+    var int k = keep
+    if (k < 0) {
+        k = 0
+    }
+    var int removed = 0
+    var int n = list_size(done_ids)
+    if (n > k) {
+        var int i = 0
+        while (i < n - k) {
+            dict_remove(REG, to_string(list_get(done_ids, i)))
+            removed = removed + 1
+            i = i + 1
+        }
+    }
+    mutex_unlock(MX_TASKS)
+    return removed
+}
+
 // ==================== §9.2 环形日志 ====================
 
 // tasks_trunc_line：单行截断 LOG_LINE_CAP 字符（去掉尾随 CR/LF）
@@ -272,6 +308,21 @@ function format_speed(bps) :
         return tasks_one_decimal(bps, 1048576) + `MB/s`
     }
     return tasks_one_decimal(bps, 1073741824) + `GB/s`
+}
+
+// format_bytes(n)：1024 进制一位小数（<1KB → NB）——tasks tab 进度列显示 已传/总量
+function format_bytes(n) :
+{
+    if (n < 1024) {
+        return to_string(n) + `B`
+    }
+    if (n < 1048576) {
+        return tasks_one_decimal(n, 1024) + `KB`
+    }
+    if (n < 1073741824) {
+        return tasks_one_decimal(n, 1048576) + `MB`
+    }
+    return tasks_one_decimal(n, 1073741824) + `GB`
 }
 
 // tasks_format_secs(s)：<60 原样 Xs；否则 Xm Ys
