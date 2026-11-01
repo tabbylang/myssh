@@ -1,0 +1,349 @@
+// test_agent_proto.tb — agent_proto TLV 帧（§1）+ b64lines 信封（§2）单元测试（M6）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; vm.exe testcase\test_agent_proto.tb
+
+use agent_proto as p
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function eqhex(name, got, want) :
+{
+    check(name + `  got=` + got + ` want=` + want, got == want)
+}
+
+function eqstr(name, got, want) :
+{
+    check(name + `  got=` + got + ` want=` + want, got == want)
+}
+
+function hexof(s) :
+{
+    return stream_to_hexstr(s)
+}
+
+// 信封行列表拼接为单一喂入串（逐行已含 \n）。
+function join_lines(lines) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        s = s + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    return s
+}
+
+// ==================== §1 canonical TLV 帧 ====================
+
+print(`== msg_name ==`)
+eqstr(`name HELLO`, p.proto_msg_name(p.MSG_HELLO), `HELLO`)
+eqstr(`name NTF`, p.proto_msg_name(p.MSG_NTF), `NTF`)
+eqstr(`name SYNC_APPLY`, p.proto_msg_name(p.MSG_SYNC_APPLY), `SYNC_APPLY`)
+check(`name unknown`, p.proto_msg_name(0xFE) == `?254`)
+
+print(`== 常量 ==`)
+check(`PROTO_VERSION==1`, p.PROTO_VERSION == 1)
+check(`AGENT_VERSION nonempty`, str_byte_len(p.AGENT_VERSION) > 0)
+check(`MSG range 0x01..0x13`, p.MSG_HELLO == 1 && p.MSG_NTF == 0x13)
+
+print(`== 空帧精确布局 ==`)
+// HELLO(0x01) msg_id=0 fc=0 → 01 00000000 0000
+var stream e0 = p.proto_build_frame(p.MSG_HELLO, 0, list_new())
+eqhex(`empty frame`, hexof(e0), `01000000000000`)
+check(`empty frame size 7`, stream_size(e0) == 7)
+
+print(`== PING 帧精确布局（锁定 wire 格式）==`)
+// PING(0x03) msg_id=1 fc=1 field{tag=NONCE(0x04), u32=AABBCCDD}
+var list pf = list_new()
+list_push(pf, p.proto_field_u32(p.TAG_NONCE, 0xAABBCCDD))
+var stream fp = p.proto_build_frame(p.MSG_PING, 1, pf)
+eqhex(`ping frame`, hexof(fp), `030000000100010400000004aabbccdd`)
+
+print(`== 全 msg_type 往返 ==`)
+var int t = 1
+while (t <= 0x13) {
+    var list fs = list_new()
+    list_push(fs, p.proto_field_str(p.TAG_PATH, `/tmp/x`))
+    var stream fr = p.proto_build_frame(t, 100 + t, fs)
+    var any parsed = p.proto_parse_frame(fr)
+    check(`rt type ` + to_string(t) + ` is dict`, type_of(parsed) != `notfound`)
+    if (type_of(parsed) != `notfound`) {
+        check(`rt type ` + to_string(t), dict_get(parsed, `type`) == t)
+        check(`rt msg_id ` + to_string(t), dict_get(parsed, `msg_id`) == 100 + t)
+        check(`rt fc ` + to_string(t), list_size(dict_get(parsed, `fields`)) == 1)
+    }
+    t = t + 1
+}
+
+print(`== msg_id 回带（边界值）==`)
+var list ids = list_new()
+list_push(ids, 0)
+list_push(ids, 1)
+list_push(ids, 0x7FFFFFFF)
+list_push(ids, 0xFFFFFFFF)
+var int ii = 0
+while (ii < list_size(ids)) {
+    var int mid = list_get(ids, ii)
+    var stream fr2 = p.proto_build_frame(p.MSG_NOOP, mid, list_new())
+    var any pr2 = p.proto_parse_frame(fr2)
+    check(`msg_id rt ` + to_string(mid), type_of(pr2) != `notfound` && dict_get(pr2, `msg_id`) == mid)
+    ii = ii + 1
+}
+
+print(`== 字段类型往返 ==`)
+var list tf = list_new()
+list_push(tf, p.proto_field_u8(p.TAG_STATE, 200))
+list_push(tf, p.proto_field_u32(p.TAG_PID, 0x11223344))
+list_push(tf, p.proto_field_u64(p.TAG_SIZE, 0x0102030405060708))
+list_push(tf, p.proto_field_str(p.TAG_PATH, `/home/u/file name.txt`))
+list_push(tf, p.proto_field_bool(p.TAG_OK, true))
+list_push(tf, p.proto_field_bool(p.TAG_TRUNCATE, false))
+var stream tf_fr = p.proto_build_frame(p.MSG_STAT, 7, tf)
+var any tf_pr = p.proto_parse_frame(tf_fr)
+check(`typed frame parsed`, type_of(tf_pr) != `notfound`)
+var list tfields = dict_get(tf_pr, `fields`)
+check(`typed fc==6`, list_size(tfields) == 6)
+check(`u8 value 200`, p.proto_val_u8(p.proto_get_field(tfields, p.TAG_STATE)) == 200)
+check(`u32 value`, p.proto_val_u32(p.proto_get_field(tfields, p.TAG_PID)) == 0x11223344)
+check(`u64 value`, p.proto_val_u64(p.proto_get_field(tfields, p.TAG_SIZE)) == 0x0102030405060708)
+eqstr(`str value`, p.proto_val_str(p.proto_get_field(tfields, p.TAG_PATH)), `/home/u/file name.txt`)
+check(`bool true`, p.proto_val_u8(p.proto_get_field(tfields, p.TAG_OK)) == 1)
+check(`bool false`, p.proto_val_u8(p.proto_get_field(tfields, p.TAG_TRUNCATE)) == 0)
+
+print(`== 二进制安全（value 含 NUL）==`)
+var list bf = list_new()
+list_push(bf, p.proto_field_str(p.TAG_DATA, `a` + chr(0) + `b`))
+var stream bf_fr = p.proto_build_frame(p.MSG_WRITE_CHUNK, 9, bf)
+var any bf_pr = p.proto_parse_frame(bf_fr)
+check(`nul frame parsed`, type_of(bf_pr) != `notfound`)
+eqhex(`nul value bytes`, hexof(p.proto_get_field(dict_get(bf_pr, `fields`), p.TAG_DATA)), `610062`)
+
+print(`== 嵌套 TLV（caps）==`)
+var list caps = list_new()
+list_push(caps, p.proto_field_str(p.TAG_NAME, `base64`))
+list_push(caps, p.proto_field_u8(p.TAG_OK, 1))
+list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
+var list hf = list_new()
+list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
+list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `0.6.0-m6`))
+list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
+var stream hfr = p.proto_build_frame(p.MSG_HELLO, 0, hf)
+var any hpr = p.proto_parse_frame(hfr)
+check(`hello parsed`, type_of(hpr) != `notfound`)
+var list hfields = dict_get(hpr, `fields`)
+check(`hello proto_ver`, p.proto_val_u8(p.proto_get_field(hfields, p.TAG_PROTO_VER)) == 1)
+eqstr(`hello agent_ver`, p.proto_val_str(p.proto_get_field(hfields, p.TAG_AGENT_VER)), `0.6.0-m6`)
+var any caps_val = p.proto_get_field(hfields, p.TAG_CAPS)
+check(`caps present`, type_of(caps_val) != `notfound`)
+var any sub = p.proto_decode_fields(caps_val)
+check(`caps decode is list`, type_of(sub) != `notfound`)
+check(`caps sub count==3`, list_size(sub) == 3)
+eqstr(`caps sub0 name`, p.proto_val_str(dict_get(list_get(sub, 0), `value`)), `base64`)
+
+print(`== 列表字段（多 ENTRY，重复 tag）==`)
+var list entries = list_new()
+var int k = 0
+while (k < 3) {
+    var list one = list_new()
+    list_push(one, p.proto_field_str(p.TAG_NAME, `f` + to_string(k)))
+    list_push(one, p.proto_field_u64(p.TAG_SIZE, k * 100))
+    list_push(one, p.proto_field_bool(p.TAG_IS_DIR, false))
+    list_push(entries, p.proto_field_list(p.TAG_ENTRY, one))
+    k = k + 1
+}
+var stream lfr = p.proto_build_frame(p.MSG_LIST, 3, entries)
+var any lpr = p.proto_parse_frame(lfr)
+var list lentries = p.proto_get_field_all(dict_get(lpr, `fields`), p.TAG_ENTRY)
+check(`entry count==3`, list_size(lentries) == 3)
+var any e1 = p.proto_decode_fields(list_get(lentries, 1))
+eqstr(`entry1 name`, p.proto_val_str(p.proto_get_field(e1, p.TAG_NAME)), `f1`)
+check(`entry1 size`, p.proto_val_u64(p.proto_get_field(e1, p.TAG_SIZE)) == 100)
+
+print(`== 字段检索助手 ==`)
+check(`get_field missing → nf`, type_of(p.proto_get_field(dict_get(lpr, `fields`), p.TAG_HASH)) == `notfound`)
+check(`frame_field 命中 ENTRY`, type_of(p.proto_frame_field(lpr, p.TAG_ENTRY)) != `notfound`)
+check(`frame_field 未命中 → nf`, type_of(p.proto_frame_field(lpr, p.TAG_HASH)) == `notfound`)
+check(`get_field_all empty`, list_size(p.proto_get_field_all(list_new(), p.TAG_PATH)) == 0)
+
+print(`== encode/decode_fields 往返 ==`)
+var list sf = list_new()
+list_push(sf, p.proto_field_str(p.TAG_CMD, `ls`))
+list_push(sf, p.proto_field_u32(p.TAG_CODE, 42))
+var stream senc = p.proto_encode_fields(sf)
+var any sdec = p.proto_decode_fields(senc)
+check(`decode_fields is list`, type_of(sdec) != `notfound`)
+check(`decode_fields count==2`, list_size(sdec) == 2)
+eqstr(`decode cmd`, p.proto_val_str(p.proto_get_field(sdec, p.TAG_CMD)), `ls`)
+check(`decode code`, p.proto_val_u32(p.proto_get_field(sdec, p.TAG_CODE)) == 42)
+
+print(`== 损坏帧 → nf ==`)
+// 过短（<7B）
+check(`short frame nf`, type_of(p.proto_parse_frame(hexstr_to_stream(`0100`))) == `notfound`)
+check(`empty stream nf`, type_of(p.proto_parse_frame(stream_new())) == `notfound`)
+// 截断：PING 帧去掉末字节
+var stream trunc = stream_slice(fp, 0, stream_size(fp) - 1)
+check(`truncated nf`, type_of(p.proto_parse_frame(trunc)) == `notfound`)
+// 多余尾字节：PING 帧 + 00
+var list extra = list_new()
+list_extend(extra, fp)
+list_push(extra, 0)
+check(`trailing byte nf`, type_of(p.proto_parse_frame(list_to_stream(extra))) == `notfound`)
+// field_count 声称 5 但仅 1 field（构造：改 fc 字节）
+var list bad = list_new()
+list_extend(bad, fp)
+// fc 位于 offset 5,6；将 offset5 设为 0，offset6 设为 5
+var stream bads = list_to_stream(bad)
+var list bad2 = list_new()
+var int bi = 0
+while (bi < stream_size(bads)) {
+    if (bi == 6) {
+        list_push(bad2, 5)
+    } else {
+        list_push(bad2, stream_get(bads, bi))
+    }
+    bi = bi + 1
+}
+check(`fc overflow nf`, type_of(p.proto_parse_frame(list_to_stream(bad2))) == `notfound`)
+
+print(`== value 解释器边界 ==`)
+check(`val_u8 empty → nf`, type_of(p.proto_val_u8(stream_new())) == `notfound`)
+check(`val_u32 short → nf`, type_of(p.proto_val_u32(hexstr_to_stream(`0102`))) == `notfound`)
+check(`val_u64 short → nf`, type_of(p.proto_val_u64(hexstr_to_stream(`01020304`))) == `notfound`)
+
+// ==================== §2 b64lines 信封 ====================
+
+// 共享样本：小帧（单片）+ 大帧（多片）
+var list s1f = list_new()
+list_push(s1f, p.proto_field_str(p.TAG_PATH, `/tmp/small`))
+var stream s1fr = p.proto_build_frame(p.MSG_STAT, 5, s1f)
+var string big = ``
+var int z = 0
+while (z < 2000) {
+    big = big + `A`
+    z = z + 1
+}
+var list mf = list_new()
+list_push(mf, p.proto_field_str(p.TAG_DATA, big))
+var stream mfr = p.proto_build_frame(p.MSG_WRITE_CHUNK, 11, mf)
+
+print(`== 信封：单片往返 ==`)
+p.proto_reassembly_reset()
+var list env1 = p.proto_encode_envelope(1, s1fr)
+check(`single part → 1 line`, list_size(env1) == 1)
+var string ln1 = to_string(list_get(env1, 0))
+check(`line header "F 1 0 1 "`, str_sub(ln1, 0, 8) == `F 1 0 1 `)
+var list lsp = str_split(ln1, `\n`)
+check(`line trailing newline`, list_size(lsp) == 2 && to_string(list_get(lsp, 1)) == ``)
+var list fed1 = p.proto_feed(join_lines(env1))
+check(`feed → 1 frame`, list_size(fed1) == 1)
+var any f1 = list_get(fed1, 0)
+check(`frame type STAT`, dict_get(f1, `type`) == p.MSG_STAT)
+check(`frame msg_id 5`, dict_get(f1, `msg_id`) == 5)
+eqstr(`frame path`, p.proto_val_str(p.proto_frame_field(f1, p.TAG_PATH)), `/tmp/small`)
+check(`no env error`, p.proto_env_error() == 0)
+
+print(`== 信封：多片重组 ==`)
+p.proto_reassembly_reset()
+var list envm = p.proto_encode_envelope(2, mfr)
+check(`multi part >1`, list_size(envm) > 1)
+var list fedm = p.proto_feed(join_lines(envm))
+check(`multi → 1 frame`, list_size(fedm) == 1)
+eqstr(`multi data roundtrip`, p.proto_val_str(p.proto_frame_field(list_get(fedm, 0), p.TAG_DATA)), big)
+check(`multi no error`, p.proto_env_error() == 0)
+
+print(`== 信封：乱序片重组 ==`)
+p.proto_reassembly_reset()
+var list envo = p.proto_encode_envelope(3, mfr)
+var string rev = ``
+var int ro = list_size(envo) - 1
+while (ro >= 0) {
+    rev = rev + to_string(list_get(envo, ro))
+    ro = ro - 1
+}
+var list fedo = p.proto_feed(rev)
+check(`out-of-order → 1 frame`, list_size(fedo) == 1)
+eqstr(`out-of-order data`, p.proto_val_str(p.proto_frame_field(list_get(fedo, 0), p.TAG_DATA)), big)
+
+print(`== 信封：重复片幂等 ==`)
+p.proto_reassembly_reset()
+var list envd = p.proto_encode_envelope(4, mfr)
+var string dupfeed = to_string(list_get(envd, 0)) + to_string(list_get(envd, 0)) + to_string(list_get(envd, 1)) + to_string(list_get(envd, 2))
+var list fedd = p.proto_feed(dupfeed)
+check(`dup part → 1 frame`, list_size(fedd) == 1)
+eqstr(`dup part data ok`, p.proto_val_str(p.proto_frame_field(list_get(fedd, 0), p.TAG_DATA)), big)
+
+print(`== 信封：跨 feed 半行缓冲 ==`)
+p.proto_reassembly_reset()
+var list envh = p.proto_encode_envelope(7, s1fr)
+var string full = to_string(list_get(envh, 0))
+var string hp1 = str_sub(full, 0, 8)
+var string hp2 = str_sub(full, 8, str_byte_len(full))
+var list fedh1 = p.proto_feed(hp1)
+check(`partial feed → 0 frames`, list_size(fedh1) == 0)
+var list fedh2 = p.proto_feed(hp2)
+check(`completed feed → 1 frame`, list_size(fedh2) == 1)
+eqstr(`half-line path`, p.proto_val_str(p.proto_frame_field(list_get(fedh2, 0), p.TAG_PATH)), `/tmp/small`)
+
+print(`== 信封：非 F 行容错 ==`)
+p.proto_reassembly_reset()
+var list fednf = p.proto_feed(`K keepalive\nrandom junk\n\n`)
+check(`non-F → 0 frames`, list_size(fednf) == 0)
+check(`non-F → no error`, p.proto_env_error() == 0)
+
+print(`== 信封：分片上限 ==`)
+p.proto_reassembly_reset()
+p.proto_feed(`F 99 0 5000 AAAA\n`)
+check(`total>4096 → env error`, p.proto_env_error() == 1)
+
+print(`== 信封：未完成桶上限 ==`)
+p.proto_reassembly_reset()
+var string bl = ``
+var int bq = 0
+while (bq < 9) {
+    bl = bl + `F ` + to_string(1000 + bq) + ` 0 2 AAAA\n`
+    bq = bq + 1
+}
+p.proto_feed(bl)
+check(`>8 buckets → env error`, p.proto_env_error() == 1)
+
+print(`== 信封：单行超长 ==`)
+p.proto_reassembly_reset()
+var string longline = `F 5 0 1 `
+var int lc = 0
+while (lc < 1200) {
+    longline = longline + `A`
+    lc = lc + 1
+}
+p.proto_feed(longline + `\n`)
+check(`line>1100 → env error`, p.proto_env_error() == 1)
+
+print(`== 信封：损坏帧 → env error ==`)
+p.proto_reassembly_reset()
+p.proto_feed(`F 6 0 1 QQ==\n`)
+check(`corrupt frame → env error`, p.proto_env_error() == 1)
+
+print(`== 信封：reset 清空 ==`)
+p.proto_reassembly_reset()
+check(`post-reset error cleared`, p.proto_env_error() == 0)
+var list fedagain = p.proto_feed(join_lines(p.proto_encode_envelope(8, s1fr)))
+check(`post-reset feed works`, list_size(fedagain) == 1)
+
+print(``)
+print(`=================================`)
+print(`PASS=` + to_string(__pass) + `  FAIL=` + to_string(__fail))
+if (__fail == 0) {
+    print(`ALL AGENT_PROTO TESTS PASSED`)
+} else {
+    print(`SOME TESTS FAILED`)
+}

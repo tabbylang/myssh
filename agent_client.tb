@@ -1,0 +1,1609 @@
+// agent_client.tb — L3 扩展协议会话管理（docs/03 §4 状态机 + §8-10 高层 op）
+//
+// 职责：agent.sh 的部署/启动/握手状态机、请求-响应关联、NTF 路由、NOOP 心跳、
+//   远端任务终止扫描，以及 tasks/RPC/sync 三族高层操作（§8-10）。
+//
+// 关键架构（已核实）：agent channel 独立读泵——conn_collect_channel_events 仅抽 shell_id
+//   channel，故 agent channel 数据不经 dispatch_event。agent_poll 在 main.tick_timers 内每帧
+//   调用，直接读自有 channel 的 rxq（镜像 fwd_pump_chan_to_local）；steady-state 全非阻塞。
+//   仅 chan_open_session（STARTING 一次性）与 agent_request（用户触发、有界超时）为阻塞调用。
+//
+// 离线可测：AGENT_MOCK seam（镜像 fwd_mock）——mock 模式下 channel/sftp/transport 全部旁路，
+//   测试注入信封收包、捕获发包、推进 mock 时钟，覆盖状态机迁移与请求/响应关联。
+//
+// 设计依据：docs/03-扩展协议层设计.md §4/§7/§8/§9/§10/§13。
+
+use agent_proto as proto
+use ssh_channel as ch
+use ssh_conn as conn
+use sftp
+use tasks
+
+// sync 续传状态持久化用（§9.4）：与 config.tb 同源 json 插件（plugin_load 幂等，重复加载安全）。
+plugin_load(`json`)
+
+// notfound 哨兵
+var dict __AGENT_NF_SRC = dict_new()
+
+function agent_nf() :
+{
+    return dict_get(__AGENT_NF_SRC, `__agent_missing__`)
+}
+
+// ==================== 常量 / 超时（§13）====================
+
+var int AGENT_OPEN_TIMEOUT_MS = 8000      // chan_open_session 有界阻塞
+var int AGENT_EXEC_TIMEOUT_MS = 5000      // chan_request_exec 有界阻塞
+var int AGENT_HELLO_TIMEOUT_MS = 10000    // STARTING 等 HELLO（§13：超时→ABSENT）
+
+// 部署路径（v1：CWD 相对源 + SFTP 相对远端 home；exec 用 ~ 由 shell 展开）
+var string AGENT_LOCAL_SH = `agent.sh`
+var string AGENT_REMOTE_DIR = `.myssh-agent`
+var string AGENT_REMOTE_SH = `.myssh-agent/agent.sh`
+var string AGENT_EXEC_CMD = `sh ~/.myssh-agent/agent.sh`
+
+var int AGENT_HB_SEC = 15                 // NOOP 心跳间隔（config agent_heartbeat_sec 覆盖）
+
+// ==================== 会话模块状态（§4.2）====================
+
+var dict SESSION = dict_new()      // state/chan_id/agent_ver/proto_ver/caps/frame_seq/msg_seq/deploy_task/error/start_ms/last_hb_ms/hb_miss
+var dict REPLY_WAIT = dict_new()   // to_string(msg_id) → {type, sent_ms, timeout_ms, done, response}
+var list NTF_EVENTS = list_new()   // 已路由的 NTF 帧（agent_take_ntf 抽干）
+var int AGENT_INIT = 0
+
+// ==================== AGENT_MOCK 层（离线单测；正常运行 AGENT_MOCK==0）====================
+
+var int AGENT_MOCK = 0
+var list AGENT_MOCK_RX = list_new()      // 注入的信封收包（stream）
+var list AGENT_MOCK_SENT = list_new()    // 捕获的发包（stream）
+var list AGENT_MOCK_EXEC = list_new()    // 捕获的 exec 命令
+var int AGENT_MOCK_CHAN = 990001         // 假 channel id
+var int AGENT_MOCK_OPEN_FAIL = 0         // 1 → chan_open 返回 nf
+var int AGENT_MOCK_SEND_FAIL = 0         // 1 → chan_send 返回 nf（模拟传输死）
+var int AGENT_MOCK_DEPLOY_DONE = 0       // 1 → 部署完成（推进 DEPLOYING→STARTING）
+var int AGENT_MOCK_DEAD = 0              // 1 → 本帧 recv 视为 channel 关闭
+var int AGENT_MOCK_NOW_MS = 1000000      // mock 墙钟
+
+// ==================== 时钟（mock 可控，real 走 timestamp_ms）====================
+
+function agent_now_ms() :
+{
+    if (AGENT_MOCK == 1) {
+        return AGENT_MOCK_NOW_MS
+    }
+    return timestamp_ms()
+}
+
+// ==================== 初始化 / 重置 ====================
+
+function agent_reset() :
+{
+    dict_set(SESSION, `state`, `absent`)
+    dict_set(SESSION, `chan_id`, -1)
+    dict_set(SESSION, `agent_ver`, ``)
+    dict_set(SESSION, `proto_ver`, 0)
+    dict_set(SESSION, `caps`, list_new())
+    dict_set(SESSION, `frame_seq`, 1)
+    dict_set(SESSION, `msg_seq`, 1)
+    dict_set(SESSION, `deploy_task`, -1)
+    dict_set(SESSION, `error`, ``)
+    dict_set(SESSION, `start_ms`, 0)
+    dict_set(SESSION, `last_hb_ms`, 0)
+    dict_set(SESSION, `hb_miss`, 0)
+    dict_clear(REPLY_WAIT)
+    NTF_EVENTS = list_new()
+    proto.proto_reassembly_reset()
+    return 0
+}
+
+function agent_ensure() :
+{
+    if (AGENT_INIT == 1) {
+        return 0
+    }
+    AGENT_INIT = 1
+    agent_reset()
+    return 0
+}
+
+// config agent_heartbeat_sec 注入（main.tb 连接建立后调用）
+function agent_set_heartbeat(sec) :
+{
+    if (sec > 0) {
+        AGENT_HB_SEC = sec
+    }
+    return 0
+}
+
+// 部署源路径覆盖（config agent_source；v1 可选）
+function agent_set_source(local_path) :
+{
+    var string p = to_string(local_path)
+    if (str_byte_len(p) > 0) {
+        AGENT_LOCAL_SH = p
+    }
+    return 0
+}
+
+// ==================== 只读快照（view_agent 渲染）====================
+
+function agent_state() :
+{
+    agent_ensure()
+    var dict out = dict_new()
+    dict_set(out, `state`, dict_get(SESSION, `state`))
+    dict_set(out, `chan_id`, dict_get(SESSION, `chan_id`))
+    dict_set(out, `agent_ver`, dict_get(SESSION, `agent_ver`))
+    dict_set(out, `proto_ver`, dict_get(SESSION, `proto_ver`))
+    dict_set(out, `error`, dict_get(SESSION, `error`))
+    dict_set(out, `hb_miss`, dict_get(SESSION, `hb_miss`))
+    var any caps = dict_get(SESSION, `caps`)
+    if (type_of(caps) == `list`) {
+        dict_set(out, `caps_count`, list_size(caps))
+    } else {
+        dict_set(out, `caps_count`, 0)
+    }
+    dict_set(out, `ready`, 0)
+    if (to_string(dict_get(SESSION, `state`)) == `ready`) {
+        dict_set(out, `ready`, 1)
+    }
+    return out
+}
+
+function agent_is_ready() :
+{
+    agent_ensure()
+    if (to_string(dict_get(SESSION, `state`)) == `ready`) {
+        return 1
+    }
+    return 0
+}
+
+// ==================== mock 控制辅助 ====================
+
+function agent_mock_reset() :
+{
+    AGENT_MOCK_RX = list_new()
+    AGENT_MOCK_SENT = list_new()
+    AGENT_MOCK_EXEC = list_new()
+    AGENT_MOCK_CHAN = 990001
+    AGENT_MOCK_OPEN_FAIL = 0
+    AGENT_MOCK_SEND_FAIL = 0
+    AGENT_MOCK_DEPLOY_DONE = 0
+    AGENT_MOCK_DEAD = 0
+    AGENT_MOCK_NOW_MS = 1000000
+    return 0
+}
+
+function agent_mock_enable() :
+{
+    AGENT_MOCK = 1
+    agent_mock_reset()
+    agent_reset()
+    return 0
+}
+
+function agent_mock_disable() :
+{
+    AGENT_MOCK = 0
+    return 0
+}
+
+// 注入信封收包（string/stream；模拟 agent→client 的 channel 数据）
+function agent_mock_inject(data) :
+{
+    var any ds = data
+    if (type_of(data) == `string`) {
+        ds = str_to_stream(data)
+    }
+    if (type_of(data) == `list`) {
+        ds = list_to_stream(data)
+    }
+    list_push(AGENT_MOCK_RX, ds)
+    return 0
+}
+
+// 取出并清空已捕获的发包 → stream
+function agent_mock_take_sent() :
+{
+    var stream out = stream_new()
+    var int i = 0
+    while (i < list_size(AGENT_MOCK_SENT)) {
+        out = stream_concat(out, list_get(AGENT_MOCK_SENT, i))
+        i = i + 1
+    }
+    AGENT_MOCK_SENT = list_new()
+    return out
+}
+
+function agent_mock_deploy_done() :
+{
+    AGENT_MOCK_DEPLOY_DONE = 1
+    return 0
+}
+
+function agent_mock_open_fail(n) :
+{
+    AGENT_MOCK_OPEN_FAIL = n
+    return 0
+}
+
+function agent_mock_send_fail(n) :
+{
+    AGENT_MOCK_SEND_FAIL = n
+    return 0
+}
+
+function agent_mock_inject_dead() :
+{
+    AGENT_MOCK_DEAD = 1
+    return 0
+}
+
+function agent_mock_advance_ms(n) :
+{
+    AGENT_MOCK_NOW_MS = AGENT_MOCK_NOW_MS + n
+    return 0
+}
+
+function agent_mock_exec_cmds() :
+{
+    return AGENT_MOCK_EXEC
+}
+
+// ==================== channel 收发 wrapper（mock 感知）====================
+
+function agent_chan_open() :
+{
+    if (AGENT_MOCK == 1) {
+        if (AGENT_MOCK_OPEN_FAIL == 1) {
+            return agent_nf()
+        }
+        return AGENT_MOCK_CHAN
+    }
+    return ch.chan_open_session(AGENT_OPEN_TIMEOUT_MS)
+}
+
+function agent_chan_exec(cid, cmd) :
+{
+    if (AGENT_MOCK == 1) {
+        list_push(AGENT_MOCK_EXEC, to_string(cmd))
+        return 0
+    }
+    return ch.chan_request_exec(cid, cmd, AGENT_EXEC_TIMEOUT_MS)
+}
+
+// → 已发字节(int) | `blocked` | nf（传输错误）
+function agent_chan_send(cid, data) :
+{
+    if (AGENT_MOCK == 1) {
+        if (AGENT_MOCK_SEND_FAIL == 1) {
+            return agent_nf()
+        }
+        list_push(AGENT_MOCK_SENT, data)
+        return stream_size(data)
+    }
+    return ch.chan_send_data(cid, data)
+}
+
+function agent_chan_close(cid) :
+{
+    if (AGENT_MOCK == 1) {
+        return 0
+    }
+    return ch.chan_close(cid)
+}
+
+// ==================== 发送：msg_id / frame_seq / 信封 ====================
+
+function agent_next_msg_id() :
+{
+    var int m = dict_get(SESSION, `msg_seq`)
+    dict_set(SESSION, `msg_seq`, m + 1)
+    return m
+}
+
+// 编码整帧 → 信封 → channel 发送。→ 1 成功 | 0 传输失败（nf）
+function agent_send_frame(frame_stream) :
+{
+    var int fid = dict_get(SESSION, `frame_seq`)
+    dict_set(SESSION, `frame_seq`, fid + 1)
+    var list lines = proto.proto_encode_envelope(fid, frame_stream)
+    var string all = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        all = all + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    var any rc = agent_chan_send(dict_get(SESSION, `chan_id`), str_to_stream(all))
+    if (type_of(rc) == `notfound`) {
+        return 0
+    }
+    return 1
+}
+
+// 默认请求超时（§13 矩阵）
+function agent_default_timeout(mt) :
+{
+    if (mt == proto.MSG_PING) {
+        return 5000
+    }
+    if (mt == proto.MSG_TASK_START) {
+        return 30000
+    }
+    if (mt == proto.MSG_SYNC_MANIFEST) {
+        return 15000
+    }
+    if (mt == proto.MSG_RPC) {
+        return 15000
+    }
+    return 10000
+}
+
+// ==================== 接收：读泵 + 路由 ====================
+
+function agent_merge_frames(dst, src) :
+{
+    var int i = 0
+    while (i < list_size(src)) {
+        list_push(dst, list_get(src, i))
+        i = i + 1
+    }
+    return 0
+}
+
+// 处理单个 channel 事件 → 1 若会话已死（信封错误/eof/close），0 否则
+function agent_handle_chan_event(e) :
+{
+    var string ek = to_string(dict_get(e, `kind`))
+    if (ek == `data`) {
+        var stream dd = dict_get(e, `data`)
+        var int cid = dict_get(SESSION, `chan_id`)
+        if (cid >= 0 && AGENT_MOCK == 0) {
+            ch.chan_consumed(cid, stream_size(dd))
+        }
+        var list frames = proto.proto_feed(dd)
+        if (proto.proto_env_error() == 1) {
+            dict_set(SESSION, `error`, `信封协议错误`)
+            agent_to_absent()
+            return 1
+        }
+        var int k = 0
+        while (k < list_size(frames)) {
+            agent_route_frame(list_get(frames, k))
+            k = k + 1
+        }
+        return 0
+    }
+    if (ek == `stderr`) {
+        var int cid2 = dict_get(SESSION, `chan_id`)
+        if (cid2 >= 0 && AGENT_MOCK == 0) {
+            ch.chan_consumed(cid2, stream_size(dict_get(e, `data`)))
+        }
+        return 0
+    }
+    if (ek == `eof` || ek == `close` || ek == `exit_status`) {
+        dict_set(SESSION, `error`, `agent channel 关闭`)
+        agent_to_absent()
+        return 1
+    }
+    return 0
+}
+
+// 非阻塞读泵（agent_poll steady-state）：抽干自有 channel rxq → proto_feed → 路由。
+//   镜像 fwd_pump_chan_to_local：直接读 rxq（conn_drain_events 已 chan_dispatch 填充）。
+function agent_recv_pump() :
+{
+    if (AGENT_MOCK == 1) {
+        var list rx = AGENT_MOCK_RX
+        AGENT_MOCK_RX = list_new()
+        var int i = 0
+        while (i < list_size(rx)) {
+            var dict e = dict_new()
+            dict_set(e, `kind`, `data`)
+            dict_set(e, `data`, list_get(rx, i))
+            if (agent_handle_chan_event(e) == 1) {
+                return 0
+            }
+            i = i + 1
+        }
+        if (AGENT_MOCK_DEAD == 1) {
+            AGENT_MOCK_DEAD = 0
+            dict_set(SESSION, `error`, `agent channel 关闭`)
+            agent_to_absent()
+        }
+        return 0
+    }
+    var int cid = dict_get(SESSION, `chan_id`)
+    if (cid < 0) {
+        return 0
+    }
+    var any chv = ch.chan_get(cid)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    var list q = dict_get(chv, `rxq`)
+    var int n = list_size(q)
+    if (n == 0) {
+        return 0
+    }
+    dict_set(chv, `rxq`, list_new())
+    var int j = 0
+    while (j < n) {
+        if (agent_handle_chan_event(list_get(q, j)) == 1) {
+            return 0
+        }
+        j = j + 1
+    }
+    return 0
+}
+
+// 阻塞读泵（agent_request 等待响应）：real 走 chan_next_event（泵 transport + 取一事件）；
+//   mock 走单趟 recv_pump（RX 已预注入）。
+function agent_pump_blocking(timeout_ms) :
+{
+    if (AGENT_MOCK == 1) {
+        agent_recv_pump()
+        return 0
+    }
+    var int cid = dict_get(SESSION, `chan_id`)
+    if (cid < 0) {
+        return 0
+    }
+    var any e = ch.chan_next_event(cid, timeout_ms)
+    if (type_of(e) == `notfound`) {
+        return 0
+    }
+    agent_handle_chan_event(e)
+    return 0
+}
+
+// 帧路由：HELLO 握手 / msg_id!=0 响应关联 / msg_id==0 NTF
+function agent_route_frame(frame) :
+{
+    var int mt = dict_get(frame, `type`)
+    var int mid = dict_get(frame, `msg_id`)
+    if (mt == proto.MSG_HELLO) {
+        agent_handle_hello(frame)
+        return 0
+    }
+    if (mid != 0) {
+        agent_resolve_reply(mid, frame)
+        return 0
+    }
+    agent_handle_ntf(frame)
+    return 0
+}
+
+function agent_handle_hello(frame) :
+{
+    var list fields = dict_get(frame, `fields`)
+    var any pv = proto.proto_get_field(fields, proto.TAG_PROTO_VER)
+    if (type_of(pv) != `notfound`) {
+        dict_set(SESSION, `proto_ver`, proto.proto_val_u8(pv))
+    }
+    var any av = proto.proto_get_field(fields, proto.TAG_AGENT_VER)
+    if (type_of(av) != `notfound`) {
+        dict_set(SESSION, `agent_ver`, proto.proto_val_str(av))
+    }
+    var any cv = proto.proto_get_field(fields, proto.TAG_CAPS)
+    if (type_of(cv) != `notfound`) {
+        var any caps = proto.proto_decode_fields(cv)
+        if (type_of(caps) != `notfound`) {
+            dict_set(SESSION, `caps`, caps)
+        }
+    }
+    dict_set(SESSION, `state`, `ready`)
+    dict_set(SESSION, `last_hb_ms`, agent_now_ms())
+    dict_set(SESSION, `hb_miss`, 0)
+    agent_send_hello()
+    return 0
+}
+
+// client 侧 HELLO（收到 agent HELLO 后回发，§7.1）
+function agent_send_hello() :
+{
+    var list caps = list_new()
+    list_push(caps, proto.proto_field_str(proto.TAG_NAME, `base64`))
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u8(proto.TAG_PROTO_VER, proto.PROTO_VERSION))
+    list_push(fields, proto.proto_field_str(proto.TAG_AGENT_VER, proto.AGENT_VERSION))
+    list_push(fields, proto.proto_field_list(proto.TAG_CAPS, caps))
+    agent_send_frame(proto.proto_build_frame(proto.MSG_HELLO, 0, fields))
+    return 0
+}
+
+function agent_resolve_reply(mid, frame) :
+{
+    var any rv = dict_get(REPLY_WAIT, to_string(mid))
+    if (type_of(rv) == `notfound`) {
+        return 0
+    }
+    dict_set(rv, `done`, 1)
+    dict_set(rv, `response`, frame)
+    return 0
+}
+
+function agent_handle_ntf(frame) :
+{
+    // NTF(TASK_STATUS)：解 TAG_ENTRY 子 TLV{PID/STATE/EXIT_CODE} → 回写 tasks 注册表（§8.1），
+    //   使 tasks tab 与 view_agent 任务面板「同源快照」均见远端任务终态（docs/02 §6.5）。
+    var list fields = dict_get(frame, `fields`)
+    var list entries = proto.proto_get_field_all(fields, proto.TAG_ENTRY)
+    if (list_size(entries) > 0) {
+        var list snap = tasks.tasks_snapshot()
+        var int i = 0
+        while (i < list_size(entries)) {
+            var any sub = proto.proto_decode_fields(list_get(entries, i))
+            if (type_of(sub) != `notfound`) {
+                var any pidv = proto.proto_get_field(sub, proto.TAG_PID)
+                if (type_of(pidv) != `notfound`) {
+                    var int pid = proto.proto_val_u32(pidv)
+                    var int ec = 0
+                    var any ecv = proto.proto_get_field(sub, proto.TAG_EXIT_CODE)
+                    if (type_of(ecv) != `notfound`) {
+                        ec = proto.proto_val_u32(ecv)
+                    }
+                    var int j = 0
+                    while (j < list_size(snap)) {
+                        var any tsk = list_get(snap, j)
+                        if (to_string(dict_get(tsk, `type`)) == `remote` && to_int(dict_get(tsk, `pid`)) == pid) {
+                            var int tid = dict_get(tsk, `id`)
+                            if (ec == 0) {
+                                tasks.tasks_set_state(tid, `done`)
+                            } else {
+                                tasks.tasks_set_state(tid, `error`)
+                                tasks.tasks_set_error(tid, `exit ` + to_string(ec))
+                            }
+                            tasks.tasks_log_append(tid, `[远端结束 exit=` + to_string(ec) + `]`)
+                        }
+                        j = j + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    list_push(NTF_EVENTS, frame)
+    return 0
+}
+
+function agent_take_ntf() :
+{
+    var list out = NTF_EVENTS
+    NTF_EVENTS = list_new()
+    return out
+}
+
+// ==================== 状态迁移 ====================
+
+function agent_to_absent() :
+{
+    var int cid = dict_get(SESSION, `chan_id`)
+    if (cid >= 0) {
+        agent_chan_close(cid)
+    }
+    dict_set(SESSION, `state`, `absent`)
+    dict_set(SESSION, `chan_id`, -1)
+    dict_clear(REPLY_WAIT)
+    proto.proto_reassembly_reset()
+    return 0
+}
+
+// 连接断开（main.dispatch_event 的 disconnect/conn_state=closed 分支调用）→ ABSENT
+function agent_on_disconnect() :
+{
+    agent_ensure()
+    if (to_string(dict_get(SESSION, `state`)) == `absent`) {
+        return 0
+    }
+    dict_set(SESSION, `error`, `连接断开`)
+    dict_set(SESSION, `state`, `absent`)
+    dict_set(SESSION, `chan_id`, -1)
+    dict_clear(REPLY_WAIT)
+    proto.proto_reassembly_reset()
+    return 0
+}
+
+// 进程退出前清理（main_cleanup 于 conn_close 前调用）
+function agent_shutdown() :
+{
+    agent_ensure()
+    var int cid = dict_get(SESSION, `chan_id`)
+    if (cid >= 0) {
+        agent_chan_close(cid)
+    }
+    agent_reset()
+    return 0
+}
+
+// ABSENT → DEPLOYING（非阻塞启动 sftp 上传打包的 agent.sh）即返回（§4.1）
+function agent_connect() :
+{
+    agent_ensure()
+    if (to_string(dict_get(SESSION, `state`)) != `absent`) {
+        return 0
+    }
+    if (AGENT_MOCK == 0) {
+        if (conn.conn_is_connected() != 1) {
+            dict_set(SESSION, `error`, `未连接`)
+            return 0
+        }
+    }
+    dict_set(SESSION, `error`, ``)
+    dict_set(SESSION, `hb_miss`, 0)
+    dict_set(SESSION, `state`, `deploying`)
+    dict_set(SESSION, `start_ms`, agent_now_ms())
+    proto.proto_reassembly_reset()
+    if (AGENT_MOCK == 1) {
+        dict_set(SESSION, `deploy_task`, -1)
+        return 0
+    }
+    // real：确保远端目录 + 启动 SFTP 上传（非阻塞；agent_poll 等 task done）
+    if (sftp.sftp_ready() != 1) {
+        sftp.sftp_connect(AGENT_OPEN_TIMEOUT_MS)
+    }
+    sftp.sftp_mkdir(AGENT_REMOTE_DIR, AGENT_OPEN_TIMEOUT_MS)
+    var any tid = sftp.sftp_start_upload(AGENT_LOCAL_SH, AGENT_REMOTE_SH)
+    if (type_of(tid) == `notfound`) {
+        dict_set(SESSION, `error`, `agent.sh 上传启动失败`)
+        agent_to_absent()
+        return 0
+    }
+    dict_set(SESSION, `deploy_task`, tid)
+    return 0
+}
+
+// 部署是否完成 → 1 完成 | 0 进行中 | -1 失败
+function agent_deploy_finished() :
+{
+    if (AGENT_MOCK == 1) {
+        return AGENT_MOCK_DEPLOY_DONE
+    }
+    var int dt = dict_get(SESSION, `deploy_task`)
+    if (dt < 0) {
+        return 1
+    }
+    var any tsk = tasks.tasks_get(dt)
+    if (type_of(tsk) == `notfound`) {
+        return 1
+    }
+    var string s = to_string(dict_get(tsk, `state`))
+    if (s == `done`) {
+        return 1
+    }
+    if (s == `error`) {
+        dict_set(SESSION, `error`, `agent.sh 上传失败`)
+        return -1
+    }
+    return 0
+}
+
+// DEPLOYING → STARTING：开 session channel + exec agent.sh + 等 HELLO
+function agent_begin_starting() :
+{
+    var any cid = agent_chan_open()
+    if (type_of(cid) == `notfound`) {
+        dict_set(SESSION, `error`, `无法打开 agent channel`)
+        agent_to_absent()
+        return 0
+    }
+    dict_set(SESSION, `chan_id`, cid)
+    var any rc = agent_chan_exec(cid, AGENT_EXEC_CMD)
+    if (type_of(rc) == `notfound`) {
+        dict_set(SESSION, `error`, `exec agent.sh 失败`)
+        agent_chan_close(cid)
+        dict_set(SESSION, `chan_id`, -1)
+        agent_to_absent()
+        return 0
+    }
+    dict_set(SESSION, `state`, `starting`)
+    dict_set(SESSION, `start_ms`, agent_now_ms())
+    dict_set(SESSION, `last_hb_ms`, agent_now_ms())
+    proto.proto_reassembly_reset()
+    return 0
+}
+
+// NOOP 心跳（§13）：每 AGENT_HB_SEC 发一次；连续 2 次发送失败（传输死）→ ABSENT
+function agent_heartbeat() :
+{
+    var int hb_ms = AGENT_HB_SEC * 1000
+    if (hb_ms <= 0) {
+        return 0
+    }
+    var int now = agent_now_ms()
+    if (now - dict_get(SESSION, `last_hb_ms`) < hb_ms) {
+        return 0
+    }
+    dict_set(SESSION, `last_hb_ms`, now)
+    var int ok = agent_send_frame(proto.proto_build_frame(proto.MSG_NOOP, 0, list_new()))
+    if (ok == 0) {
+        dict_set(SESSION, `hb_miss`, dict_get(SESSION, `hb_miss`) + 1)
+        if (dict_get(SESSION, `hb_miss`) >= 2) {
+            dict_set(SESSION, `error`, `心跳失败`)
+            agent_to_absent()
+        }
+    } else {
+        dict_set(SESSION, `hb_miss`, 0)
+    }
+    return 0
+}
+
+// 扫描 tasks 注册表：type=remote 且 stop_flag=1 且 pid>0 → 发 TASK_STOP → 清标志（架构决策）
+function agent_scan_remote_stops() :
+{
+    var list snap = tasks.tasks_snapshot()
+    var int i = 0
+    while (i < list_size(snap)) {
+        var any tsk = list_get(snap, i)
+        if (to_string(dict_get(tsk, `type`)) == `remote`) {
+            if (dict_get(tsk, `stop_flag`) == 1) {
+                var int tid = dict_get(tsk, `id`)
+                var int pidv = dict_get(tsk, `pid`)
+                if (pidv > 0) {
+                    var list f = list_new()
+                    list_push(f, proto.proto_field_u32(proto.TAG_PID, pidv))
+                    list_push(f, proto.proto_field_u8(proto.TAG_GRACEFUL, 1))
+                    agent_send_frame(proto.proto_build_frame(proto.MSG_TASK_STOP, 0, f))
+                }
+                tasks.tasks_clear_stop(tid)
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// 清理超时未决的 REPLY_WAIT 条目（防泄漏；阻塞请求各自清理，此为兜底）
+function agent_expire_replies() :
+{
+    if (dict_size(REPLY_WAIT) == 0) {
+        return 0
+    }
+    var int now = agent_now_ms()
+    var list keys = str_split(dict_keys(REPLY_WAIT), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string kk = to_string(list_get(keys, i))
+        if (str_byte_len(kk) > 0) {
+            var any rv = dict_get(REPLY_WAIT, kk)
+            if (type_of(rv) != `notfound`) {
+                if (now - dict_get(rv, `sent_ms`) > dict_get(rv, `timeout_ms`)) {
+                    dict_remove(REPLY_WAIT, kk)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// ==================== agent_poll（main.tick_timers 每帧调用）====================
+
+function agent_poll() :
+{
+    agent_ensure()
+    var string st = to_string(dict_get(SESSION, `state`))
+    if (st == `absent`) {
+        return 0
+    }
+    if (st == `deploying`) {
+        var int df = agent_deploy_finished()
+        if (df == -1) {
+            agent_to_absent()
+            return 0
+        }
+        if (df == 1) {
+            agent_begin_starting()
+        }
+        return 0
+    }
+    if (st == `starting`) {
+        agent_recv_pump()
+        if (to_string(dict_get(SESSION, `state`)) == `ready`) {
+            return 0
+        }
+        if (agent_now_ms() - dict_get(SESSION, `start_ms`) > AGENT_HELLO_TIMEOUT_MS) {
+            dict_set(SESSION, `error`, `agent 启动超时`)
+            agent_to_absent()
+        }
+        return 0
+    }
+    if (st == `ready`) {
+        agent_recv_pump()
+        if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+            return 0
+        }
+        agent_heartbeat()
+        if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+            return 0
+        }
+        agent_scan_remote_stops()
+        agent_expire_replies()
+        return 0
+    }
+    return 0
+}
+
+// ==================== 请求-响应（§4.2 / §13）====================
+
+function agent_take_reply(mid) :
+{
+    var any rv = dict_get(REPLY_WAIT, to_string(mid))
+    if (type_of(rv) == `notfound`) {
+        return agent_nf()
+    }
+    if (dict_get(rv, `done`) != 1) {
+        dict_remove(REPLY_WAIT, to_string(mid))
+        return agent_nf()
+    }
+    var any resp = dict_get(rv, `response`)
+    dict_remove(REPLY_WAIT, to_string(mid))
+    return resp
+}
+
+// 发请求帧并等响应 → 响应帧 dict | nf（超时/未就绪/会话死）。不自动重发（§13）。
+function agent_request(msg_type, fields, timeout_ms) :
+{
+    agent_ensure()
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return agent_nf()
+    }
+    var int tmo = timeout_ms
+    if (tmo <= 0) {
+        tmo = agent_default_timeout(msg_type)
+    }
+    var int mid = agent_next_msg_id()
+    agent_send_frame(proto.proto_build_frame(msg_type, mid, fields))
+    var dict rw = dict_new()
+    dict_set(rw, `type`, msg_type)
+    dict_set(rw, `sent_ms`, agent_now_ms())
+    dict_set(rw, `timeout_ms`, tmo)
+    dict_set(rw, `done`, 0)
+    dict_set(REPLY_WAIT, to_string(mid), rw)
+
+    if (AGENT_MOCK == 1) {
+        agent_recv_pump()
+        return agent_take_reply(mid)
+    }
+
+    var int deadline = agent_now_ms() + tmo
+    var int guard = 0
+    while (agent_now_ms() < deadline && guard < 400000) {
+        guard = guard + 1
+        agent_pump_blocking(50)
+        if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+            dict_remove(REPLY_WAIT, to_string(mid))
+            return agent_nf()
+        }
+        var any rv = dict_get(REPLY_WAIT, to_string(mid))
+        if (type_of(rv) == `notfound`) {
+            return agent_nf()
+        }
+        if (dict_get(rv, `done`) == 1) {
+            return agent_take_reply(mid)
+        }
+    }
+    dict_remove(REPLY_WAIT, to_string(mid))
+    return agent_nf()
+}
+
+// ==================== §8 远端后台任务族 ====================
+
+// RPC 白名单 cmd_id（docs/03 §10.1）
+var int RPC_SYS_INFO = 1
+var int RPC_DISK_USAGE = 2
+var int RPC_MEM_USAGE = 3
+var int RPC_NET_LISTEN = 4
+var int RPC_PROCESS_TOP = 5
+var int RPC_FILE_DELETE = 6
+
+// SYNC_APPLY op（§9：字节面走 SFTP，agent 仅处理非传输操作）
+var int SYNC_OP_DELETE_REMOTE = 1
+
+// 同步方向模式（view_agent 面板选择）
+var int SYNC_MODE_TWO_WAY = 0
+var int SYNC_MODE_MIRROR_UP = 1
+var int SYNC_MODE_MIRROR_DOWN = 2
+
+// diff 动作码（agent_sync_diff 输出的 action 字段）
+var string DIFF_UPLOAD = `upload`
+var string DIFF_DOWNLOAD = `download`
+var string DIFF_DELETE_REMOTE = `delete_remote`
+var string DIFF_DELETE_LOCAL = `delete_local`
+var string DIFF_SKIP = `skip`
+var string DIFF_CONFLICT = `conflict`
+
+// 续传状态目录（agent_set_sync_dir 覆盖；默认 <home>/.myssh/sync）
+var string SYNC_STATE_DIR = ``
+
+// 按 pid 找本地 remote 任务 → task dict（REG 活引用）| nf
+function agent_find_task_by_pid(pid) :
+{
+    var list snap = tasks.tasks_snapshot()
+    var int i = 0
+    while (i < list_size(snap)) {
+        var any tsk = list_get(snap, i)
+        if (to_string(dict_get(tsk, `type`)) == `remote`) {
+            if (to_int(dict_get(tsk, `pid`)) == to_int(pid)) {
+                return tsk
+            }
+        }
+        i = i + 1
+    }
+    return agent_nf()
+}
+
+// agent_task_start(cmd, args:list[str]) → 本地 task id(int) | -1（§8.1）
+//   注册 remote 任务 → 发 TASK_START → 回填 pid（供 agent_poll 终止扫描）。
+function agent_task_start(cmd, args) :
+{
+    var string title = to_string(cmd)
+    var int tid = tasks.tasks_register(`remote`, title)
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        tasks.tasks_set_state(tid, `error`)
+        tasks.tasks_set_error(tid, `agent 未就绪`)
+        return -1
+    }
+    var list argv = list_new()
+    if (type_of(args) == `list`) {
+        var int i = 0
+        while (i < list_size(args)) {
+            list_push(argv, proto.proto_field_str(proto.TAG_ARGV, to_string(list_get(args, i))))
+            i = i + 1
+        }
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_str(proto.TAG_CMD, title))
+    list_push(fields, proto.proto_field_list(proto.TAG_ARGS, argv))
+    var any resp = agent_request(proto.MSG_TASK_START, fields, 30000)
+    if (type_of(resp) == `notfound`) {
+        tasks.tasks_set_state(tid, `error`)
+        tasks.tasks_set_error(tid, `TASK_START 超时/失败`)
+        return -1
+    }
+    var any pidv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_PID)
+    if (type_of(pidv) == `notfound`) {
+        tasks.tasks_set_state(tid, `error`)
+        tasks.tasks_set_error(tid, `TASK_START 响应缺 pid`)
+        return -1
+    }
+    var int pid = proto.proto_val_u32(pidv)
+    tasks.tasks_set_pid(tid, pid)
+    tasks.tasks_set_state(tid, `active`)
+    return tid
+}
+
+// agent_task_list() → list[{pid,cmd,state}]（重连认领孤儿，重建本地 remote 条目；§8.2）
+function agent_task_list() :
+{
+    var list out = list_new()
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return out
+    }
+    var any resp = agent_request(proto.MSG_TASK_LIST, list_new(), 10000)
+    if (type_of(resp) == `notfound`) {
+        return out
+    }
+    var list entries = proto.proto_get_field_all(dict_get(resp, `fields`), proto.TAG_ENTRY)
+    var int i = 0
+    while (i < list_size(entries)) {
+        var any sub = proto.proto_decode_fields(list_get(entries, i))
+        if (type_of(sub) != `notfound`) {
+            var dict e = dict_new()
+            var any pidv = proto.proto_get_field(sub, proto.TAG_PID)
+            var int pid = 0
+            if (type_of(pidv) != `notfound`) {
+                pid = proto.proto_val_u32(pidv)
+            }
+            dict_set(e, `pid`, pid)
+            var any cmdv = proto.proto_get_field(sub, proto.TAG_CMD)
+            if (type_of(cmdv) != `notfound`) {
+                dict_set(e, `cmd`, proto.proto_val_str(cmdv))
+            } else {
+                dict_set(e, `cmd`, ``)
+            }
+            var any stv = proto.proto_get_field(sub, proto.TAG_STATE)
+            var int stn = 0
+            if (type_of(stv) != `notfound`) {
+                stn = proto.proto_val_u8(stv)
+            }
+            dict_set(e, `state`, stn)
+            list_push(out, e)
+            if (pid > 0) {
+                var any ex = agent_find_task_by_pid(pid)
+                if (type_of(ex) == `notfound`) {
+                    var int tid = tasks.tasks_register(`remote`, dict_get(e, `cmd`))
+                    tasks.tasks_set_pid(tid, pid)
+                    tasks.tasks_set_state(tid, `active`)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// agent_task_log(pid, since) → 新 offset(int) | -1（§8.4：增量日志追加进本地环形日志）
+function agent_task_log(pid, since) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return -1
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u32(proto.TAG_PID, pid))
+    list_push(fields, proto.proto_field_u64(proto.TAG_SINCE, since))
+    var any resp = agent_request(proto.MSG_TASK_LOG, fields, 10000)
+    if (type_of(resp) == `notfound`) {
+        return -1
+    }
+    var any lnv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_LINES)
+    if (type_of(lnv) == `notfound`) {
+        return to_int(since)
+    }
+    var string text = base64_decode(proto.proto_val_str(lnv))
+    var any tsk = agent_find_task_by_pid(pid)
+    if (type_of(tsk) != `notfound`) {
+        var int tid = dict_get(tsk, `id`)
+        var list tlines = str_split(text, `\n`)
+        var int i = 0
+        while (i < list_size(tlines)) {
+            var string one = to_string(list_get(tlines, i))
+            if (str_byte_len(one) > 0) {
+                tasks.tasks_log_append(tid, one)
+            }
+            i = i + 1
+        }
+    }
+    return to_int(since) + str_byte_len(text)
+}
+
+// agent_task_stop(pid, graceful) → ok(1/0)（§8.3：仅终止 pidfile 登记 PID，由 agent 校验）
+function agent_task_stop(pid, graceful) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return 0
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u32(proto.TAG_PID, pid))
+    list_push(fields, proto.proto_field_u8(proto.TAG_GRACEFUL, graceful))
+    var any resp = agent_request(proto.MSG_TASK_STOP, fields, 10000)
+    if (type_of(resp) == `notfound`) {
+        return 0
+    }
+    var any okv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_OK)
+    if (type_of(okv) == `notfound`) {
+        return 0
+    }
+    return proto.proto_val_u8(okv)
+}
+
+// ==================== §10 RPC 族 ====================
+
+// agent_rpc(cmd_id, argv:list[str]) → dict{code,stdout} | nf（§10：白名单命令）
+function agent_rpc(cmd_id, argv) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return agent_nf()
+    }
+    var list av = list_new()
+    if (type_of(argv) == `list`) {
+        var int i = 0
+        while (i < list_size(argv)) {
+            list_push(av, proto.proto_field_str(proto.TAG_ARGV, to_string(list_get(argv, i))))
+            i = i + 1
+        }
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u8(proto.TAG_CMD_ID, cmd_id))
+    list_push(fields, proto.proto_field_list(proto.TAG_ARGV, av))
+    var any resp = agent_request(proto.MSG_RPC, fields, 15000)
+    if (type_of(resp) == `notfound`) {
+        return agent_nf()
+    }
+    var dict out = dict_new()
+    var any codev = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_CODE)
+    if (type_of(codev) != `notfound`) {
+        dict_set(out, `code`, proto.proto_val_u32(codev))
+    } else {
+        dict_set(out, `code`, -1)
+    }
+    var any so = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_STDOUT)
+    if (type_of(so) != `notfound`) {
+        dict_set(out, `stdout`, base64_decode(proto.proto_val_str(so)))
+    } else {
+        dict_set(out, `stdout`, ``)
+    }
+    return out
+}
+
+// agent_ping() → 往返延迟 ms(int>=0) | -1（§7.1：PING{nonce}→PONG{nonce}，时间戳差分）
+function agent_ping() :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return -1
+    }
+    var int nonce = bit_and(agent_now_ms(), 0x7FFFFFFF)
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u32(proto.TAG_NONCE, nonce))
+    var int t0 = agent_now_ms()
+    var any resp = agent_request(proto.MSG_PING, fields, 5000)
+    if (type_of(resp) == `notfound`) {
+        return -1
+    }
+    var any nv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_NONCE)
+    if (type_of(nv) != `notfound`) {
+        if (proto.proto_val_u32(nv) != nonce) {
+            return -1
+        }
+    }
+    var int t1 = agent_now_ms()
+    return t1 - t0
+}
+
+// ==================== §9 同步族 ====================
+
+// agent_hash(path) → dict{mode:`hash`,hash} | dict{mode:`size_mtime`,size,mtime} | nf（§7 HASH）
+//   约定：agent 回 TAG_HASH 为 64 字符小写十六进制文本（与 sha256 输出一致，免原始字节处理）。
+function agent_hash(path) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return agent_nf()
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_str(proto.TAG_PATH, to_string(path)))
+    var any resp = agent_request(proto.MSG_HASH, fields, 10000)
+    if (type_of(resp) == `notfound`) {
+        return agent_nf()
+    }
+    var dict out = dict_new()
+    var any hv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_HASH)
+    if (type_of(hv) != `notfound`) {
+        dict_set(out, `mode`, `hash`)
+        dict_set(out, `hash`, proto.proto_val_str(hv))
+        return out
+    }
+    var any szv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_SIZE)
+    if (type_of(szv) != `notfound`) {
+        dict_set(out, `mode`, `size_mtime`)
+        dict_set(out, `size`, proto.proto_val_u64(szv))
+        var any mtv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_MTIME)
+        if (type_of(mtv) != `notfound`) {
+            dict_set(out, `mtime`, proto.proto_val_u64(mtv))
+        } else {
+            dict_set(out, `mtime`, 0)
+        }
+        return out
+    }
+    return agent_nf()
+}
+
+// agent_sync_manifest(path, depth) → list[{name,size,mtime,is_dir}] | nf（§9.1 步骤1）
+function agent_sync_manifest(path, depth) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return agent_nf()
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_str(proto.TAG_PATH, to_string(path)))
+    list_push(fields, proto.proto_field_u8(proto.TAG_DEPTH, depth))
+    var any resp = agent_request(proto.MSG_SYNC_MANIFEST, fields, 15000)
+    if (type_of(resp) == `notfound`) {
+        return agent_nf()
+    }
+    return agent_decode_entries(dict_get(resp, `fields`))
+}
+
+// 解码重复 TAG_ENTRY 子 TLV（name/size/mtime/is_dir）→ list[entry dict]
+function agent_decode_entries(fields) :
+{
+    var list out = list_new()
+    var list entries = proto.proto_get_field_all(fields, proto.TAG_ENTRY)
+    var int i = 0
+    while (i < list_size(entries)) {
+        var any sub = proto.proto_decode_fields(list_get(entries, i))
+        if (type_of(sub) != `notfound`) {
+            var dict e = dict_new()
+            var any nm = proto.proto_get_field(sub, proto.TAG_NAME)
+            if (type_of(nm) != `notfound`) {
+                dict_set(e, `name`, proto.proto_val_str(nm))
+            } else {
+                dict_set(e, `name`, ``)
+            }
+            var any sz = proto.proto_get_field(sub, proto.TAG_SIZE)
+            if (type_of(sz) != `notfound`) {
+                dict_set(e, `size`, proto.proto_val_u64(sz))
+            } else {
+                dict_set(e, `size`, 0)
+            }
+            var any mt = proto.proto_get_field(sub, proto.TAG_MTIME)
+            if (type_of(mt) != `notfound`) {
+                dict_set(e, `mtime`, proto.proto_val_u64(mt))
+            } else {
+                dict_set(e, `mtime`, 0)
+            }
+            var any idr = proto.proto_get_field(sub, proto.TAG_IS_DIR)
+            if (type_of(idr) != `notfound`) {
+                dict_set(e, `is_dir`, proto.proto_val_u8(idr))
+            } else {
+                dict_set(e, `is_dir`, 0)
+            }
+            list_push(out, e)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// agent_sync_apply(op, path) → ok(1/0)（§9.1 步骤5：删除远端等非传输操作）
+function agent_sync_apply(op, path) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return 0
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_u8(proto.TAG_OP, op))
+    list_push(fields, proto.proto_field_str(proto.TAG_PATH, to_string(path)))
+    var any resp = agent_request(proto.MSG_SYNC_APPLY, fields, 15000)
+    if (type_of(resp) == `notfound`) {
+        return 0
+    }
+    var any okv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_OK)
+    if (type_of(okv) == `notfound`) {
+        return 0
+    }
+    return proto.proto_val_u8(okv)
+}
+
+// 字节面走 SFTP（§9.5，不经 agent 信封）→ sftp task id | nf。live-only（mock 下返回 nf）。
+function agent_sync_upload(local_path, remote_path) :
+{
+    if (AGENT_MOCK == 1) {
+        return agent_nf()
+    }
+    return sftp.sftp_start_upload(to_string(local_path), to_string(remote_path))
+}
+
+function agent_sync_download(remote_path, local_path) :
+{
+    if (AGENT_MOCK == 1) {
+        return agent_nf()
+    }
+    return sftp.sftp_start_download(to_string(remote_path), to_string(local_path))
+}
+
+// ---- 本地清单遍历（file_* 内置；本地无 mtime/perms，仅 name/size/is_dir）----
+
+// 递归遍历本地目录 → out list[{name(相对 base),size,is_dir}]。depth<=0=无限，depth>=1=层数。
+function agent_local_walk(base, rel, depth, out) :
+{
+    var string full = base
+    if (str_byte_len(rel) > 0) {
+        full = base + `/` + rel
+    }
+    var string listing = dir_list(full)
+    if (str_byte_len(listing) == 0) {
+        return 0
+    }
+    var list names = str_split(listing, `,`)
+    var int i = 0
+    while (i < list_size(names)) {
+        var string nm = to_string(list_get(names, i))
+        if (str_byte_len(nm) > 0) {
+            var string childrel = nm
+            if (str_byte_len(rel) > 0) {
+                childrel = rel + `/` + nm
+            }
+            var string childfull = base + `/` + childrel
+            var int isdir = dir_exists(childfull)
+            var dict e = dict_new()
+            dict_set(e, `name`, childrel)
+            dict_set(e, `is_dir`, isdir)
+            if (isdir == 1) {
+                dict_set(e, `size`, 0)
+                list_push(out, e)
+                var int nextd = -1
+                if (depth >= 1) {
+                    nextd = depth - 1
+                }
+                if (nextd != 0) {
+                    agent_local_walk(base, childrel, nextd, out)
+                }
+            } else {
+                var int sz = file_size(childfull)
+                if (sz < 0) {
+                    sz = 0
+                }
+                dict_set(e, `size`, sz)
+                list_push(out, e)
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+function agent_local_manifest(path, depth) :
+{
+    var list out = list_new()
+    var string base = to_string(path)
+    if (dir_exists(base) != 1) {
+        return out
+    }
+    agent_local_walk(base, ``, depth, out)
+    return out
+}
+
+// 本地整文件 sha256（NUL 安全经 stream）→ 64-hex | ``（不存在）。
+//   v1：抽样 hash（§9.2 大文件首尾 64KB）简化为全文件 hash（正确性优先；性能优化留后续）。
+function agent_local_hash(path) :
+{
+    var string p = to_string(path)
+    if (file_exists(p) != 1) {
+        return ``
+    }
+    return sha256_bytes(file_read_stream(p))
+}
+
+// ---- diff 纯函数（§9.3；view_agent 预览 + 离线单测）----
+
+function agent_manifest_to_map(mlist) :
+{
+    var dict m = dict_new()
+    if (type_of(mlist) != `list`) {
+        return m
+    }
+    var int i = 0
+    while (i < list_size(mlist)) {
+        var any e = list_get(mlist, i)
+        var string nm = to_string(dict_get(e, `name`))
+        if (str_byte_len(nm) > 0) {
+            dict_set(m, nm, e)
+        }
+        i = i + 1
+    }
+    return m
+}
+
+function agent_entry_hash(e) :
+{
+    if (type_of(e) == `notfound`) {
+        return ``
+    }
+    var dict dd = e
+    if (dict_has(dd, `hash`)) {
+        return to_string(dict_get(dd, `hash`))
+    }
+    return ``
+}
+
+// 两端都存在且有差异时的三方裁决（§9.3 第4行）。
+function agent_diff_both_changed(lv, rv, sv, mode) :
+{
+    if (type_of(sv) != `notfound`) {
+        var string sh = agent_entry_hash(sv)
+        var string lh = agent_entry_hash(lv)
+        var string rh = agent_entry_hash(rv)
+        var int lchanged = 1
+        var int rchanged = 1
+        if (str_byte_len(sh) > 0 && str_byte_len(lh) > 0) {
+            if (lh == sh) {
+                lchanged = 0
+            }
+        }
+        if (str_byte_len(sh) > 0 && str_byte_len(rh) > 0) {
+            if (rh == sh) {
+                rchanged = 0
+            }
+        }
+        if (lchanged == 1 && rchanged == 1) {
+            return DIFF_CONFLICT
+        }
+        if (lchanged == 1) {
+            return DIFF_UPLOAD
+        }
+        if (rchanged == 1) {
+            return DIFF_DOWNLOAD
+        }
+        return DIFF_CONFLICT
+    }
+    return DIFF_CONFLICT
+}
+
+// agent_sync_diff(local_list, remote_list, last_list, mode) → list[{path,action,is_dir,local_size,remote_size}]
+//   纯函数：从输入清单（非 dict_keys，规避含逗号路径）取键并集 → 逐项按 §9.3 规则表分类。
+function agent_sync_diff(local_list, remote_list, last_list, mode) :
+{
+    var dict lm = agent_manifest_to_map(local_list)
+    var dict rm = agent_manifest_to_map(remote_list)
+    var dict sm = agent_manifest_to_map(last_list)
+    var list keys = list_new()
+    var dict seen = dict_new()
+    var int i = 0
+    while (i < list_size(local_list)) {
+        var string k = to_string(dict_get(list_get(local_list, i), `name`))
+        if (str_byte_len(k) > 0 && dict_has(seen, k) == false) {
+            dict_set(seen, k, 1)
+            list_push(keys, k)
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < list_size(remote_list)) {
+        var string k2 = to_string(dict_get(list_get(remote_list, i), `name`))
+        if (str_byte_len(k2) > 0 && dict_has(seen, k2) == false) {
+            dict_set(seen, k2, 1)
+            list_push(keys, k2)
+        }
+        i = i + 1
+    }
+    var list out = list_new()
+    var int n = 0
+    while (n < list_size(keys)) {
+        var string path = to_string(list_get(keys, n))
+        var any lv = dict_get(lm, path)
+        var any rv = dict_get(rm, path)
+        var any sv = dict_get(sm, path)
+        var int hasl = 0
+        var int hasr = 0
+        if (type_of(lv) != `notfound`) {
+            hasl = 1
+        }
+        if (type_of(rv) != `notfound`) {
+            hasr = 1
+        }
+        var dict d = dict_new()
+        dict_set(d, `path`, path)
+        var int isdir = 0
+        if (hasl == 1) {
+            isdir = to_int(dict_get(lv, `is_dir`))
+            dict_set(d, `local_size`, to_int(dict_get(lv, `size`)))
+        } else {
+            dict_set(d, `local_size`, -1)
+        }
+        if (hasr == 1) {
+            if (to_int(dict_get(rv, `is_dir`)) == 1) {
+                isdir = 1
+            }
+            dict_set(d, `remote_size`, to_int(dict_get(rv, `size`)))
+        } else {
+            dict_set(d, `remote_size`, -1)
+        }
+        dict_set(d, `is_dir`, isdir)
+        var string act = DIFF_SKIP
+        if (isdir == 1) {
+            act = DIFF_SKIP
+        } else {
+            if (hasl == 1 && hasr == 0) {
+                if (mode == SYNC_MODE_MIRROR_DOWN) {
+                    act = DIFF_DELETE_LOCAL
+                } else {
+                    act = DIFF_UPLOAD
+                }
+            } else {
+                if (hasl == 0 && hasr == 1) {
+                    if (mode == SYNC_MODE_MIRROR_UP) {
+                        act = DIFF_DELETE_REMOTE
+                    } else {
+                        act = DIFF_DOWNLOAD
+                    }
+                } else {
+                    if (hasl == 1 && hasr == 1) {
+                        var int lsz = to_int(dict_get(lv, `size`))
+                        var int rsz = to_int(dict_get(rv, `size`))
+                        var string lh = agent_entry_hash(lv)
+                        var string rh = agent_entry_hash(rv)
+                        if (lsz == rsz && (str_byte_len(lh) == 0 || str_byte_len(rh) == 0 || lh == rh)) {
+                            act = DIFF_SKIP
+                        } else {
+                            act = agent_diff_both_changed(lv, rv, sv, mode)
+                        }
+                    }
+                }
+            }
+        }
+        dict_set(d, `action`, act)
+        list_push(out, d)
+        n = n + 1
+    }
+    return out
+}
+
+// ---- 续传状态持久化（§9.4：<sync_dir>/<profile>.state.json）----
+
+function agent_dir_of(path) :
+{
+    var string p = to_string(path)
+    var stream bs = str_to_stream(p)
+    var int n = stream_size(bs)
+    var int i = n - 1
+    while (i >= 0) {
+        var int c = stream_get(bs, i)
+        if (c == 47 || c == 92) {
+            return str_sub(p, 0, i)
+        }
+        i = i - 1
+    }
+    return ``
+}
+
+function agent_sync_dir() :
+{
+    if (str_byte_len(SYNC_STATE_DIR) > 0) {
+        return SYNC_STATE_DIR
+    }
+    var string h = ``
+    if (get_os() == `windows`) {
+        h = env_get(`USERPROFILE`)
+    } else {
+        h = env_get(`HOME`)
+    }
+    if (h == ``) {
+        h = `.`
+    }
+    return h + `/.myssh/sync`
+}
+
+function agent_set_sync_dir(path) :
+{
+    SYNC_STATE_DIR = to_string(path)
+    return 0
+}
+
+function agent_sync_state_file(prof) :
+{
+    return agent_sync_dir() + `/` + to_string(prof) + `.state.json`
+}
+
+function agent_sync_ensure_dir() :
+{
+    var string dir = agent_sync_dir()
+    if (dir_exists(dir) == 1) {
+        return 1
+    }
+    var string parent = agent_dir_of(dir)
+    if (str_byte_len(parent) > 0 && dir_exists(parent) != 1) {
+        dir_create(parent)
+    }
+    dir_create(dir)
+    if (dir_exists(dir) == 1) {
+        return 1
+    }
+    return 0
+}
+
+// agent_sync_save_state(prof, entries:list[{path,offset,total,status}]) → 1/0
+function agent_sync_save_state(prof, entries) :
+{
+    if (agent_sync_ensure_dir() != 1) {
+        return 0
+    }
+    var dict root = dict_new()
+    dict_set(root, `profile`, to_string(prof))
+    dict_set(root, `saved_ms`, agent_now_ms())
+    dict_set(root, `entries`, entries)
+    var string js = json_stringify(root, 0)
+    var int wn = file_write(agent_sync_state_file(prof), js)
+    if (wn <= 0) {
+        return 0
+    }
+    return 1
+}
+
+// agent_sync_load_state(prof) → dict{profile,saved_ms,entries} | nf
+function agent_sync_load_state(prof) :
+{
+    var string fp = agent_sync_state_file(prof)
+    if (file_exists(fp) != 1) {
+        return agent_nf()
+    }
+    var string txt = file_read(fp)
+    if (str_byte_len(txt) == 0) {
+        return agent_nf()
+    }
+    var any parsed = json_parse(txt)
+    if (type_of(parsed) != `dict`) {
+        return agent_nf()
+    }
+    return parsed
+}

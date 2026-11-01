@@ -1,0 +1,425 @@
+// test_agent_live.tb — M6 agent 扩展层真实互通验收（连真实 sshd，单进程单连接）
+// 运行（项目根目录，agent.sh 须在 CWD 或经 args[4] 指定）：
+//   $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell";
+//   D:\GitHub\Tabby\bin\vm.exe testcase\test_agent_live.tb <host> <port> <user> <password> [agent_sh] [remote_dir]
+//
+// 验收（docs/03 §14 / docs/00 §7 M6）：
+//   阶段1 部署 agent.sh（SFTP 上传 ~/.myssh-agent/agent.sh）→ exec → HELLO 握手 → agent_ver/proto_ver → PING 往返延迟
+//   阶段2 任务全链路：sh -c 'sleep 2; echo done'（START→pid→STATUS NTF 回写 state→LOG 增量含 done→exit_code=0）
+//                     + sh -c 'sleep 30'（START→TASK_STOP graceful→ok）
+//   阶段3 同步 testdata：本地 manifest + 远端 SYNC_MANIFEST → diff(MIRROR_UP) 全 upload → SFTP 上传/下载 → 两端 sha256 一致
+//   阶段4 RPC 白名单（sys_info/disk_usage）+ 未知 cmd_id 拒绝 + file_delete 拒目录 + agent 缺席降级（shutdown→absent→ops 优雅失败）
+//
+// 口令仅经命令行参数传入用于本次联通测试，不硬编码于本文件、不写入记忆/文档。
+// 单进程单连接：规避 docs/01 §11.3 同进程二次连接缺陷。
+// agent.sh 为 live-only（本环境无 sshd/凭据）；本脚本须用户在测试服务器实跑并回报（含 sh 兼容矩阵/工具回退）。
+// 远端临时目录默认 .__agent_live_td_remote（home 相对，agent.sh 与 SFTP 均以 home 为 cwd），结束 best-effort 清理。
+
+use ssh_conn as conn
+use sftp
+use tasks
+use agent_client as ac
+
+var string HOST = `127.0.0.1`
+var int PORT = 22
+var string USER = `root`
+var string PASS = ``
+var string AGENT_SH = ``                          // args[4]：agent.sh 源路径（默认 CWD 相对 `agent.sh`）
+var string REMOTE_DIR = `.__agent_live_td_remote` // args[5]：远端同步目标目录（home 相对）
+if (arg_count() >= 1) {
+    HOST = to_string(list_get(args(), 0))
+}
+if (arg_count() >= 2) {
+    PORT = to_int(list_get(args(), 1))
+}
+if (arg_count() >= 3) {
+    USER = to_string(list_get(args(), 2))
+}
+if (arg_count() >= 4) {
+    PASS = to_string(list_get(args(), 3))
+}
+if (arg_count() >= 5) {
+    AGENT_SH = to_string(list_get(args(), 4))
+}
+if (arg_count() >= 6) {
+    REMOTE_DIR = to_string(list_get(args(), 5))
+}
+
+const int OP_TIMEOUT = 15000
+const string LOCAL_TD = `.__agent_live_td`
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function short(s) :
+{
+    var string t = str_trim(to_string(s))
+    t = str_replace_all(t, `\x0a`, ` `)
+    t = str_replace_all(t, `\x0d`, ` `)
+    if (str_len(t) > 56) {
+        return str_sub(t, 0, 56) + `…`
+    }
+    return t
+}
+
+// pump_once：驱动一帧——conn_drain_events 泵 socket→chan_dispatch（喂 agent/sftp channel rxq），
+//   sftp_poll 推进部署/同步字节流水线，agent_poll 推进会话状态机 + 抽干自有 channel rxq。
+function pump_once() :
+{
+    conn.conn_drain_events()
+    sftp.sftp_poll()
+    ac.agent_poll()
+    return 0
+}
+
+function pump_for(ms) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < ms) {
+        pump_once()
+        sleep(5)
+    }
+    return 0
+}
+
+// 取本地 task 的 pid（remote 任务由 TASK_START 回填）；缺省 0
+function task_pid(tid) :
+{
+    if (tid < 0) {
+        return 0
+    }
+    var any tk = tasks.tasks_get(tid)
+    if (type_of(tk) == `notfound`) {
+        return 0
+    }
+    return to_int(dict_get(tk, `pid`))
+}
+
+// 取本地 task 的 state 字符串；缺省 `?`
+function task_state(tid) :
+{
+    if (tid < 0) {
+        return `?`
+    }
+    var any tk = tasks.tasks_get(tid)
+    if (type_of(tk) == `notfound`) {
+        return `?`
+    }
+    return to_string(dict_get(tk, `state`))
+}
+
+// xfer_wait：泵一个 SFTP 传输 task 至 done(1)/error(0)/超时(0)（同步字节面走 SFTP，docs/03 §9.5）
+function xfer_wait(tid) :
+{
+    if (tid < 0) {
+        return 0
+    }
+    var int ut0 = timestamp_ms()
+    while (timestamp_ms() - ut0 < 30000) {
+        conn.conn_drain_events()
+        sftp.sftp_poll()
+        var string us = task_state(tid)
+        if (us == `done`) {
+            return 1
+        }
+        if (us == `error`) {
+            return 0
+        }
+        sleep(10)
+    }
+    return 0
+}
+
+// 上传/下载封装：agent_sync_upload/download → sftp task id | nf，泵至完成
+function sync_up(lp, rp) :
+{
+    var any upt = ac.agent_sync_upload(lp, rp)
+    if (type_of(upt) == `notfound`) {
+        return 0
+    }
+    return xfer_wait(to_int(upt))
+}
+
+function sync_dn(rp, lp) :
+{
+    var any dlt = ac.agent_sync_download(rp, lp)
+    if (type_of(dlt) == `notfound`) {
+        return 0
+    }
+    return xfer_wait(to_int(dlt))
+}
+
+// ==================== 主流程 ====================
+
+print(`== live AGENT @ ` + HOST + `:` + to_string(PORT) + `  user=` + USER + ` ==`)
+if (str_byte_len(PASS) == 0) {
+    print(`  [SKIP] 未提供口令参数（args[3]）。`)
+    print(`  用法：vm.exe testcase/test_agent_live.tb <host> <port> <user> <password> [agent_sh] [remote_dir]`)
+    process_exit(2)
+}
+
+var dict cfg = dict_new()
+dict_set(cfg, `host`, HOST)
+dict_set(cfg, `port`, PORT)
+dict_set(cfg, `user`, USER)
+dict_set(cfg, `password`, PASS)
+dict_set(cfg, `identity`, ``)
+dict_set(cfg, `cols`, 100)
+dict_set(cfg, `rows`, 40)
+dict_set(cfg, `ssh_keepalive_sec`, 30)
+dict_set(cfg, `timeout`, OP_TIMEOUT)
+
+tasks.tasks_init()
+
+// ---- 阶段0：连接 ----
+print(`== 阶段0：conn_connect ==`)
+var dict res0 = conn.conn_connect(cfg)
+if (dict_get(res0, `ok`) != 1) {
+    print(`  [FAIL] conn_connect：` + to_string(dict_get(res0, `error`)))
+    conn.conn_close()
+    process_exit(1)
+}
+check(`conn_connect 成功`, dict_get(res0, `ok`) == 1)
+
+// ---- 阶段1：部署 agent.sh + HELLO 握手 + PING ----
+print(`== 阶段1：部署 agent.sh → HELLO 握手 → PING ==`)
+if (str_byte_len(AGENT_SH) > 0) {
+    ac.agent_set_source(AGENT_SH)
+}
+ac.agent_set_heartbeat(30)
+ac.agent_connect()
+check(`agent_connect → deploying`, to_string(dict_get(ac.agent_state(), `state`)) == `deploying`)
+var int rdy = 0
+var int giveup = 0
+var int t1 = timestamp_ms()
+while (rdy == 0 && giveup == 0 && timestamp_ms() - t1 < 60000) {
+    pump_once()
+    var string s1 = to_string(dict_get(ac.agent_state(), `state`))
+    if (s1 == `ready`) {
+        rdy = 1
+    }
+    if (s1 == `absent`) {
+        giveup = 1
+    }
+    sleep(10)
+}
+if (giveup == 1) {
+    print(`  [FAIL] 部署/启动失败：` + to_string(dict_get(ac.agent_state(), `error`)))
+}
+check(`部署(SFTP 上传)+exec+HELLO → ready`, rdy == 1)
+
+if (rdy == 1) {
+    var dict st1 = ac.agent_state()
+    print(`  agent v` + to_string(dict_get(st1, `agent_ver`)) + `  proto v` + to_string(dict_get(st1, `proto_ver`)) + `  caps=` + to_string(dict_get(st1, `caps_count`)))
+    check(`agent_ver 非空`, str_byte_len(to_string(dict_get(st1, `agent_ver`))) > 0)
+    check(`proto_ver == 1`, to_int(dict_get(st1, `proto_ver`)) == 1)
+    var int rtt = ac.agent_ping()
+    print(`  PING 往返 ` + to_string(rtt) + ` ms`)
+    check(`PING 往返延迟 >= 0`, rtt >= 0)
+
+    // ---- 阶段2：任务全链路 START→STATUS NTF→LOG 增量→STOP→exit_code ----
+    print(`== 阶段2：任务全链路（自然结束 + 显式 STOP）==`)
+    var list aa = list_new()
+    list_push(aa, `-c`)
+    list_push(aa, `sleep 2; echo done`)
+    var int tidA = ac.agent_task_start(`sh`, aa)
+    check(`TASK_START(sh -c 'sleep 2; echo done') → 本地 id`, tidA >= 0)
+    var int pidA = task_pid(tidA)
+    check(`TASK_START 回填 pid > 0`, pidA > 0)
+    // 泵收 STATUS NTF（回写 tasks 注册表）+ 周期拉 LOG 增量（追加进本地环形日志）
+    var int sinceA = 0
+    var int doneA = 0
+    var int lastLogA = 0
+    var int tA = timestamp_ms()
+    while (doneA == 0 && timestamp_ms() - tA < 15000) {
+        pump_once()
+        var int nowA = timestamp_ms()
+        if (pidA > 0 && nowA - lastLogA > 1000) {
+            lastLogA = nowA
+            var int nsA = ac.agent_task_log(pidA, sinceA)
+            if (nsA > sinceA) {
+                sinceA = nsA
+            }
+        }
+        var string sA = task_state(tidA)
+        if (sA == `done` || sA == `error`) {
+            doneA = 1
+        }
+        sleep(200)
+    }
+    if (pidA > 0) {
+        var int nsA2 = ac.agent_task_log(pidA, sinceA)
+        if (nsA2 > sinceA) {
+            sinceA = nsA2
+        }
+    }
+    check(`任务结束 → STATUS NTF 回写 state`, doneA == 1)
+    var string stateA = task_state(tidA)
+    print(`  任务 A 末态=` + stateA)
+    check(`exit_code=0 → state done`, stateA == `done`)
+    var list logA = tasks.tasks_log_tail(tidA, 100)
+    var int sawDone = 0
+    var int li = 0
+    while (li < list_size(logA)) {
+        if (str_contains(to_string(list_get(logA, li)), `done`) == 1) {
+            sawDone = 1
+        }
+        li = li + 1
+    }
+    check(`TASK_LOG 增量含 'done'`, sawDone == 1)
+
+    // Task B：显式 STOP（graceful SIGTERM）
+    var list bb = list_new()
+    list_push(bb, `-c`)
+    list_push(bb, `sleep 30`)
+    var int tidB = ac.agent_task_start(`sh`, bb)
+    check(`TASK_START(sh -c 'sleep 30') → 本地 id`, tidB >= 0)
+    var int pidB = task_pid(tidB)
+    check(`长任务 pid > 0`, pidB > 0)
+    var int stopB = ac.agent_task_stop(pidB, 1)
+    check(`TASK_STOP(graceful) → ok`, stopB == 1)
+    pump_for(500)
+
+    // ---- 阶段3：同步 testdata（manifest→diff→上传/下载→两端 hash 一致）----
+    print(`== 阶段3：同步 testdata（manifest→diff→SFTP 上传/下载→两端 sha256 一致）==`)
+    if (dir_exists(LOCAL_TD) != 1) {
+        dir_create(LOCAL_TD)
+    }
+    file_write(LOCAL_TD + `/a.txt`, `hello agent A\n`)
+    file_write(LOCAL_TD + `/b.txt`, `second file B\n`)
+    var int tdok = 0
+    if (dir_exists(LOCAL_TD) == 1 && file_exists(LOCAL_TD + `/a.txt`) == 1) {
+        tdok = 1
+    }
+    check(`本地 testdata 就绪`, tdok == 1)
+    var any mkR = sftp.sftp_mkdir(REMOTE_DIR, 8000)
+    pump_for(200)
+    var list loc = ac.agent_local_manifest(LOCAL_TD, -1)
+    check(`本地 manifest ≥2 条目`, list_size(loc) >= 2)
+    var any rem0 = ac.agent_sync_manifest(REMOTE_DIR, 30)
+    var list remlist = list_new()
+    if (type_of(rem0) == `list`) {
+        remlist = rem0
+    }
+    check(`远端 SYNC_MANIFEST 应答`, type_of(rem0) != `notfound`)
+    var list diff = ac.agent_sync_diff(loc, remlist, list_new(), ac.SYNC_MODE_MIRROR_UP)
+    var int nup = 0
+    var int di = 0
+    while (di < list_size(diff)) {
+        if (to_string(dict_get(list_get(diff, di), `action`)) == `upload`) {
+            nup = nup + 1
+        }
+        di = di + 1
+    }
+    check(`diff(MIRROR_UP) 判定 ≥2 upload`, nup >= 2)
+    var int upA = sync_up(LOCAL_TD + `/a.txt`, REMOTE_DIR + `/a.txt`)
+    var int upB = sync_up(LOCAL_TD + `/b.txt`, REMOTE_DIR + `/b.txt`)
+    check(`SFTP 上传 a.txt 完成`, upA == 1)
+    check(`SFTP 上传 b.txt 完成`, upB == 1)
+    pump_for(300)
+    var string lhA = ac.agent_local_hash(LOCAL_TD + `/a.txt`)
+    var any rhA = ac.agent_hash(REMOTE_DIR + `/a.txt`)
+    var int rhMode = 0
+    if (type_of(rhA) == `dict` && to_string(dict_get(rhA, `mode`)) == `hash`) {
+        rhMode = 1
+    }
+    check(`远端 HASH → mode=hash`, rhMode == 1)
+    var string rhAs = ``
+    if (type_of(rhA) == `dict`) {
+        rhAs = to_string(dict_get(rhA, `hash`))
+    }
+    print(`  a.txt local  sha256=` + short(lhA))
+    print(`  a.txt remote sha256=` + short(rhAs))
+    var int hashEq = 0
+    if (str_byte_len(lhA) > 0 && lhA == rhAs) {
+        hashEq = 1
+    }
+    check(`上传后两端 sha256 一致 (a.txt)`, hashEq == 1)
+    // 下载回环：remote a.txt → local dl_a.txt，hash 与源一致
+    var int dnA = sync_dn(REMOTE_DIR + `/a.txt`, LOCAL_TD + `/dl_a.txt`)
+    check(`SFTP 下载回环 a.txt 完成`, dnA == 1)
+    var string lhd = ac.agent_local_hash(LOCAL_TD + `/dl_a.txt`)
+    var int dlEq = 0
+    if (str_byte_len(lhd) > 0 && lhd == lhA) {
+        dlEq = 1
+    }
+    check(`下载回环 sha256 与源一致`, dlEq == 1)
+
+    // ---- 阶段4：RPC 白名单 + 未知 cmd_id + file_delete 拒目录 + 缺席降级 ----
+    print(`== 阶段4：RPC 白名单 + 输入校验 + 缺席降级 ==`)
+    var any rsys = ac.agent_rpc(ac.RPC_SYS_INFO, list_new())
+    check(`RPC sys_info → dict`, type_of(rsys) == `dict`)
+    if (type_of(rsys) == `dict`) {
+        check(`RPC sys_info code=0`, to_int(dict_get(rsys, `code`)) == 0)
+        check(`RPC sys_info stdout 非空`, str_byte_len(to_string(dict_get(rsys, `stdout`))) > 0)
+        print(`  sys_info: ` + short(dict_get(rsys, `stdout`)))
+    }
+    var list darg = list_new()
+    list_push(darg, `/`)
+    var any rdisk = ac.agent_rpc(ac.RPC_DISK_USAGE, darg)
+    check(`RPC disk_usage(/) → dict`, type_of(rdisk) == `dict`)
+    if (type_of(rdisk) == `dict`) {
+        check(`RPC disk_usage code=0`, to_int(dict_get(rdisk, `code`)) == 0)
+        print(`  disk_usage: ` + short(dict_get(rdisk, `stdout`)))
+    }
+    var any runk = ac.agent_rpc(999, list_new())
+    var int unkRejected = 0
+    if (type_of(runk) == `notfound`) {
+        unkRejected = 1
+    }
+    if (type_of(runk) == `dict` && to_int(dict_get(runk, `code`)) != 0) {
+        unkRejected = 1
+    }
+    check(`RPC 未知 cmd_id(999) 被拒`, unkRejected == 1)
+    var list fdarg = list_new()
+    list_push(fdarg, REMOTE_DIR)
+    var any rfd = ac.agent_rpc(ac.RPC_FILE_DELETE, fdarg)
+    var int dirRejected = 0
+    if (type_of(rfd) == `notfound`) {
+        dirRejected = 1
+    }
+    if (type_of(rfd) == `dict` && to_int(dict_get(rfd, `code`)) != 0) {
+        dirRejected = 1
+    }
+    check(`RPC file_delete 拒绝目录（§11.2）`, dirRejected == 1)
+
+    // 缺席降级：shutdown 一个可用 agent → absent → 各 op 优雅失败（不崩溃/不挂起）
+    ac.agent_shutdown()
+    pump_for(200)
+    check(`agent_shutdown → absent`, to_string(dict_get(ac.agent_state(), `state`)) == `absent`)
+    check(`absent 下 PING → -1`, ac.agent_ping() == -1)
+    check(`absent 下 RPC → nf`, type_of(ac.agent_rpc(ac.RPC_SYS_INFO, list_new())) == `notfound`)
+    check(`absent 下 task_start → -1`, ac.agent_task_start(`sh`, list_new()) == -1)
+}
+
+// ---- 清理（best-effort）+ 断连 ----
+print(`== 清理 ==`)
+file_delete(LOCAL_TD + `/a.txt`)
+file_delete(LOCAL_TD + `/b.txt`)
+file_delete(LOCAL_TD + `/dl_a.txt`)
+if (dir_exists(LOCAL_TD) == 1) {
+    dir_delete(LOCAL_TD)
+}
+// 远端临时文件 best-effort 清理（agent 可能已 shutdown，走 SFTP；失败不计入验收）
+var any rmA = sftp.sftp_remove(REMOTE_DIR + `/a.txt`, 8000)
+var any rmB = sftp.sftp_remove(REMOTE_DIR + `/b.txt`, 8000)
+var any rmD = sftp.sftp_remove(REMOTE_DIR + `/dl_a.txt`, 8000)
+var any rdR = sftp.sftp_rmdir(REMOTE_DIR, 8000)
+pump_for(300)
+ac.agent_shutdown()
+conn.conn_close()
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

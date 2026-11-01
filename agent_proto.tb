@@ -1,0 +1,561 @@
+// agent_proto.tb — L3 扩展协议：canonical TLV 帧（§5）+ b64lines 信封（§6）
+//
+// 全项目唯一的 agent 协议编解码出入口（镜像 ssh_wire 之于 SSH wire）。
+// 帧结构（docs/03 §5.1）：
+//   帧 = msg_type(1B) || msg_id(4B BE) || field_count(2B BE) || fields
+//   field = tag(1B) || length(4B BE) || value(length B)
+// 编码/解码复用 ssh_wire 的 wire_put_*/wire_take_*（u32/字节串）+ list_to_stream。
+//
+// 信封（docs/03 §6）：帧是二进制，POSIX sh 无法可靠搬运 NUL/任意字节，故整帧
+//   base64 后按 1024 字符分片为可打印 ASCII 行 `F <fid> <part> <total> <b64>\n`。
+//   proto_encode_envelope 发送侧分片；proto_feed 接收侧跨帧行缓冲 + 按 fid 分桶
+//   重组 + base64 解码 + TLV 解析（含 §6.4 防滥用上限）。
+//
+// 设计依据：docs/03-扩展协议层设计.md §5/§6/§7。代码遵守 Tabby 真实语法
+// （反引号字符串、var 声明、function f(a, b) : { ... }、无三元、注释仅 //、块跨行）。
+
+use ssh_wire as w
+
+// notfound 哨兵来源：dict_get 未命中返回 notfound（只能经 any 流转）。
+var dict __PROTO_NF_SRC = dict_new()
+
+function __proto_nf() :
+{
+    return dict_get(__PROTO_NF_SRC, `__proto_missing__`)
+}
+
+// ==================== 协议常量 ====================
+
+// agent.sh 脚本版本戳（部署/升级比对，docs/03 §3.5）：与远端 version 文件不一致则重传。
+var string AGENT_VERSION = `0.6.0-m6`
+// 协议版本（HELLO 的 proto_ver 字段，1B）。
+var int PROTO_VERSION = 1
+
+// ---- msg_type 枚举（docs/03 §7 总表，v1 全集，跨文档唯一权威）----
+var int MSG_HELLO = 0x01
+var int MSG_NOOP = 0x02
+var int MSG_PING = 0x03
+var int MSG_PONG = 0x04
+var int MSG_STAT = 0x05
+var int MSG_HASH = 0x06
+var int MSG_LIST = 0x07
+var int MSG_READ_CHUNK = 0x08
+var int MSG_WRITE_CHUNK = 0x09
+var int MSG_TASK_START = 0x0A
+var int MSG_TASK_LIST = 0x0B
+var int MSG_TASK_STATUS = 0x0C
+var int MSG_TASK_LOG = 0x0D
+var int MSG_TASK_STOP = 0x0E
+var int MSG_RPC = 0x0F
+var int MSG_SYNC_MANIFEST = 0x10
+var int MSG_SYNC_DIFF = 0x11
+var int MSG_SYNC_APPLY = 0x12
+var int MSG_NTF = 0x13
+
+// ---- tag 语义枚举（docs/03 §5.2 + §7 各消息字段表）----
+// value 形态由 tag 语义决定：路径/文本=UTF-8 字节串；整数=定长 4/8B BE；
+// 布尔/u8=1B；数据块=base64 文本字节串；列表=子 TLV 序列（proto_encode_fields）。
+var int TAG_PROTO_VER = 0x01
+var int TAG_AGENT_VER = 0x02
+var int TAG_CAPS = 0x03
+var int TAG_NONCE = 0x04
+var int TAG_PATH = 0x05
+var int TAG_SIZE = 0x06
+var int TAG_MTIME = 0x07
+var int TAG_MODE = 0x08
+var int TAG_HASH = 0x09
+var int TAG_DEPTH = 0x0A
+var int TAG_OFFSET = 0x0B
+var int TAG_LEN = 0x0C
+var int TAG_DATA = 0x0D
+var int TAG_TRUNCATE = 0x0E
+var int TAG_OK = 0x0F
+var int TAG_CMD = 0x10
+var int TAG_ARGS = 0x11
+var int TAG_PID = 0x12
+var int TAG_STATE = 0x13
+var int TAG_EXIT_CODE = 0x14
+var int TAG_LINES = 0x15
+var int TAG_GRACEFUL = 0x16
+var int TAG_CMD_ID = 0x17
+var int TAG_ARGV = 0x18
+var int TAG_CODE = 0x19
+var int TAG_STDOUT = 0x1A
+var int TAG_OP = 0x1B
+var int TAG_NAME = 0x1C
+var int TAG_IS_DIR = 0x1D
+var int TAG_SINCE = 0x1E
+var int TAG_ENTRY = 0x1F
+var int TAG_COUNT = 0x20
+var int TAG_DONE = 0x21
+var int TAG_ERROR = 0x22
+var int TAG_MSG = 0x23
+
+// ---- 信封防滥用上限（docs/03 §6.4）----
+var int ENV_CHUNK_B64 = 1024        // 单片 base64 字符数（≈768B 原始）
+var int ENV_MAX_LINE = 1100         // 单行字符上限
+var int ENV_MAX_PARTS = 4096        // 单帧分片上限（≈4MB 原始）
+var int ENV_MAX_BUCKETS = 8         // 未完成帧桶上限
+
+// ---- 信封接收侧模块状态（跨 proto_feed 调用持久；proto_reassembly_reset 清空）----
+var string ENV_LINEBUF = ``          // 半行缓冲（channel 数据任意分块到达）
+var dict ENV_BUCKETS = dict_new()    // to_string(frame_id) → {total, parts:dict, got}
+var int ENV_ERROR = 0                // 协议错误标志（超限/损坏；agent_client 据此断会话）
+
+// ==================== msg_type 名称（调试/视图渲染用）====================
+
+function proto_msg_name(t) :
+{
+    if (t == MSG_HELLO) { return `HELLO` }
+    if (t == MSG_NOOP) { return `NOOP` }
+    if (t == MSG_PING) { return `PING` }
+    if (t == MSG_PONG) { return `PONG` }
+    if (t == MSG_STAT) { return `STAT` }
+    if (t == MSG_HASH) { return `HASH` }
+    if (t == MSG_LIST) { return `LIST` }
+    if (t == MSG_READ_CHUNK) { return `READ_CHUNK` }
+    if (t == MSG_WRITE_CHUNK) { return `WRITE_CHUNK` }
+    if (t == MSG_TASK_START) { return `TASK_START` }
+    if (t == MSG_TASK_LIST) { return `TASK_LIST` }
+    if (t == MSG_TASK_STATUS) { return `TASK_STATUS` }
+    if (t == MSG_TASK_LOG) { return `TASK_LOG` }
+    if (t == MSG_TASK_STOP) { return `TASK_STOP` }
+    if (t == MSG_RPC) { return `RPC` }
+    if (t == MSG_SYNC_MANIFEST) { return `SYNC_MANIFEST` }
+    if (t == MSG_SYNC_DIFF) { return `SYNC_DIFF` }
+    if (t == MSG_SYNC_APPLY) { return `SYNC_APPLY` }
+    if (t == MSG_NTF) { return `NTF` }
+    return `?` + to_string(t)
+}
+
+// ==================== 帧编码（§5.3）====================
+
+// 2 字节 big-endian（field_count 用；ssh_wire 只有 u32/u64）。
+function proto_put_u16(buf, v) :
+{
+    list_push(buf, bit_and(bit_shr(v, 8), 255))
+    list_push(buf, bit_and(v, 255))
+    return 0
+}
+
+// 单个 field 的 TLV 追加：tag(1B) || wire_string(value)。value 接受 string/stream/list。
+function proto_put_field(buf, f) :
+{
+    list_push(buf, bit_and(dict_get(f, `tag`), 255))
+    w.wire_put_string(buf, dict_get(f, `value`))
+    return 0
+}
+
+// 编码整帧：fields 为 list[field dict {tag, value}] → stream。
+// field_count > 65535 抛错（超出 2B 计数域）。
+function proto_build_frame(msg_type, msg_id, fields) :
+{
+    var int fc = list_size(fields)
+    if (fc > 65535) {
+        throw `proto_build_frame: field_count exceeds 65535 (` + to_string(fc) + `)`
+    }
+    var list buf = list_new()
+    list_push(buf, bit_and(msg_type, 255))
+    w.wire_put_u32(buf, msg_id)
+    proto_put_u16(buf, fc)
+    var int i = 0
+    while (i < fc) {
+        proto_put_field(buf, list_get(fields, i))
+        i = i + 1
+    }
+    return list_to_stream(buf)
+}
+
+// 编码子 TLV 序列（无 msg 头、无 count 前缀）：用于「列表」语义字段与嵌套 caps/args。
+function proto_encode_fields(fields) :
+{
+    var list buf = list_new()
+    var int i = 0
+    var int n = list_size(fields)
+    while (i < n) {
+        proto_put_field(buf, list_get(fields, i))
+        i = i + 1
+    }
+    return list_to_stream(buf)
+}
+
+// ==================== 帧解码（§5.3）====================
+
+// 解码整帧：data（stream/list）→ dict {type, msg_id, fields:list[field dict]} | nf。
+// 长度异常/截断/多余尾字节 → nf（调用方以 type_of(v)==`notfound` 判定）。
+function proto_parse_frame(data) :
+{
+    var int size = list_size(data)
+    if (size < 7) {
+        return __proto_nf()
+    }
+    var int msg_type = bit_and(list_get(data, 0), 255)
+    var list rid = w.wire_take_u32(data, 1)
+    if (type_of(list_get(rid, 0)) == `notfound`) {
+        return __proto_nf()
+    }
+    var int msg_id = list_get(rid, 0)
+    var int fc = bit_or(bit_shl(bit_and(list_get(data, 5), 255), 8), bit_and(list_get(data, 6), 255))
+    var int pos = 7
+    var list fields = list_new()
+    var int i = 0
+    while (i < fc) {
+        if (pos + 1 > size) {
+            return __proto_nf()
+        }
+        var int tag = bit_and(list_get(data, pos), 255)
+        pos = pos + 1
+        var list rs = w.wire_take_string(data, pos)
+        if (type_of(list_get(rs, 0)) == `notfound`) {
+            return __proto_nf()
+        }
+        pos = list_get(rs, 1)
+        var dict f = dict_new()
+        dict_set(f, `tag`, tag)
+        dict_set(f, `value`, list_get(rs, 0))
+        list_push(fields, f)
+        i = i + 1
+    }
+    // 多余尾字节视为长度异常（§5.1 帧自描述长度须精确匹配）。
+    if (pos != size) {
+        return __proto_nf()
+    }
+    var dict out = dict_new()
+    dict_set(out, `type`, msg_type)
+    dict_set(out, `msg_id`, msg_id)
+    dict_set(out, `fields`, fields)
+    return out
+}
+
+// 解码子 TLV 序列：data（stream/list）→ list[field dict] | nf（截断）。
+function proto_decode_fields(data) :
+{
+    var int size = list_size(data)
+    var int pos = 0
+    var list out = list_new()
+    while (pos < size) {
+        var int tag = bit_and(list_get(data, pos), 255)
+        pos = pos + 1
+        var list rs = w.wire_take_string(data, pos)
+        if (type_of(list_get(rs, 0)) == `notfound`) {
+            return __proto_nf()
+        }
+        pos = list_get(rs, 1)
+        var dict f = dict_new()
+        dict_set(f, `tag`, tag)
+        dict_set(f, `value`, list_get(rs, 0))
+        list_push(out, f)
+    }
+    return out
+}
+
+// ==================== 字段构造助手 ====================
+
+// 通用：value 为 string/stream/list（原样承载）。
+function proto_field(tag, value) :
+{
+    var dict f = dict_new()
+    dict_set(f, `tag`, tag)
+    dict_set(f, `value`, value)
+    return f
+}
+
+// 1 字节整数（proto_ver/depth/state/ok/truncate/graceful/cmd_id/op/is_dir 等）。
+function proto_field_u8(tag, n) :
+{
+    var list b = list_new()
+    list_push(b, bit_and(n, 255))
+    return proto_field(tag, list_to_stream(b))
+}
+
+function proto_field_u32(tag, n) :
+{
+    var list b = list_new()
+    w.wire_put_u32(b, n)
+    return proto_field(tag, list_to_stream(b))
+}
+
+function proto_field_u64(tag, n) :
+{
+    var list b = list_new()
+    w.wire_put_u64(b, n)
+    return proto_field(tag, list_to_stream(b))
+}
+
+function proto_field_bool(tag, b) :
+{
+    if (to_bool(b)) {
+        return proto_field_u8(tag, 1)
+    }
+    return proto_field_u8(tag, 0)
+}
+
+// 文本/路径/base64 数据块字段（string 原样；wire_put_string 计字节长度）。
+function proto_field_str(tag, s) :
+{
+    return proto_field(tag, s)
+}
+
+// 列表字段：子 field 列表编码为子 TLV 序列作为 value。
+function proto_field_list(tag, subfields) :
+{
+    return proto_field(tag, proto_encode_fields(subfields))
+}
+
+// ==================== 字段值解释器（从 field 的 value stream 取语义值）====================
+
+// value(stream) → string（UTF-8/文本/base64 原样）。
+function proto_val_str(value) :
+{
+    return stream_to_str(value)
+}
+
+// value(stream) → int（1B）| nf（空）。
+function proto_val_u8(value) :
+{
+    if (list_size(value) < 1) {
+        return __proto_nf()
+    }
+    return bit_and(list_get(value, 0), 255)
+}
+
+// value(stream) → int（4B BE）| nf（长度不足）。
+function proto_val_u32(value) :
+{
+    var list r = w.wire_take_u32(value, 0)
+    return list_get(r, 0)
+}
+
+// value(stream) → int（8B BE）| nf（长度不足）。
+function proto_val_u64(value) :
+{
+    var list r = w.wire_take_u64(value, 0)
+    return list_get(r, 0)
+}
+
+// ==================== 字段检索助手 ====================
+
+// 取首个匹配 tag 的 field value（stream）| nf（无此 tag）。
+function proto_get_field(fields, tag) :
+{
+    var int i = 0
+    var int n = list_size(fields)
+    while (i < n) {
+        var dict f = list_get(fields, i)
+        if (dict_get(f, `tag`) == tag) {
+            return dict_get(f, `value`)
+        }
+        i = i + 1
+    }
+    return __proto_nf()
+}
+
+// 取全部匹配 tag 的 field value（list[stream]；列表条目等重复 tag 场景）。
+function proto_get_field_all(fields, tag) :
+{
+    var list out = list_new()
+    var int i = 0
+    var int n = list_size(fields)
+    while (i < n) {
+        var dict f = list_get(fields, i)
+        if (dict_get(f, `tag`) == tag) {
+            list_push(out, dict_get(f, `value`))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// 便捷：从帧 dict 直接取某 tag 的 value（stream）| nf。
+function proto_frame_field(frame, tag) :
+{
+    return proto_get_field(dict_get(frame, `fields`), tag)
+}
+
+// ==================== b64lines 信封（§6）====================
+
+// 发送侧：帧(stream/string) → 信封行列表 [`F <fid> <part> <total> <b64>\n`]。
+// 整帧 base64 后按 1024 字符分片（§6.2）；同帧分片连续排列（发送侧保证不与其他帧交错）。
+// base64_encode 直接吃 stream（NUL 安全），不经字符串中转——R3 的落实。
+function proto_encode_envelope(frame_id, frame_stream) :
+{
+    var string b64 = base64_encode(frame_stream)
+    var list lines = list_new()
+    var int blen = str_byte_len(b64)
+    var int total = (blen + ENV_CHUNK_B64 - 1) / ENV_CHUNK_B64
+    if (total < 1) {
+        total = 1
+    }
+    var int i = 0
+    while (i < total) {
+        var string chunk = str_sub(b64, i * ENV_CHUNK_B64, ENV_CHUNK_B64)
+        list_push(lines, `F ` + to_string(frame_id) + ` ` + to_string(i) + ` ` + to_string(total) + ` ` + chunk + `\n`)
+        i = i + 1
+    }
+    return lines
+}
+
+// 判定 token 是否为规范非负十进制（无符号/无前导零/无杂质；str_to_int 反证）。
+function proto_is_uint_tok(s) :
+{
+    if (str_byte_len(s) < 1) {
+        return false
+    }
+    return to_string(str_to_int(s)) == s
+}
+
+// 重组一个收满的桶（内部）：按 part 序拼接 → base64_decode → str_to_stream → proto_parse_frame。
+function proto_assemble(bucket, out) :
+{
+    var int total = dict_get(bucket, `total`)
+    var dict parts = dict_get(bucket, `parts`)
+    var string full = ``
+    var int j = 0
+    while (j < total) {
+        var any cv = dict_get(parts, to_string(j))
+        if (type_of(cv) == `notfound`) {
+            ENV_ERROR = 1
+            return 0
+        }
+        full = full + to_string(cv)
+        j = j + 1
+    }
+    var stream decoded = str_to_stream(base64_decode(full))
+    var any frame = proto_parse_frame(decoded)
+    if (type_of(frame) == `notfound`) {
+        ENV_ERROR = 1
+        return 0
+    }
+    list_push(out, frame)
+    return 0
+}
+
+// 处理单行信封（内部）：解析 F 行 → 分桶累积 → 齐片重组 → 交付到 out。
+// 非 F 行容错跳过；F 行字段/界限违规置 ENV_ERROR（§6.4 防滥用）。
+function proto_handle_line(line, out) :
+{
+    if (str_byte_len(line) > ENV_MAX_LINE) {
+        ENV_ERROR = 1
+        return 0
+    }
+    var list toks = str_split(line, ` `)
+    var int nt = list_size(toks)
+    if (nt < 1) {
+        return 0
+    }
+    var string head = to_string(list_get(toks, 0))
+    if (head != `F`) {
+        return 0
+    }
+    if (nt < 5) {
+        ENV_ERROR = 1
+        return 0
+    }
+    var string fid_s = to_string(list_get(toks, 1))
+    var string part_s = to_string(list_get(toks, 2))
+    var string total_s = to_string(list_get(toks, 3))
+    if (proto_is_uint_tok(fid_s) == false) {
+        ENV_ERROR = 1
+        return 0
+    }
+    if (proto_is_uint_tok(part_s) == false) {
+        ENV_ERROR = 1
+        return 0
+    }
+    if (proto_is_uint_tok(total_s) == false) {
+        ENV_ERROR = 1
+        return 0
+    }
+    var int fid = str_to_int(fid_s)
+    var int part = str_to_int(part_s)
+    var int total = str_to_int(total_s)
+    var string chunk = to_string(list_get(toks, 4))
+    if (total < 1 || total > ENV_MAX_PARTS) {
+        ENV_ERROR = 1
+        return 0
+    }
+    if (part >= total) {
+        ENV_ERROR = 1
+        return 0
+    }
+    if (str_byte_len(chunk) > ENV_CHUNK_B64) {
+        ENV_ERROR = 1
+        return 0
+    }
+    var string key = to_string(fid)
+    var any bv = dict_get(ENV_BUCKETS, key)
+    if (type_of(bv) == `notfound`) {
+        if (dict_size(ENV_BUCKETS) >= ENV_MAX_BUCKETS) {
+            ENV_ERROR = 1
+            return 0
+        }
+        var dict nb = dict_new()
+        dict_set(nb, `total`, total)
+        dict_set(nb, `parts`, dict_new())
+        dict_set(nb, `got`, 0)
+        dict_set(ENV_BUCKETS, key, nb)
+        bv = nb
+    }
+    if (dict_get(bv, `total`) != total) {
+        ENV_ERROR = 1
+        return 0
+    }
+    var dict parts = dict_get(bv, `parts`)
+    var string pkey = to_string(part)
+    if (dict_has(parts, pkey) == false) {
+        dict_set(bv, `got`, dict_get(bv, `got`) + 1)
+    }
+    dict_set(parts, pkey, chunk)
+    if (dict_get(bv, `got`) >= total) {
+        proto_assemble(bv, out)
+        dict_remove(ENV_BUCKETS, key)
+    }
+    return 0
+}
+
+// 接收侧：channel 数据流(stream/string/byte list，纯 ASCII 信封) → list[帧 dict]。
+// 跨调用维护半行缓冲；按 \n 切行（str_split 保留末尾空段 = 未完成半行）；逐行交 proto_handle_line。
+function proto_feed(data) :
+{
+    var list out = list_new()
+    var string dt = type_of(data)
+    var string txt = ``
+    if (dt == `stream`) {
+        txt = stream_to_str(data)
+    } else {
+        if (dt == `list`) {
+            txt = stream_to_str(list_to_stream(data))
+        } else {
+            txt = to_string(data)
+        }
+    }
+    ENV_LINEBUF = ENV_LINEBUF + txt
+    var list parts = str_split(ENV_LINEBUF, `\n`)
+    var int n = list_size(parts)
+    ENV_LINEBUF = to_string(list_get(parts, n - 1))
+    var int i = 0
+    while (i < n - 1) {
+        proto_handle_line(to_string(list_get(parts, i)), out)
+        i = i + 1
+    }
+    if (str_byte_len(ENV_LINEBUF) > ENV_MAX_LINE) {
+        ENV_ERROR = 1
+        ENV_LINEBUF = ``
+    }
+    return out
+}
+
+// 协议错误标志（0/1）：agent_client 每帧检查，置位则断会话（§6.4）。
+function proto_env_error() :
+{
+    return ENV_ERROR
+}
+
+// 清空接收侧状态（半行缓冲 + 分桶 + 错误标志）：会话重建/断开时调用。
+function proto_reassembly_reset() :
+{
+    ENV_LINEBUF = ``
+    dict_clear(ENV_BUCKETS)
+    ENV_ERROR = 0
+    return 0
+}

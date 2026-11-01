@@ -48,6 +48,7 @@ function tasks_register(type, title) :
     dict_set(task, `total`, 0)
     dict_set(task, `started_at`, timestamp())
     dict_set(task, `stop_flag`, 0)
+    dict_set(task, `pid`, 0)
     dict_set(task, `log`, list_new())
     dict_set(task, `log_head`, 0)
     dict_set(task, `log_count`, 0)
@@ -123,6 +124,30 @@ function tasks_request_stop(id) :
     var any tv = dict_get(REG, to_string(id))
     if (type_of(tv) != `notfound`) {
         dict_set(tv, `stop_flag`, 1)
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_clear_stop(id)：清 stop_flag（agent_poll 已发出 TASK_STOP 后复位，防重复发送）
+function tasks_clear_stop(id) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `stop_flag`, 0)
+    }
+    mutex_unlock(MX_TASKS)
+    return 1
+}
+
+// tasks_set_pid(id, pid)：登记远端任务 PID（type=remote 专用；agent_poll 据此发 TASK_STOP）
+function tasks_set_pid(id, pid) :
+{
+    mutex_lock(MX_TASKS)
+    var any tv = dict_get(REG, to_string(id))
+    if (type_of(tv) != `notfound`) {
+        dict_set(tv, `pid`, pid)
     }
     mutex_unlock(MX_TASKS)
     return 1

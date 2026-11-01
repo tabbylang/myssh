@@ -1,0 +1,569 @@
+// test_view_agent.tb — view_agent.tb 离线单测（agent tab，docs/02 §6.5 / docs/03 §12.2）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_agent.tb
+//
+// 覆盖（纯离线；agent_client 走 AGENT_MOCK seam，无连接/无真实 channel/sftp）：
+//   1) va_pad / va_window / va_all_digits / va_is_named_key 渲染 + 键分类助手
+//   2) va_split_first_space / va_split_spaces 行解析
+//   3) va_diff_mark / va_size_disp / va_diff_line diff 行格式化
+//   4) va_diff_counts / va_diff_summary 差异统计
+//   5) va_state_disp / va_task_line / va_mode_disp / va_panel_tabs / va_title 标签
+//   6) va_rpc_lookup / va_rpc_parse 白名单命令解析
+//   7) 缺席降级页 render（指引 + b/r）+ 长度 == 内容区行 + b 部署 → deploying 页
+//   8) 就绪 render（标题/版本/tabs）+ 长度
+//   9) 面板切换 1/2/3/tab
+//  10) 同步 diff 预览 render（注入 diff_list）
+//  11) 行输入：s 选目录 + 编辑 + esc 取消 + enter 提交（双目录/单目录）
+//  12) d 生成差异（mock SYNC_MANIFEST → 下载分类）
+//  13) ⏎ 应用：含删除 → 确认框；n 取消；y 应用（mock SYNC_APPLY）
+//  14) 任务面板 render（同源 tasks 快照，过滤 local）+ n 新建（mock TASK_START）
+//  15) k 终止 → 确认 → y → stop_flag（与 tasks tab 同源机制）
+//  16) RPC 面板：i 输入 + mock RPC 响应尾随；p PING（mock PONG）；未知命令
+//  17) 三态（browse/input/confirm）+ 缺席 render 长度 == 内容区行
+// 真实 agent 链路属 test_agent_client.tb（mock）+ test_agent_live.tb（真机）。
+
+use view_agent as va
+use agent_client as ac
+use agent_proto as p
+use tasks
+use tui
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 渲染行列表中是否有任一行含子串
+function has_line(lines, sub) :
+{
+    var int i = 0
+    while (i < list_size(lines)) {
+        if (str_contains(to_string(list_get(lines, i)), sub) == 1) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// 取 ST 字段为字符串（缺省 `x` 防 notfound 干扰断言）
+function stv(key) :
+{
+    return to_string(va.va_get(key, `x`))
+}
+
+// 构造一条 diff 条目 dict（仿 agent_sync_diff 输出）
+function mk_diff(path, action, lsize, rsize, isdir) :
+{
+    var dict d = dict_new()
+    dict_set(d, `path`, path)
+    dict_set(d, `action`, action)
+    dict_set(d, `local_size`, lsize)
+    dict_set(d, `remote_size`, rsize)
+    dict_set(d, `is_dir`, isdir)
+    return d
+}
+
+// upload + download + conflict 三条（counts = [1,1,0,1,0]）
+function mk_dl_3() :
+{
+    var list l = list_new()
+    list_push(l, mk_diff(`new.txt`, `upload`, 100, -1, 0))
+    list_push(l, mk_diff(`old.txt`, `download`, -1, 200, 0))
+    list_push(l, mk_diff(`both.txt`, `conflict`, 300, 400, 0))
+    return l
+}
+
+// ==================== mock 驱动辅助（复制自 test_agent_client）====================
+
+function join_lines(lines) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        s = s + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    return s
+}
+
+var int __FID = 500
+
+function next_fid() :
+{
+    __FID = __FID + 1
+    return __FID
+}
+
+function inject_frame(mt, mid, fields) :
+{
+    var stream fr = p.proto_build_frame(mt, mid, fields)
+    var list env = p.proto_encode_envelope(next_fid(), fr)
+    ac.agent_mock_inject(join_lines(env))
+    return 0
+}
+
+function inject_agent_hello() :
+{
+    var list caps = list_new()
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `base64`))
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
+    var list hf = list_new()
+    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
+    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
+    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
+    inject_frame(p.MSG_HELLO, 0, hf)
+    return 0
+}
+
+function go_ready() :
+{
+    ac.agent_mock_enable()
+    ac.agent_connect()
+    ac.agent_mock_deploy_done()
+    ac.agent_poll()
+    inject_agent_hello()
+    ac.agent_poll()
+    return 0
+}
+
+// 固定终端尺寸 80×24 → 内容区 21 行（render 长度断言基准）
+var dict __sz = dict_new()
+dict_set(__sz, `cols`, 80)
+dict_set(__sz, `rows`, 24)
+tui.tui_resize(__sz)
+
+// 续传状态隔离到临时目录（避免污染 ~/.myssh/sync；va_do_apply 会 save_state）
+ac.agent_set_sync_dir(`.__va_sync_tmp`)
+
+// ==================== 1. pad / window / 键分类 ====================
+print(`== 1. pad / window / key class ==`)
+check(`pad short`, va.va_pad(`ab`, 5) == `ab   `)
+check(`pad exact`, va.va_pad(`abcde`, 5) == `abcde`)
+check(`pad trunc`, va.va_pad(`abcdef`, 3) == `abc`)
+check(`win total<=rows`, va.va_window(3, 0, 10, 5) == 0)
+check(`win cursor above`, va.va_window(2, 8, 5, 100) == 2)
+check(`win cursor below`, va.va_window(10, 0, 5, 100) == 6)
+check(`win clamp tail`, va.va_window(99, 0, 5, 100) == 95)
+check(`digits ok`, va.va_all_digits(`12`) == 1)
+check(`digits bad`, va.va_all_digits(`1a`) == 0)
+check(`named up`, va.va_is_named_key(`up`) == 1)
+check(`named f5`, va.va_is_named_key(`f5`) == 1)
+check(`named ctrl+c`, va.va_is_named_key(`ctrl+c`) == 1)
+check(`named esc`, va.va_is_named_key(`esc`) == 1)
+check(`text d`, va.va_is_named_key(`d`) == 0)
+check(`text space`, va.va_is_named_key(` `) == 0)
+
+// ==================== 2. split ====================
+print(`== 2. split ==`)
+check(`split head`, to_string(list_get(va.va_split_first_space(`a b c`), 0)) == `a`)
+check(`split tail keeps rest`, to_string(list_get(va.va_split_first_space(`a b c`), 1)) == `b c`)
+check(`split no-space tail empty`, to_string(list_get(va.va_split_first_space(`x`), 1)) == ``)
+check(`spaces 3 tok`, list_size(va.va_split_spaces(`a  b   c`)) == 3)
+check(`spaces tok0`, to_string(list_get(va.va_split_spaces(`a b`), 0)) == `a`)
+check(`spaces empty → 0`, list_size(va.va_split_spaces(``)) == 0)
+
+// ==================== 3. diff mark / size / line ====================
+print(`== 3. diff mark / size / line ==`)
+check(`mark upload`, va.va_diff_mark(`upload`) == `↑上传`)
+check(`mark download`, va.va_diff_mark(`download`) == `↓下载`)
+check(`mark del_remote`, va.va_diff_mark(`delete_remote`) == `-删远端`)
+check(`mark del_local`, va.va_diff_mark(`delete_local`) == `-删本地`)
+check(`mark conflict`, va.va_diff_mark(`conflict`) == `!冲突`)
+check(`mark skip`, va.va_diff_mark(`skip`) == `·跳过`)
+check(`size -1 → dash`, va.va_size_disp(-1) == `-`)
+check(`size 0 → format_bytes`, va.va_size_disp(0) == tasks.format_bytes(0))
+var string dl1 = va.va_diff_line(mk_diff(`a.txt`, `upload`, 100, -1, 0), `▸`)
+check(`diff_line marker`, str_starts_with(dl1, `▸`) == 1)
+check(`diff_line path`, str_contains(dl1, `a.txt`) == 1)
+check(`diff_line upload mark`, str_contains(dl1, `↑上传`) == 1)
+
+// ==================== 4. diff counts / summary ====================
+print(`== 4. diff counts / summary ==`)
+check(`counts upload 1`, to_int(list_get(va.va_diff_counts(mk_dl_3()), 0)) == 1)
+check(`counts download 1`, to_int(list_get(va.va_diff_counts(mk_dl_3()), 1)) == 1)
+check(`counts delete 0`, to_int(list_get(va.va_diff_counts(mk_dl_3()), 2)) == 0)
+check(`counts conflict 1`, to_int(list_get(va.va_diff_counts(mk_dl_3()), 3)) == 1)
+check(`summary 上传 1`, str_contains(va.va_diff_summary(mk_dl_3()), `上传 1`) == 1)
+check(`summary 冲突 1`, str_contains(va.va_diff_summary(mk_dl_3()), `冲突 1`) == 1)
+
+// ==================== 5. disp / task_line / tabs / title ====================
+print(`== 5. disp / task_line / tabs / title ==`)
+check(`state absent`, va.va_state_disp(`absent`) == `缺席`)
+check(`state deploying`, va.va_state_disp(`deploying`) == `部署中`)
+check(`state starting`, va.va_state_disp(`starting`) == `启动中`)
+check(`state ready`, va.va_state_disp(`ready`) == `就绪`)
+check(`mode 0 双向`, va.va_mode_disp(0) == `双向`)
+check(`mode 1 镜像上传`, va.va_mode_disp(1) == `镜像上传`)
+check(`mode 2 镜像下载`, va.va_mode_disp(2) == `镜像下载`)
+check(`tabs sync active`, str_contains(va.va_panel_tabs(`sync`), `[同步]`) == 1)
+check(`tabs task active`, str_contains(va.va_panel_tabs(`task`), `[任务]`) == 1)
+check(`tabs rpc active`, str_contains(va.va_panel_tabs(`rpc`), `[RPC]`) == 1)
+var dict tk = dict_new()
+dict_set(tk, `id`, 7)
+dict_set(tk, `title`, `make test`)
+dict_set(tk, `state`, `active`)
+dict_set(tk, `pid`, 999)
+var string tl1 = va.va_task_line(tk, `▸`)
+check(`task_line marker`, str_starts_with(tl1, `▸`) == 1)
+check(`task_line id`, str_contains(tl1, `#7`) == 1)
+check(`task_line title`, str_contains(tl1, `make test`) == 1)
+check(`task_line pid`, str_contains(tl1, `999`) == 1)
+var dict ast_r = dict_new()
+dict_set(ast_r, `state`, `ready`)
+dict_set(ast_r, `agent_ver`, `1.2.3`)
+dict_set(ast_r, `proto_ver`, 1)
+check(`title ready 就绪`, str_contains(va.va_title(ast_r), `就绪`) == 1)
+check(`title ready ver`, str_contains(va.va_title(ast_r), `1.2.3`) == 1)
+var dict ast_a = dict_new()
+dict_set(ast_a, `state`, `absent`)
+check(`title absent 缺席`, str_contains(va.va_title(ast_a), `缺席`) == 1)
+
+// ==================== 6. rpc lookup / parse ====================
+print(`== 6. rpc lookup / parse ==`)
+check(`lookup sys_info`, va.va_rpc_lookup(`sys_info`) == ac.RPC_SYS_INFO)
+check(`lookup disk`, va.va_rpc_lookup(`disk`) == ac.RPC_DISK_USAGE)
+check(`lookup top`, va.va_rpc_lookup(`top`) == ac.RPC_PROCESS_TOP)
+check(`lookup unknown -1`, va.va_rpc_lookup(`zzz`) == -1)
+var any rp1 = va.va_rpc_parse(`disk /`)
+check(`parse dict`, type_of(rp1) == `dict`)
+if (type_of(rp1) == `dict`) {
+    check(`parse cmd_id disk`, to_int(dict_get(rp1, `cmd_id`)) == ac.RPC_DISK_USAGE)
+    check(`parse argv0 /`, to_string(list_get(dict_get(rp1, `argv`), 0)) == `/`)
+}
+check(`parse unknown nf`, type_of(va.va_rpc_parse(`zzz x`)) == `notfound`)
+check(`parse empty nf`, type_of(va.va_rpc_parse(``)) == `notfound`)
+
+// ==================== 7. 缺席降级页 ====================
+print(`== 7. absent degrade page ==`)
+ac.agent_mock_enable()
+tasks.tasks_init()
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`msg`, ``)
+var list ln_abs = va.render()
+check(`absent len == rows`, list_size(ln_abs) == tui.tui_content_rows())
+check(`absent title`, has_line(ln_abs, `agent 扩展（缺席）`))
+check(`absent 未就绪`, has_line(ln_abs, `未就绪`))
+check(`absent shell hint`, has_line(ln_abs, `shell`))
+check(`absent files hint`, has_line(ln_abs, `files`))
+check(`absent ports hint`, has_line(ln_abs, `ports`))
+check(`absent b deploy`, has_line(ln_abs, `[b] 一键部署`))
+check(`absent r retry`, has_line(ln_abs, `[r] 重试`))
+va.on_key(`b`)
+check(`b → deploying`, to_string(dict_get(ac.agent_state(), `state`)) == `deploying`)
+var list ln_dep = va.render()
+check(`deploying len == rows`, list_size(ln_dep) == tui.tui_content_rows())
+check(`deploying title`, has_line(ln_dep, `部署中`))
+check(`deploying uploading`, has_line(ln_dep, `上传 agent.sh`))
+// 缺席页只响应 b/r，其余键无副作用
+ac.agent_mock_enable()
+va.va_set(`view`, `browse`)
+va.on_key(`2`)
+check(`absent 2 no panel switch`, stv(`panel`) != `task`)
+
+// ==================== 8. 就绪 render + tabs ====================
+print(`== 8. ready render + tabs ==`)
+go_ready()
+tasks.tasks_init()
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `sync`)
+va.va_set(`msg`, ``)
+va.va_set(`diff_ready`, 0)
+var list ln_rdy = va.render()
+check(`ready len == rows`, list_size(ln_rdy) == tui.tui_content_rows())
+check(`ready title 就绪`, has_line(ln_rdy, `agent 扩展（就绪`))
+check(`ready agent ver`, has_line(ln_rdy, `9.9.9-test`))
+check(`ready tabs [同步]`, has_line(ln_rdy, `[同步]`))
+check(`ready sync 本地`, has_line(ln_rdy, `本地`))
+check(`ready sync 未预览 hint`, has_line(ln_rdy, `未预览`))
+
+// ==================== 9. 面板切换 ====================
+print(`== 9. panel switch ==`)
+va.on_key(`2`)
+check(`2 → panel task`, stv(`panel`) == `task`)
+var list ln_t = va.render()
+check(`task tabs [任务]`, has_line(ln_t, `[任务]`))
+check(`task len == rows`, list_size(ln_t) == tui.tui_content_rows())
+va.on_key(`3`)
+check(`3 → panel rpc`, stv(`panel`) == `rpc`)
+var list ln_rp = va.render()
+check(`rpc tabs [RPC]`, has_line(ln_rp, `[RPC]`))
+check(`rpc whitelist sys_info`, has_line(ln_rp, `sys_info`))
+check(`rpc len == rows`, list_size(ln_rp) == tui.tui_content_rows())
+va.on_key(`1`)
+check(`1 → panel sync`, stv(`panel`) == `sync`)
+va.on_key(`tab`)
+check(`tab → task`, stv(`panel`) == `task`)
+va.on_key(`tab`)
+check(`tab → rpc`, stv(`panel`) == `rpc`)
+va.on_key(`tab`)
+check(`tab → sync`, stv(`panel`) == `sync`)
+
+// ==================== 10. 同步 diff 预览 render ====================
+print(`== 10. sync diff preview render ==`)
+va.va_set(`panel`, `sync`)
+va.va_set(`diff_list`, mk_dl_3())
+va.va_set(`diff_ready`, 1)
+va.va_set(`cursor`, 0)
+va.va_set(`top`, 0)
+va.va_set(`view`, `browse`)
+var list ln_d = va.render()
+check(`diff len == rows`, list_size(ln_d) == tui.tui_content_rows())
+check(`diff summary 上传 1`, has_line(ln_d, `上传 1`))
+check(`diff colhead 路径`, has_line(ln_d, `路径`))
+check(`diff shows new.txt`, has_line(ln_d, `new.txt`))
+check(`diff shows ↑上传`, has_line(ln_d, `↑上传`))
+check(`diff shows !冲突`, has_line(ln_d, `!冲突`))
+check(`diff cursor ▸`, has_line(ln_d, `▸`))
+
+// ==================== 11. 行输入：选目录 ====================
+print(`== 11. line input: select dir ==`)
+va.va_set(`view`, `browse`)
+va.on_key(`s`)
+check(`s → view input`, stv(`view`) == `input`)
+check(`s pending dir`, stv(`pending_action`) == `dir`)
+var list ln_in = va.render()
+check(`input len == rows`, list_size(ln_in) == tui.tui_content_rows())
+check(`input cursor ▉`, has_line(ln_in, `▉`))
+va.va_set(`inputbuf`, ``)
+va.va_set(`inputpos`, 0)
+va.on_key(`/`)
+va.on_key(`t`)
+va.on_key(`m`)
+va.on_key(`p`)
+check(`typing builds /tmp`, stv(`inputbuf`) == `/tmp`)
+va.on_key(`backspace`)
+check(`backspace → /tm`, stv(`inputbuf`) == `/tm`)
+va.on_key(`home`)
+check(`home pos 0`, va.va_get(`inputpos`, -1) == 0)
+va.on_key(`end`)
+check(`end pos 3`, va.va_get(`inputpos`, -1) == 3)
+va.on_key(`esc`)
+check(`esc → browse`, stv(`view`) == `browse`)
+check(`esc msg 已取消输入`, stv(`msg`) == `已取消输入`)
+va.on_key(`s`)
+va.va_set(`inputbuf`, `/tmp/aa /tmp/bb`)
+va.on_key(`enter`)
+check(`submit → browse`, stv(`view`) == `browse`)
+check(`local_dir /tmp/aa`, stv(`local_dir`) == `/tmp/aa`)
+check(`remote_dir /tmp/bb`, stv(`remote_dir`) == `/tmp/bb`)
+check(`msg 目录已设置`, str_contains(stv(`msg`), `目录已设置`) == 1)
+va.on_key(`s`)
+va.va_set(`inputbuf`, `/tmp/cc`)
+va.on_key(`enter`)
+check(`single dir → remote=local`, stv(`remote_dir`) == `/tmp/cc`)
+
+// ==================== 12. d 生成差异（mock SYNC_MANIFEST）====================
+print(`== 12. do_diff via mock manifest ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var list mf = list_new()
+var list me1 = list_new()
+list_push(me1, p.proto_field_str(p.TAG_NAME, `r.txt`))
+list_push(me1, p.proto_field_u64(p.TAG_SIZE, 55))
+list_push(me1, p.proto_field_u8(p.TAG_IS_DIR, 0))
+list_push(mf, p.proto_field_list(p.TAG_ENTRY, me1))
+inject_frame(p.MSG_SYNC_MANIFEST, 1, mf)
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `sync`)
+va.va_set(`local_dir`, `/no/such/dir/xyz`)
+va.va_set(`remote_dir`, `/remote`)
+va.va_set(`sync_mode`, 0)
+va.on_key(`d`)
+check(`d → diff_ready 1`, va.va_get(`diff_ready`, 0) == 1)
+check(`d msg 下载 1`, str_contains(stv(`msg`), `下载 1`) == 1)
+var list ln_dd = va.render()
+check(`do_diff render r.txt`, has_line(ln_dd, `r.txt`))
+check(`do_diff render ↓下载`, has_line(ln_dd, `↓下载`))
+
+// ==================== 13. ⏎ 应用：确认框 ====================
+print(`== 13. apply confirm ==`)
+va.va_set(`panel`, `sync`)
+var list dl_del = list_new()
+list_push(dl_del, mk_diff(`gone.txt`, `delete_remote`, -1, 10, 0))
+va.va_set(`diff_list`, dl_del)
+va.va_set(`diff_ready`, 1)
+va.va_set(`view`, `browse`)
+va.on_key(`enter`)
+check(`enter w/ delete → confirm`, stv(`view`) == `confirm`)
+check(`confirm_text 删除`, str_contains(stv(`confirm_text`), `删除`) == 1)
+var list ln_cf = va.render()
+check(`confirm len == rows`, list_size(ln_cf) == tui.tui_content_rows())
+check(`confirm shows [y]`, has_line(ln_cf, `[y] 确认`))
+va.on_key(`n`)
+check(`n → browse`, stv(`view`) == `browse`)
+check(`n msg 已取消`, stv(`msg`) == `已取消`)
+// 未预览时 enter → 提示先预览
+va.va_set(`diff_ready`, 0)
+va.on_key(`enter`)
+check(`enter no-preview msg`, str_contains(stv(`msg`), `先按 d`) == 1)
+// y 应用（mock SYNC_APPLY ok）
+go_ready()
+ac.agent_mock_take_sent()
+var list saf = list_new()
+list_push(saf, p.proto_field_u8(p.TAG_OK, 1))
+inject_frame(p.MSG_SYNC_APPLY, 1, saf)
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `sync`)
+var list dl_del2 = list_new()
+list_push(dl_del2, mk_diff(`gone.txt`, `delete_remote`, -1, 10, 0))
+va.va_set(`diff_list`, dl_del2)
+va.va_set(`diff_ready`, 1)
+va.on_key(`enter`)
+va.on_key(`y`)
+check(`y → browse`, stv(`view`) == `browse`)
+check(`apply msg 同步完成`, str_contains(stv(`msg`), `同步完成`) == 1)
+check(`apply msg 应用 1`, str_contains(stv(`msg`), `应用 1`) == 1)
+
+// ==================== 14. 任务面板 + n 新建 ====================
+print(`== 14. task panel + new task ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var int t1 = tasks.tasks_register(`remote`, `make build`)
+tasks.tasks_set_pid(t1, 111)
+tasks.tasks_set_state(t1, `active`)
+var int t2 = tasks.tasks_register(`remote`, `make test`)
+tasks.tasks_set_pid(t2, 222)
+tasks.tasks_set_state(t2, `done`)
+var int t3 = tasks.tasks_register(`download`, `local dl`)
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `task`)
+va.va_set(`cursor`, 0)
+var list ln_tk = va.render()
+check(`task len == rows`, list_size(ln_tk) == tui.tui_content_rows())
+check(`task header 1 活动 / 1 完成`, has_line(ln_tk, `1 活动 / 1 完成`))
+check(`task shows make build`, has_line(ln_tk, `make build`))
+check(`task shows pid 111`, has_line(ln_tk, `111`))
+check(`task filters local dl`, has_line(ln_tk, `local dl`) == 0)
+check(`task cursor ▸`, has_line(ln_tk, `▸`))
+var list tsf = list_new()
+list_push(tsf, p.proto_field_u32(p.TAG_PID, 4321))
+inject_frame(p.MSG_TASK_START, 1, tsf)
+va.on_key(`n`)
+check(`n → input`, stv(`view`) == `input`)
+check(`n pending task`, stv(`pending_action`) == `task`)
+va.va_set(`inputbuf`, `make install`)
+va.on_key(`enter`)
+check(`new task → browse`, stv(`view`) == `browse`)
+check(`new task msg 已启动`, str_contains(stv(`msg`), `已启动`) == 1)
+var list ln_tk2 = va.render()
+check(`new task in panel`, has_line(ln_tk2, `make install`))
+
+// ==================== 15. k 终止 → stop_flag ====================
+print(`== 15. task stop ==`)
+go_ready()
+tasks.tasks_init()
+var int s1 = tasks.tasks_register(`remote`, `longrun`)
+tasks.tasks_set_pid(s1, 555)
+tasks.tasks_set_state(s1, `active`)
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `task`)
+va.va_set(`cursor`, 0)
+va.on_key(`k`)
+check(`k → confirm`, stv(`view`) == `confirm`)
+check(`k confirm_text 终止远端任务`, str_contains(stv(`confirm_text`), `终止远端任务`) == 1)
+va.on_key(`y`)
+check(`y → browse`, stv(`view`) == `browse`)
+check(`y msg 已请求终止`, str_contains(stv(`msg`), `已请求终止`) == 1)
+var any s1t = tasks.tasks_get(s1)
+check(`stop_flag set`, to_int(dict_get(s1t, `stop_flag`)) == 1)
+tasks.tasks_set_state(s1, `done`)
+va.on_key(`k`)
+check(`k done → no confirm`, stv(`view`) == `browse`)
+check(`k done msg 已结束`, str_contains(stv(`msg`), `已结束`) == 1)
+
+// ==================== 16. RPC 面板 ====================
+print(`== 16. rpc panel ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+va.va_ensure()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `rpc`)
+va.va_set(`rpc_log`, list_new())
+var list rpcrf = list_new()
+list_push(rpcrf, p.proto_field_u32(p.TAG_CODE, 0))
+list_push(rpcrf, p.proto_field_str(p.TAG_STDOUT, base64_encode(`disk ok`)))
+inject_frame(p.MSG_RPC, 1, rpcrf)
+va.on_key(`i`)
+check(`i → input`, stv(`view`) == `input`)
+check(`i prefill sys_info`, stv(`inputbuf`) == `sys_info`)
+va.va_set(`inputbuf`, `disk /`)
+va.on_key(`enter`)
+check(`rpc → browse`, stv(`view`) == `browse`)
+check(`rpc msg 完成`, str_contains(stv(`msg`), `RPC 完成`) == 1)
+var list ln_rpc = va.render()
+check(`rpc len == rows`, list_size(ln_rpc) == tui.tui_content_rows())
+check(`rpc log echo > disk /`, has_line(ln_rpc, `> disk /`))
+check(`rpc log [code 0]`, has_line(ln_rpc, `[code 0]`))
+check(`rpc log stdout disk ok`, has_line(ln_rpc, `disk ok`))
+// 未知命令（不触发请求）
+va.on_key(`i`)
+va.va_set(`inputbuf`, `badcmd x`)
+va.on_key(`enter`)
+check(`unknown rpc msg`, str_contains(stv(`msg`), `未知 RPC`) == 1)
+// PING（新会话 → msg_id 复位 1）
+go_ready()
+ac.agent_mock_take_sent()
+va.va_set(`view`, `browse`)
+va.va_set(`panel`, `rpc`)
+var int nonce = bit_and(ac.AGENT_MOCK_NOW_MS, 0x7FFFFFFF)
+var list pongf = list_new()
+list_push(pongf, p.proto_field_u32(p.TAG_NONCE, nonce))
+inject_frame(p.MSG_PONG, 1, pongf)
+va.on_key(`p`)
+check(`ping msg 往返`, str_contains(stv(`msg`), `PING 往返`) == 1)
+var list ln_pg = va.render()
+check(`ping in rpc log`, has_line(ln_pg, `PING 往返`))
+
+// ==================== 17. 三态 render 长度 ====================
+print(`== 17. three-state render length ==`)
+go_ready()
+va.va_ensure()
+va.va_set(`panel`, `sync`)
+va.va_set(`diff_ready`, 0)
+va.va_set(`view`, `browse`)
+check(`browse len == rows`, list_size(va.render()) == tui.tui_content_rows())
+va.on_key(`s`)
+check(`input len == rows`, list_size(va.render()) == tui.tui_content_rows())
+va.on_key(`esc`)
+var list dl_c = list_new()
+list_push(dl_c, mk_diff(`x`, `delete_remote`, -1, 1, 0))
+va.va_set(`diff_list`, dl_c)
+va.va_set(`diff_ready`, 1)
+va.on_key(`enter`)
+check(`confirm state`, stv(`view`) == `confirm`)
+check(`confirm len == rows`, list_size(va.render()) == tui.tui_content_rows())
+ac.agent_mock_enable()
+va.va_set(`view`, `browse`)
+check(`absent len == rows`, list_size(va.render()) == tui.tui_content_rows())
+
+// ==================== 清理 ====================
+ac.agent_mock_disable()
+if (file_exists(ac.agent_sync_state_file(`default`)) == 1) {
+    file_delete(ac.agent_sync_state_file(`default`))
+}
+if (dir_exists(`.__va_sync_tmp`) == 1) {
+    dir_delete(`.__va_sync_tmp`)
+}
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

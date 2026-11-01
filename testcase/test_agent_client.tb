@@ -1,0 +1,737 @@
+// test_agent_client.tb — agent_client 会话状态机 + agent_poll（§1）单元测试（M6）
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; vm.exe testcase\test_agent_client.tb
+//
+// 全部经 AGENT_MOCK seam 驱动（旁路 channel/sftp/transport）：注入 agent→client 信封收包、
+//   捕获 client 发包、推进 mock 时钟，覆盖 ABSENT→DEPLOYING→STARTING→READY 迁移、HELLO 交换、
+//   请求/响应 msg_id 关联、NTF 路由、心跳失败→ABSENT、agent_request 无响应→nf。
+
+use agent_client as ac
+use agent_proto as p
+use tasks
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function eqstr(name, got, want) :
+{
+    check(name + `  got=` + to_string(got) + ` want=` + to_string(want), to_string(got) == to_string(want))
+}
+
+function eqint(name, got, want) :
+{
+    check(name + `  got=` + to_string(got) + ` want=` + to_string(want), to_int(got) == to_int(want))
+}
+
+// 信封行列表 → 单一喂入串（逐行已含 \n）。
+function join_lines(lines) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        s = s + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    return s
+}
+
+// ==================== 测试辅助 ====================
+
+// 独立帧号（避免多帧注入时分桶冲突）。
+var int __FID = 500
+
+function next_fid() :
+{
+    __FID = __FID + 1
+    return __FID
+}
+
+// 注入一个 agent→client 帧（构造 TLV → 信封 → agent_mock_inject）。
+function inject_frame(mt, mid, fields) :
+{
+    var stream fr = p.proto_build_frame(mt, mid, fields)
+    var list env = p.proto_encode_envelope(next_fid(), fr)
+    ac.agent_mock_inject(join_lines(env))
+    return 0
+}
+
+// 无状态解码 take_sent 捕获的信封流（不触碰 proto_feed 的共享重组态）：
+//   手动按 \n 切行 → 按 fid 分桶拼接 b64 → base64_decode → proto_parse_frame → list[帧 dict]。
+function decode_sent_all(sent_stream) :
+{
+    var list out = list_new()
+    var string txt = stream_to_str(sent_stream)
+    var list lines = str_split(txt, `\n`)
+    var list fids = list_new()
+    var dict buckets = dict_new()
+    var int i = 0
+    while (i < list_size(lines)) {
+        var string ln = to_string(list_get(lines, i))
+        if (str_byte_len(ln) >= 1) {
+            var list tk = str_split(ln, ` `)
+            if (list_size(tk) >= 5) {
+                if (to_string(list_get(tk, 0)) == `F`) {
+                    var string fid = to_string(list_get(tk, 1))
+                    var string part = to_string(list_get(tk, 2))
+                    var int total = str_to_int(to_string(list_get(tk, 3)))
+                    var string chunk = to_string(list_get(tk, 4))
+                    if (dict_has(buckets, fid) == false) {
+                        var dict nb = dict_new()
+                        dict_set(nb, `total`, total)
+                        dict_set(nb, `parts`, dict_new())
+                        dict_set(buckets, fid, nb)
+                        list_push(fids, fid)
+                    }
+                    var dict bk = dict_get(buckets, fid)
+                    var dict pts = dict_get(bk, `parts`)
+                    dict_set(pts, part, chunk)
+                }
+            }
+        }
+        i = i + 1
+    }
+    var int k = 0
+    while (k < list_size(fids)) {
+        var dict bk2 = dict_get(buckets, to_string(list_get(fids, k)))
+        var int tot = dict_get(bk2, `total`)
+        var dict pts2 = dict_get(bk2, `parts`)
+        var string full = ``
+        var int j = 0
+        while (j < tot) {
+            full = full + to_string(dict_get(pts2, to_string(j)))
+            j = j + 1
+        }
+        var any fr = p.proto_parse_frame(str_to_stream(base64_decode(full)))
+        if (type_of(fr) != `notfound`) {
+            list_push(out, fr)
+        }
+        k = k + 1
+    }
+    return out
+}
+
+// 构造并注入 agent 侧 HELLO（proto_ver=1, agent_ver=9.9.9-test, caps=[base64,sha256]）。
+function inject_agent_hello() :
+{
+    var list caps = list_new()
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `base64`))
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
+    var list hf = list_new()
+    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
+    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
+    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
+    inject_frame(p.MSG_HELLO, 0, hf)
+    return 0
+}
+
+// 驱动会话至 READY：enable → connect → deploy_done → poll(starting) → 注入 HELLO → poll(ready)。
+function go_ready() :
+{
+    ac.agent_mock_enable()
+    ac.agent_connect()
+    ac.agent_mock_deploy_done()
+    ac.agent_poll()
+    inject_agent_hello()
+    ac.agent_poll()
+    return 0
+}
+
+// ==================== §1.1 初始 ABSENT ====================
+
+print(`== §1.1 初始 ABSENT ==`)
+ac.agent_mock_enable()
+var dict st = ac.agent_state()
+eqstr(`init state absent`, dict_get(st, `state`), `absent`)
+eqint(`init ready 0`, dict_get(st, `ready`), 0)
+eqint(`init chan_id -1`, dict_get(st, `chan_id`), -1)
+eqint(`is_ready 0`, ac.agent_is_ready(), 0)
+
+// ==================== §1.2 ABSENT → DEPLOYING ====================
+
+print(`== §1.2 ABSENT → DEPLOYING ==`)
+ac.agent_connect()
+st = ac.agent_state()
+eqstr(`state deploying`, dict_get(st, `state`), `deploying`)
+eqint(`no exec yet`, list_size(ac.agent_mock_exec_cmds()), 0)
+
+// ==================== §1.3 DEPLOYING → STARTING ====================
+
+print(`== §1.3 DEPLOYING → STARTING（chan open + exec）==`)
+ac.agent_mock_deploy_done()
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`state starting`, dict_get(st, `state`), `starting`)
+eqint(`chan_id mock`, dict_get(st, `chan_id`), 990001)
+var list cmds = ac.agent_mock_exec_cmds()
+eqint(`one exec cmd`, list_size(cmds), 1)
+eqstr(`exec cmd`, list_get(cmds, 0), `sh ~/.myssh-agent/agent.sh`)
+
+// ==================== §1.4 STARTING → READY（HELLO 交换）====================
+
+print(`== §1.4 STARTING → READY（HELLO 交换）==`)
+inject_agent_hello()
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`state ready`, dict_get(st, `state`), `ready`)
+eqint(`is_ready 1`, ac.agent_is_ready(), 1)
+eqint(`ready flag 1`, dict_get(st, `ready`), 1)
+eqstr(`agent_ver`, dict_get(st, `agent_ver`), `9.9.9-test`)
+eqint(`proto_ver`, dict_get(st, `proto_ver`), 1)
+eqint(`caps_count 2`, dict_get(st, `caps_count`), 2)
+// client 回发 HELLO（msg_id=0，携带 proto_ver + agent_ver）
+var list sent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`client sent 1 frame`, list_size(sent), 1)
+var dict cfr = list_get(sent, 0)
+eqint(`client HELLO type`, dict_get(cfr, `type`), p.MSG_HELLO)
+eqint(`client HELLO msg_id 0`, dict_get(cfr, `msg_id`), 0)
+var any cpv = p.proto_get_field(dict_get(cfr, `fields`), p.TAG_PROTO_VER)
+check(`client HELLO has proto_ver`, type_of(cpv) != `notfound`)
+eqint(`client HELLO proto_ver val`, p.proto_val_u8(cpv), p.PROTO_VERSION)
+
+// ==================== §1.5 chan open 失败 → ABSENT ====================
+
+print(`== §1.5 chan open 失败 → ABSENT ==`)
+ac.agent_mock_enable()
+ac.agent_connect()
+ac.agent_mock_deploy_done()
+ac.agent_mock_open_fail(1)
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`open fail → absent`, dict_get(st, `state`), `absent`)
+eqstr(`open fail error`, dict_get(st, `error`), `无法打开 agent channel`)
+
+// ==================== §1.6 STARTING HELLO 超时 → ABSENT ====================
+
+print(`== §1.6 STARTING HELLO 超时 → ABSENT ==`)
+ac.agent_mock_enable()
+ac.agent_connect()
+ac.agent_mock_deploy_done()
+ac.agent_poll()
+eqstr(`in starting`, dict_get(ac.agent_state(), `state`), `starting`)
+ac.agent_mock_advance_ms(11000)
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`hello timeout → absent`, dict_get(st, `state`), `absent`)
+eqstr(`hello timeout error`, dict_get(st, `error`), `agent 启动超时`)
+
+// ==================== §1.7 请求/响应 msg_id 关联 ====================
+
+print(`== §1.7 请求/响应 msg_id 关联 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+// 预注入两个响应：msg_id=99（无匹配 → 忽略）、msg_id=1（匹配首个请求）
+var list r99 = list_new()
+list_push(r99, p.proto_field_u32(p.TAG_SIZE, 999))
+inject_frame(p.MSG_STAT, 99, r99)
+var list r1 = list_new()
+list_push(r1, p.proto_field_u32(p.TAG_SIZE, 42))
+inject_frame(p.MSG_STAT, 1, r1)
+// 发首个请求（msg_seq 从 1 起 → mid=1）
+var list reqf = list_new()
+list_push(reqf, p.proto_field_str(p.TAG_PATH, `/tmp/x`))
+var any resp = ac.agent_request(p.MSG_STAT, reqf, 10000)
+check(`response resolved (not nf)`, type_of(resp) != `notfound`)
+if (type_of(resp) != `notfound`) {
+    eqint(`resp type STAT`, dict_get(resp, `type`), p.MSG_STAT)
+    eqint(`resp msg_id 1（关联正确，非 99）`, dict_get(resp, `msg_id`), 1)
+    var any szv = p.proto_get_field(dict_get(resp, `fields`), p.TAG_SIZE)
+    eqint(`resp SIZE 42`, p.proto_val_u32(szv), 42)
+}
+// 校验发出的请求帧：STAT，msg_id=1，携带 PATH
+var list rsent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`request sent 1 frame`, list_size(rsent), 1)
+var dict qfr = list_get(rsent, 0)
+eqint(`request type STAT`, dict_get(qfr, `type`), p.MSG_STAT)
+eqint(`request msg_id 1`, dict_get(qfr, `msg_id`), 1)
+var any pv = p.proto_get_field(dict_get(qfr, `fields`), p.TAG_PATH)
+eqstr(`request PATH`, p.proto_val_str(pv), `/tmp/x`)
+
+// ==================== §1.8 请求无响应 → nf ====================
+
+print(`== §1.8 请求无响应 → nf ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var any noresp = ac.agent_request(p.MSG_STAT, list_new(), 10000)
+check(`no response → nf`, type_of(noresp) == `notfound`)
+// 未就绪（absent）→ 立即 nf
+ac.agent_mock_enable()
+var any notready = ac.agent_request(p.MSG_PING, list_new(), 5000)
+check(`request when absent → nf`, type_of(notready) == `notfound`)
+
+// ==================== §1.9 NTF 路由（msg_id==0）====================
+
+print(`== §1.9 NTF 路由 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list nf = list_new()
+list_push(nf, p.proto_field_u32(p.TAG_PID, 1234))
+list_push(nf, p.proto_field_u8(p.TAG_STATE, 1))
+inject_frame(p.MSG_NTF, 0, nf)
+ac.agent_poll()
+var list got = ac.agent_take_ntf()
+eqint(`one NTF`, list_size(got), 1)
+var dict nfr = list_get(got, 0)
+eqint(`NTF type`, dict_get(nfr, `type`), p.MSG_NTF)
+eqint(`NTF msg_id 0`, dict_get(nfr, `msg_id`), 0)
+var any pidv = p.proto_get_field(dict_get(nfr, `fields`), p.TAG_PID)
+eqint(`NTF PID 1234`, p.proto_val_u32(pidv), 1234)
+eqint(`NTF drained`, list_size(ac.agent_take_ntf()), 0)
+
+// ==================== §1.10 心跳发送 NOOP ====================
+
+print(`== §1.10 心跳发送 NOOP ==`)
+go_ready()
+ac.agent_mock_take_sent()
+ac.agent_set_heartbeat(1)
+ac.agent_mock_advance_ms(1500)
+ac.agent_poll()
+var list hbsent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`one heartbeat frame`, list_size(hbsent), 1)
+eqint(`heartbeat NOOP`, dict_get(list_get(hbsent, 0), `type`), p.MSG_NOOP)
+
+// ==================== §1.11 心跳连续失败 → ABSENT ====================
+
+print(`== §1.11 心跳连续失败 → ABSENT ==`)
+go_ready()
+ac.agent_mock_take_sent()
+ac.agent_set_heartbeat(1)
+ac.agent_mock_send_fail(1)
+ac.agent_mock_advance_ms(1500)
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`hb miss 1 still ready`, dict_get(st, `state`), `ready`)
+eqint(`hb_miss 1`, dict_get(st, `hb_miss`), 1)
+ac.agent_mock_advance_ms(1500)
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`hb miss 2 → absent`, dict_get(st, `state`), `absent`)
+eqint(`hb_miss 2`, dict_get(st, `hb_miss`), 2)
+
+// ==================== §1.12 channel 死亡 → ABSENT ====================
+
+print(`== §1.12 channel 死亡 → ABSENT ==`)
+go_ready()
+ac.agent_mock_inject_dead()
+ac.agent_poll()
+st = ac.agent_state()
+eqstr(`dead → absent`, dict_get(st, `state`), `absent`)
+eqstr(`dead error`, dict_get(st, `error`), `agent channel 关闭`)
+
+// ==================== §1.13 agent_on_disconnect → ABSENT ====================
+
+print(`== §1.13 agent_on_disconnect → ABSENT ==`)
+go_ready()
+ac.agent_on_disconnect()
+st = ac.agent_state()
+eqstr(`disconnect → absent`, dict_get(st, `state`), `absent`)
+eqstr(`disconnect error`, dict_get(st, `error`), `连接断开`)
+
+// ==================== §1.14 agent_shutdown → reset ====================
+
+print(`== §1.14 agent_shutdown → reset ==`)
+go_ready()
+ac.agent_shutdown()
+st = ac.agent_state()
+eqstr(`shutdown → absent`, dict_get(st, `state`), `absent`)
+eqint(`shutdown chan_id -1`, dict_get(st, `chan_id`), -1)
+eqint(`shutdown ready 0`, dict_get(st, `ready`), 0)
+
+// ==================== §2 高层 op（tasks/RPC/sync）====================
+
+// 合成清单条目（diff 纯函数测试用）。
+function ment(name, size, isdir, hash) :
+{
+    var dict e = dict_new()
+    dict_set(e, `name`, name)
+    dict_set(e, `size`, size)
+    dict_set(e, `is_dir`, isdir)
+    if (str_byte_len(hash) > 0) {
+        dict_set(e, `hash`, hash)
+    }
+    return e
+}
+
+// 从 diff 结果取指定 path 的 action。
+function diff_action(dlist, path) :
+{
+    var int i = 0
+    while (i < list_size(dlist)) {
+        var any d = list_get(dlist, i)
+        if (to_string(dict_get(d, `path`)) == path) {
+            return to_string(dict_get(d, `action`))
+        }
+        i = i + 1
+    }
+    return `<missing>`
+}
+
+print(`== §2.1 TASK_START 编码 + 响应解码 + tasks 回写 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var list tsf = list_new()
+list_push(tsf, p.proto_field_u32(p.TAG_PID, 4321))
+inject_frame(p.MSG_TASK_START, 1, tsf)
+var list targs = list_new()
+list_push(targs, `2`)
+var int tid = ac.agent_task_start(`sleep`, targs)
+check(`task_start tid > 0`, tid > 0)
+var any tsk = tasks.tasks_get(tid)
+check(`task registered`, type_of(tsk) != `notfound`)
+if (type_of(tsk) != `notfound`) {
+    eqstr(`task type remote`, dict_get(tsk, `type`), `remote`)
+    eqstr(`task title`, dict_get(tsk, `title`), `sleep`)
+    eqint(`task pid 4321`, to_int(dict_get(tsk, `pid`)), 4321)
+    eqstr(`task state active`, dict_get(tsk, `state`), `active`)
+}
+var list tsent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`TASK_START sent 1`, list_size(tsent), 1)
+var dict tf = list_get(tsent, 0)
+eqint(`TASK_START type`, dict_get(tf, `type`), p.MSG_TASK_START)
+var any cmdf = p.proto_get_field(dict_get(tf, `fields`), p.TAG_CMD)
+eqstr(`TASK_START cmd`, p.proto_val_str(cmdf), `sleep`)
+var any argsf = p.proto_get_field(dict_get(tf, `fields`), p.TAG_ARGS)
+check(`TASK_START has args`, type_of(argsf) != `notfound`)
+var list argsub = p.proto_decode_fields(argsf)
+var any arg0 = p.proto_get_field(argsub, p.TAG_ARGV)
+eqstr(`TASK_START arg0`, p.proto_val_str(arg0), `2`)
+
+print(`== §2.1b TASK_START 未就绪 → -1 + error ==`)
+ac.agent_mock_enable()
+tasks.tasks_init()
+var int nrt = ac.agent_task_start(`y`, list_new())
+eqint(`not-ready → -1`, nrt, -1)
+var any ntsk = tasks.tasks_get(1)
+check(`not-ready task registered`, type_of(ntsk) != `notfound`)
+if (type_of(ntsk) != `notfound`) {
+    eqstr(`not-ready task error`, dict_get(ntsk, `state`), `error`)
+}
+
+print(`== §2.2 TASK_START 无响应 → -1 + error ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var int tid2 = ac.agent_task_start(`z`, list_new())
+eqint(`no-resp → -1`, tid2, -1)
+var any tsk2 = tasks.tasks_get(1)
+if (type_of(tsk2) != `notfound`) {
+    eqstr(`no-resp task error`, dict_get(tsk2, `state`), `error`)
+}
+
+print(`== §2.3 TASK_LOG 解码 + 环形日志回写 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var int ltid = tasks.tasks_register(`remote`, `logtask`)
+tasks.tasks_set_pid(ltid, 777)
+var string logtxt = `line1\nline2\n`
+var list logf = list_new()
+list_push(logf, p.proto_field_u32(p.TAG_PID, 777))
+list_push(logf, p.proto_field_str(p.TAG_LINES, base64_encode(logtxt)))
+inject_frame(p.MSG_TASK_LOG, 1, logf)
+var int newoff = ac.agent_task_log(777, 0)
+eqint(`TASK_LOG new offset`, newoff, str_byte_len(logtxt))
+var list tail = tasks.tasks_log_tail(ltid, 10)
+eqint(`log tail count 2`, list_size(tail), 2)
+if (list_size(tail) == 2) {
+    eqstr(`log line0`, list_get(tail, 0), `line1`)
+    eqstr(`log line1`, list_get(tail, 1), `line2`)
+}
+var list lsent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`TASK_LOG sent 1`, list_size(lsent), 1)
+var dict lfr = list_get(lsent, 0)
+eqint(`TASK_LOG type`, dict_get(lfr, `type`), p.MSG_TASK_LOG)
+var any spid = p.proto_get_field(dict_get(lfr, `fields`), p.TAG_PID)
+eqint(`TASK_LOG sent pid`, p.proto_val_u32(spid), 777)
+var any ssince = p.proto_get_field(dict_get(lfr, `fields`), p.TAG_SINCE)
+eqint(`TASK_LOG sent since`, p.proto_val_u64(ssince), 0)
+
+print(`== §2.4 TASK_STOP 编码 + ok ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list stopf = list_new()
+list_push(stopf, p.proto_field_u8(p.TAG_OK, 1))
+inject_frame(p.MSG_TASK_STOP, 1, stopf)
+var int sok1 = ac.agent_task_stop(4321, 1)
+eqint(`TASK_STOP ok 1`, sok1, 1)
+var list stopsent = decode_sent_all(ac.agent_mock_take_sent())
+var dict stopfr = list_get(stopsent, 0)
+eqint(`TASK_STOP type`, dict_get(stopfr, `type`), p.MSG_TASK_STOP)
+var any stoppid = p.proto_get_field(dict_get(stopfr, `fields`), p.TAG_PID)
+eqint(`TASK_STOP pid`, p.proto_val_u32(stoppid), 4321)
+var any stopg = p.proto_get_field(dict_get(stopfr, `fields`), p.TAG_GRACEFUL)
+eqint(`TASK_STOP graceful`, p.proto_val_u8(stopg), 1)
+
+print(`== §2.5 TASK_LIST 解码 + 认领重建 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+var list tlents = list_new()
+var list tle1 = list_new()
+list_push(tle1, p.proto_field_u32(p.TAG_PID, 11))
+list_push(tle1, p.proto_field_str(p.TAG_CMD, `a`))
+list_push(tle1, p.proto_field_u8(p.TAG_STATE, 1))
+list_push(tlents, p.proto_field_list(p.TAG_ENTRY, tle1))
+var list tle2 = list_new()
+list_push(tle2, p.proto_field_u32(p.TAG_PID, 22))
+list_push(tle2, p.proto_field_str(p.TAG_CMD, `b`))
+list_push(tle2, p.proto_field_u8(p.TAG_STATE, 0))
+list_push(tlents, p.proto_field_list(p.TAG_ENTRY, tle2))
+inject_frame(p.MSG_TASK_LIST, 1, tlents)
+var list tl = ac.agent_task_list()
+eqint(`TASK_LIST count 2`, list_size(tl), 2)
+if (list_size(tl) == 2) {
+    eqint(`tl0 pid`, to_int(dict_get(list_get(tl, 0), `pid`)), 11)
+    eqstr(`tl0 cmd`, dict_get(list_get(tl, 0), `cmd`), `a`)
+    eqint(`tl1 pid`, to_int(dict_get(list_get(tl, 1), `pid`)), 22)
+}
+check(`reclaim pid 11`, type_of(ac.agent_find_task_by_pid(11)) != `notfound`)
+check(`reclaim pid 22`, type_of(ac.agent_find_task_by_pid(22)) != `notfound`)
+
+print(`== §2.6 RPC 编码 + 响应解码 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list rpcrf = list_new()
+list_push(rpcrf, p.proto_field_u32(p.TAG_CODE, 0))
+list_push(rpcrf, p.proto_field_str(p.TAG_STDOUT, base64_encode(`disk ok`)))
+inject_frame(p.MSG_RPC, 1, rpcrf)
+var list rargv = list_new()
+list_push(rargv, `/`)
+var any r = ac.agent_rpc(ac.RPC_DISK_USAGE, rargv)
+check(`rpc not nf`, type_of(r) != `notfound`)
+if (type_of(r) != `notfound`) {
+    eqint(`rpc code 0`, to_int(dict_get(r, `code`)), 0)
+    eqstr(`rpc stdout`, dict_get(r, `stdout`), `disk ok`)
+}
+var list rsent = decode_sent_all(ac.agent_mock_take_sent())
+var dict rfr = list_get(rsent, 0)
+eqint(`RPC type`, dict_get(rfr, `type`), p.MSG_RPC)
+var any rcid = p.proto_get_field(dict_get(rfr, `fields`), p.TAG_CMD_ID)
+eqint(`RPC cmd_id 2`, p.proto_val_u8(rcid), 2)
+var any rargvf = p.proto_get_field(dict_get(rfr, `fields`), p.TAG_ARGV)
+var list rargvsub = p.proto_decode_fields(rargvf)
+var any ra0 = p.proto_get_field(rargvsub, p.TAG_ARGV)
+eqstr(`RPC argv0`, p.proto_val_str(ra0), `/`)
+
+print(`== §2.7 PING/PONG nonce 回显 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var int nonce = bit_and(ac.AGENT_MOCK_NOW_MS, 0x7FFFFFFF)
+var list pongf = list_new()
+list_push(pongf, p.proto_field_u32(p.TAG_NONCE, nonce))
+inject_frame(p.MSG_PONG, 1, pongf)
+var int ms = ac.agent_ping()
+check(`ping latency >= 0`, ms >= 0)
+var list psent = decode_sent_all(ac.agent_mock_take_sent())
+var dict pfr = list_get(psent, 0)
+eqint(`PING type`, dict_get(pfr, `type`), p.MSG_PING)
+var any pnonce = p.proto_get_field(dict_get(pfr, `fields`), p.TAG_NONCE)
+eqint(`PING nonce`, p.proto_val_u32(pnonce), nonce)
+
+print(`== §2.8 PING nonce 不匹配 → -1 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list pongf2 = list_new()
+list_push(pongf2, p.proto_field_u32(p.TAG_NONCE, 999))
+inject_frame(p.MSG_PONG, 1, pongf2)
+eqint(`ping mismatch → -1`, ac.agent_ping(), -1)
+
+print(`== §2.9 HASH 响应（hash 模式）==`)
+go_ready()
+ac.agent_mock_take_sent()
+var string fakehash = sha256(`test`)
+var list hf = list_new()
+list_push(hf, p.proto_field_str(p.TAG_HASH, fakehash))
+inject_frame(p.MSG_HASH, 1, hf)
+var any h = ac.agent_hash(`/tmp/f`)
+check(`hash not nf`, type_of(h) != `notfound`)
+if (type_of(h) != `notfound`) {
+    eqstr(`hash mode`, dict_get(h, `mode`), `hash`)
+    eqstr(`hash value`, dict_get(h, `hash`), fakehash)
+}
+var list hsent = decode_sent_all(ac.agent_mock_take_sent())
+var dict hfr = list_get(hsent, 0)
+eqint(`HASH type`, dict_get(hfr, `type`), p.MSG_HASH)
+var any hpath = p.proto_get_field(dict_get(hfr, `fields`), p.TAG_PATH)
+eqstr(`HASH path`, p.proto_val_str(hpath), `/tmp/f`)
+
+print(`== §2.10 HASH 降级（size_mtime 模式）==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list hf2 = list_new()
+list_push(hf2, p.proto_field_u64(p.TAG_SIZE, 100))
+list_push(hf2, p.proto_field_u64(p.TAG_MTIME, 200))
+inject_frame(p.MSG_HASH, 1, hf2)
+var any h2 = ac.agent_hash(`/tmp/g`)
+check(`hash2 not nf`, type_of(h2) != `notfound`)
+if (type_of(h2) != `notfound`) {
+    eqstr(`hash2 mode`, dict_get(h2, `mode`), `size_mtime`)
+    eqint(`hash2 size`, to_int(dict_get(h2, `size`)), 100)
+    eqint(`hash2 mtime`, to_int(dict_get(h2, `mtime`)), 200)
+}
+
+print(`== §2.11 SYNC_MANIFEST 解码 ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list mf = list_new()
+var list me1 = list_new()
+list_push(me1, p.proto_field_str(p.TAG_NAME, `a.txt`))
+list_push(me1, p.proto_field_u64(p.TAG_SIZE, 10))
+list_push(me1, p.proto_field_u8(p.TAG_IS_DIR, 0))
+list_push(mf, p.proto_field_list(p.TAG_ENTRY, me1))
+var list me2 = list_new()
+list_push(me2, p.proto_field_str(p.TAG_NAME, `sub`))
+list_push(me2, p.proto_field_u8(p.TAG_IS_DIR, 1))
+list_push(mf, p.proto_field_list(p.TAG_ENTRY, me2))
+inject_frame(p.MSG_SYNC_MANIFEST, 1, mf)
+var any man = ac.agent_sync_manifest(`/remote`, 3)
+check(`manifest not nf`, type_of(man) != `notfound`)
+if (type_of(man) != `notfound`) {
+    eqint(`manifest count 2`, list_size(man), 2)
+    eqstr(`man0 name`, dict_get(list_get(man, 0), `name`), `a.txt`)
+    eqint(`man0 size`, to_int(dict_get(list_get(man, 0), `size`)), 10)
+    eqint(`man1 is_dir`, to_int(dict_get(list_get(man, 1), `is_dir`)), 1)
+}
+var list msent = decode_sent_all(ac.agent_mock_take_sent())
+var dict mfr = list_get(msent, 0)
+eqint(`SYNC_MANIFEST type`, dict_get(mfr, `type`), p.MSG_SYNC_MANIFEST)
+var any mpath = p.proto_get_field(dict_get(mfr, `fields`), p.TAG_PATH)
+eqstr(`SYNC_MANIFEST path`, p.proto_val_str(mpath), `/remote`)
+var any mdepth = p.proto_get_field(dict_get(mfr, `fields`), p.TAG_DEPTH)
+eqint(`SYNC_MANIFEST depth`, p.proto_val_u8(mdepth), 3)
+
+print(`== §2.12 SYNC_APPLY 编码 + ok ==`)
+go_ready()
+ac.agent_mock_take_sent()
+var list saf = list_new()
+list_push(saf, p.proto_field_u8(p.TAG_OK, 1))
+inject_frame(p.MSG_SYNC_APPLY, 1, saf)
+var int sok2 = ac.agent_sync_apply(ac.SYNC_OP_DELETE_REMOTE, `/remote/x`)
+eqint(`SYNC_APPLY ok 1`, sok2, 1)
+var list ssent = decode_sent_all(ac.agent_mock_take_sent())
+var dict sfr = list_get(ssent, 0)
+eqint(`SYNC_APPLY type`, dict_get(sfr, `type`), p.MSG_SYNC_APPLY)
+var any sop = p.proto_get_field(dict_get(sfr, `fields`), p.TAG_OP)
+eqint(`SYNC_APPLY op 1`, p.proto_val_u8(sop), 1)
+var any sapp = p.proto_get_field(dict_get(sfr, `fields`), p.TAG_PATH)
+eqstr(`SYNC_APPLY path`, p.proto_val_str(sapp), `/remote/x`)
+
+print(`== §2.13 diff 规则表（§9.3 五种组合）==`)
+// A 本地有远端无 → upload（two_way）/ delete_local（mirror_down）
+var list la = list_new()
+list_push(la, ment(`f1`, 10, 0, ``))
+eqstr(`A local-only → upload`, diff_action(ac.agent_sync_diff(la, list_new(), list_new(), ac.SYNC_MODE_TWO_WAY), `f1`), `upload`)
+eqstr(`A' local-only mirror_down → delete_local`, diff_action(ac.agent_sync_diff(la, list_new(), list_new(), ac.SYNC_MODE_MIRROR_DOWN), `f1`), `delete_local`)
+// B 远端有本地无 → download（two_way）/ delete_remote（mirror_up）
+var list lb = list_new()
+list_push(lb, ment(`f2`, 20, 0, ``))
+eqstr(`B remote-only → download`, diff_action(ac.agent_sync_diff(list_new(), lb, list_new(), ac.SYNC_MODE_TWO_WAY), `f2`), `download`)
+eqstr(`B' remote-only mirror_up → delete_remote`, diff_action(ac.agent_sync_diff(list_new(), lb, list_new(), ac.SYNC_MODE_MIRROR_UP), `f2`), `delete_remote`)
+// C 两端 size 同、无 hash → skip；size+hash 同 → skip
+var list lc = list_new()
+list_push(lc, ment(`f3`, 30, 0, ``))
+var list rc = list_new()
+list_push(rc, ment(`f3`, 30, 0, ``))
+eqstr(`C same size no hash → skip`, diff_action(ac.agent_sync_diff(lc, rc, list_new(), ac.SYNC_MODE_TWO_WAY), `f3`), `skip`)
+var list lc2 = list_new()
+list_push(lc2, ment(`f3b`, 30, 0, `aa`))
+var list rc2 = list_new()
+list_push(rc2, ment(`f3b`, 30, 0, `aa`))
+eqstr(`C' same hash → skip`, diff_action(ac.agent_sync_diff(lc2, rc2, list_new(), ac.SYNC_MODE_TWO_WAY), `f3b`), `skip`)
+// D 两端异、无 last → conflict
+var list ld = list_new()
+list_push(ld, ment(`f4`, 30, 0, ``))
+var list rd = list_new()
+list_push(rd, ment(`f4`, 40, 0, ``))
+eqstr(`D differ no last → conflict`, diff_action(ac.agent_sync_diff(ld, rd, list_new(), ac.SYNC_MODE_TWO_WAY), `f4`), `conflict`)
+// D' last 显示仅本地改动 → upload
+var list ld2 = list_new()
+list_push(ld2, ment(`f5`, 30, 0, `L`))
+var list rd2 = list_new()
+list_push(rd2, ment(`f5`, 30, 0, `R`))
+var list sd2 = list_new()
+list_push(sd2, ment(`f5`, 30, 0, `R`))
+eqstr(`D' local changed → upload`, diff_action(ac.agent_sync_diff(ld2, rd2, sd2, ac.SYNC_MODE_TWO_WAY), `f5`), `upload`)
+// D'' last 显示仅远端改动 → download
+var list ld3 = list_new()
+list_push(ld3, ment(`f6`, 30, 0, `S`))
+var list rd3 = list_new()
+list_push(rd3, ment(`f6`, 30, 0, `R`))
+var list sd3 = list_new()
+list_push(sd3, ment(`f6`, 30, 0, `S`))
+eqstr(`D'' remote changed → download`, diff_action(ac.agent_sync_diff(ld3, rd3, sd3, ac.SYNC_MODE_TWO_WAY), `f6`), `download`)
+// D''' 两端都改 → conflict
+var list ld4 = list_new()
+list_push(ld4, ment(`f7`, 30, 0, `L`))
+var list rd4 = list_new()
+list_push(rd4, ment(`f7`, 30, 0, `R`))
+var list sd4 = list_new()
+list_push(sd4, ment(`f7`, 30, 0, `S`))
+eqstr(`D''' both changed → conflict`, diff_action(ac.agent_sync_diff(ld4, rd4, sd4, ac.SYNC_MODE_TWO_WAY), `f7`), `conflict`)
+// E 目录项 → skip
+var list le = list_new()
+list_push(le, ment(`dir1`, 0, 1, ``))
+eqstr(`E dir → skip`, diff_action(ac.agent_sync_diff(le, list_new(), list_new(), ac.SYNC_MODE_TWO_WAY), `dir1`), `skip`)
+
+print(`== §2.14 diff 键并集 + 含逗号路径 ==`)
+var list lcomma = list_new()
+list_push(lcomma, ment(`a,b`, 1, 0, ``))
+var list rcomma = list_new()
+list_push(rcomma, ment(`c`, 2, 0, ``))
+var list dcomma = ac.agent_sync_diff(lcomma, rcomma, list_new(), ac.SYNC_MODE_TWO_WAY)
+eqint(`comma union size 2`, list_size(dcomma), 2)
+eqstr(`comma path a,b → upload`, diff_action(dcomma, `a,b`), `upload`)
+eqstr(`comma path c → download`, diff_action(dcomma, `c`), `download`)
+
+print(`== §2.15 sync 续传状态持久化 round-trip（§9.4）==`)
+var string tmpdir = dir_current() + `/__sync_test_tmp`
+ac.agent_set_sync_dir(tmpdir)
+var list ents = list_new()
+var dict e0 = dict_new()
+dict_set(e0, `path`, `f1`)
+dict_set(e0, `offset`, 100)
+dict_set(e0, `total`, 200)
+dict_set(e0, `status`, `partial`)
+list_push(ents, e0)
+eqint(`save state ok`, ac.agent_sync_save_state(`testprof`, ents), 1)
+var any stv = ac.agent_sync_load_state(`testprof`)
+check(`load state not nf`, type_of(stv) != `notfound`)
+if (type_of(stv) != `notfound`) {
+    eqstr(`state profile`, dict_get(stv, `profile`), `testprof`)
+    var any eb = dict_get(stv, `entries`)
+    check(`state entries is list`, type_of(eb) == `list`)
+    if (type_of(eb) == `list`) {
+        eqint(`entries size 1`, list_size(eb), 1)
+        var dict e1 = list_get(eb, 0)
+        eqstr(`entry path`, dict_get(e1, `path`), `f1`)
+        eqint(`entry offset`, to_int(dict_get(e1, `offset`)), 100)
+        eqstr(`entry status`, dict_get(e1, `status`), `partial`)
+    }
+}
+file_delete(ac.agent_sync_state_file(`testprof`))
+dir_delete(tmpdir)
+ac.agent_set_sync_dir(``)
+
+// ==================== 收尾 ====================
+
+ac.agent_mock_disable()
+tasks.tasks_init()
+
+print(``)
+print(`=================================`)
+print(`PASS=` + to_string(__pass) + `  FAIL=` + to_string(__fail))
+if (__fail == 0) {
+    print(`ALL AGENT_CLIENT §1+§2 TESTS PASSED`)
+} else {
+    print(`SOME TESTS FAILED`)
+}
