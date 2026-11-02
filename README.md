@@ -1,6 +1,6 @@
 # myssh — 纯 Tabby 实现的 TUI SSH 客户端
 
-> **当前状态：设计阶段（未实现）。** 本仓库目前仅包含设计文档（`README.md` + `docs/00`–`docs/05`）；`.tb` 源码将按里程碑 M0–M7 陆续交付。文档中的代码片段均为示意（函数签名、帧格式、常量、状态机伪码），不是实现。
+> **当前状态：M0–M7 全部里程碑已交付。** 客户端 100% 纯 Tabby（`.tb` 源码），经 `cl.exe → mk.exe → vm.exe` 三段式工具链构建为**单 `.t` 产物**（零 C 代码、零插件、零 extern、零二进制附件）。离线单测 19 套 1980 项全绿；真机 E2E 需在有凭据环境跑 `testcase/test_*_live.tb`。
 
 myssh 是一个用自研语言 **Tabby** 编写的全屏 TUI SSH 客户端，命令行形态：
 
@@ -8,7 +8,7 @@ myssh 是一个用自研语言 **Tabby** 编写的全屏 TUI SSH 客户端，命
 myssh user@server
 ```
 
-连接后在终端内呈现五 tab 界面：
+连接后在终端内呈现五 tab 界面（`Ctrl+]` 前导逃逸键 + `1`–`5` 切换、`q` 退出）：
 
 ```
 ┌──────────────────────────────────────────────┐
@@ -27,45 +27,78 @@ myssh user@server
 
 ## 核心特性（对应五个 tab）
 
-- **shell** — PTY 透传交互（pty-req + shell），完整支持 vim/htop 等全屏应用与 resize；Ctrl+Space 前导键逃逸切 tab。
-- **files** — SFTPv3 远程文件浏览、上传/下载（64 路流水线传输、进度条、速度快照、取消）。
-- **tasks** — 本地与远端后台任务注册表：任务列表、日志尾随查看、终止。
+- **shell** — PTY 透传交互（pty-req + shell），完整支持 vim/htop 等全屏应用与 resize；`Ctrl+]` 前导键逃逸切 tab。
+- **files** — SFTPv3 远程文件浏览、上传/下载（64 路流水线传输、进度条、速度快照、取消、完成后整读 sha256 校验）。
+- **tasks** — 本地与远端后台任务统一注册表：任务列表、日志尾随查看、终止（本地传输/转发置 stop_flag，远端 agent 任务发 TASK_STOP）。
 - **ports** — 端口转发规则管理：本地转发（-L）、远程转发（-R）、动态 SOCKS5 转发（-D），实时连接与字节统计。
-- **agent** — 经 SSH 会话承载的扩展协议层：零依赖 POSIX sh agent、目录双向同步、远端后台任务、RPC 控制台。
+- **agent** — 经 SSH 会话承载的扩展协议层：零依赖 POSIX sh agent（`agent.sh`）、目录双向同步、远端后台任务、RPC 白名单命令菜单；agent 缺席时优雅降级为部署指引页，其余四 tab 不受影响。
 
 ## 实现边界声明
 
-- **客户端 100% 纯 Tabby（`.tb` 源码），零 C 代码、零插件**：SSH 协议栈（RFC 4251/4253/4254/5656/8731/8709、SFTPv3、端口转发）、TUI 与扩展协议层全部用 Tabby 编写；不使用 Python/Node/Go 等任何其他语言，不包装系统 `ssh` 二进制，不编写任何 C 插件。
-- **语言能力缺口全部经 extern 直调系统库 + mem_* 内存桥补齐**：
-  - **`crypto_shim.tb`** — 加密原语适配层（extern 直调系统加密库）：Windows 用 CNG（bcrypt.dll，经 `BCryptGenRandom` / `BCryptEncrypt`-GCM / `BCryptHash`-SHA512 / `BCryptSecretAgreement`；crypt32.dll 用于 base64 解码），Linux 用系统 OpenSSL libcrypto（经 `EVP_*` 系列）。二进制（可含 NUL）双向经 base64 桥过桥：进方向内置 `base64_encode` + `mem_write_string` + 原生侧解码，出方向系统库 base64 编码 + `mem_read_string` + 内置 `base64_decode`——密钥/密文完整往返系统加密 API。
-  - **`term_io.tb`** — 终端控制适配层（extern 直调系统终端 API）：Windows kernel32.dll（`GetStdHandle` / `SetConsoleMode` / `ReadConsoleInputW` / `GetConsoleScreenBufferInfo`），Linux libc.so.6（`tcgetattr` / `tcsetattr` / `read` / `ioctl(TIOCGWINSZ)`）。
-- **为何 extern 可行**：Tabby 的 extern 支持 Windows x64（汇编桥）与 Linux x86-64（libffi）；mem_* 内存桥（`mem_alloc` / `mem_write_string` / `mem_read_string` / `mem_free`）配合 base64 编解码构成**双向二进制桥**——含 NUL 二进制经内置 `base64_encode` 转为无 NUL 文本后过 `mem_write_string`（strlen 语义）传递、原生侧解码，出方向系统库 base64 编码 + `mem_read_string` 读回 + 内置解码还原，使句柄型系统库 API（CNG/EVP）与含 NUL 二进制（密钥/密文）都能以纯 .tb 驱动。详见 [docs/04-插件规格.md](docs/04-插件规格.md)（系统库适配层设计）。
-- extern 与 mem_* 仍无法解决的能力缺口（TCP_NODELAY、socket 就绪聚合、毫秒时间戳、bcrypt_pbkdf 有口令私钥等）汇总于 [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md)。
+- **客户端 100% 纯 Tabby（`.tb` 源码），零 C 代码、零插件、零 extern**：SSH 协议栈（RFC 4251/4253/4254/5656/8731/8709、SFTPv3、端口转发）、TUI 与扩展协议层全部用 Tabby 编写；不使用 Python/Node/Go 等任何其他语言，不包装系统 `ssh` 二进制，不编写任何 C 插件，不引入任何第三方动态库。
+- **加密与终端控制全走 Tabby v1.0.0 内置纯 C 原语**（跨平台一致，无平台分支）：
+  - 加密：`crypto_random_bytes` / `ec_p256_*` / `x25519_*` / `ed25519_*` / `aes_256_gcm_*` / `aes_ctr_*` / `sha512` / `hmac_sha256_bytes` / `hmac_sha512_bytes` / `hkdf_sha256` / `rsa_verify` / `bcrypt_pbkdf`（有口令私钥 KDF）/ `zlib_*`。
+  - 终端：内置 `term_*`（raw mode / 按键 / 尺寸 / 原始字节写）。
+  - 二进制（可含 NUL）直接以 `stream` / byte list 传入内置批量消费者，无 strlen 截断、无 base64 转码开销。
+- **架构修订说明**：原「系统库适配层（`crypto_shim.tb` / `term_io.tb`）+ extern C 桥 + base64 内存桥」方案经 `testcase/probe.tb` 实测确认 Tabby 已内置全部所需原语后**整层废除**（见 [docs/04-插件规格.md](docs/04-插件规格.md) 顶部归档说明）。
+- 内置原语仍无法解决的残余缺口（通用 bigint/DH-group、真 HMAC-SHA1 用于 hashed known_hosts、TCP_NODELAY/SO_KEEPALIVE）逐条登记于 [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md)，本项目内采用已声明的绕行方案。
 
 ## 平台支持（v1）
 
-| 平台 | extern 通道 | 系统加密库 | 系统终端 API |
-|---|---|---|---|
-| Windows x64 | 汇编桥（官方支持） | CNG（bcrypt.dll，系统必带，extern 自动 LoadLibraryA 加载） | kernel32.dll（系统必带） |
-| Linux x86-64 | libffi（官方支持） | OpenSSL libcrypto（SONAME 候选 `libcrypto.so.3` / `libcrypto.so.1.1`，extern dlopen 按序探测，兼容 1.1.1 与 3.x） | libc.so.6（系统必带） |
-| macOS | **暂不支持**（extern 官方未支持，extern.md「其他平台不支持」） | — | — |
+| 平台 | 状态 | 说明 |
+|---|---|---|
+| Windows x64 | **主验证平台** | 加密/终端均为跨平台内置原语，无平台分支；`.t` 构建 + 离线单测 + live 脚本（M4 sftp_live 等）已在 Windows 客户端跑通 |
+| Linux x86-64 | 构建路径就绪 | 提供 `build.sh`（WSL2）；纯 `.tb` 无平台分支，运行面 = Tabby VM；双平台 live E2E 为 M7 验收目标，待有凭据环境实跑 |
+| macOS | 待工具链就绪 | 加密障碍已随内置原语消失，仅待 Tabby 工具链在 macOS 就绪即可加入（见 [docs/05](docs/05-Tabby需求说明.md) macOS 条目） |
 
-注：macOS 列入 [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md)（extern macOS 支持，P0 级需求）；用户已确认 Tabby 后续会支持 macOS extern，届时 myssh 增补 LibreSSL/libSystem 适配分支即可经平台分支逐步纳入三平台目标（前提：macOS 12+ 系统 LibreSSL ≥3——老版本无 raw-key EVP，X25519/Ed25519 不可用，见 docs/05 第 12/13 条）。**零 C 代码、零插件分发**：两端均无需随 myssh 分发任何二进制——系统库由 OS 自带（Linux 的 libcrypto 为 SONAME 运行库，随系统 openssl 分发），extern 运行时自动加载。
+> **agent 扩展协议**要求远端服务器具备 POSIX sh（`agent.sh` 为纯 POSIX sh 哑执行器）。Windows 服务器无 POSIX sh → agent tab 优雅降级为部署指引页，其余四 tab 完全可用。
 
-## 文档导航
+## 构建与安装
 
-| 文档 | 内容 |
-|---|---|
-| [docs/00-总览与架构.md](docs/00-总览与架构.md) | 目标与非目标、可行性矩阵、四层架构、模块布局、算法套件、里程碑 M0–M7、测试策略、风险登记、被否决路线 |
-| [docs/01-SSH协议层设计.md](docs/01-SSH协议层设计.md) | L1 协议层：wire 编解码、传输/KEX/密钥推导、认证、channel 多路复用、SFTPv3、端口转发（函数签名级） |
-| [docs/02-终端交互层设计.md](docs/02-终端交互层设计.md) | L2 交互层：term_io 封装、帧缓冲与行级 diff 渲染、五 tab 视图、主循环架构、降级路径 |
-| [docs/03-扩展协议层设计.md](docs/03-扩展协议层设计.md) | L3 扩展协议：agent.sh、canonical TLV 帧与 b64lines 信封、文件同步、远端任务、RPC、安全边界 |
-| [docs/04-插件规格.md](docs/04-插件规格.md) | 系统库适配层设计（extern 直调）：crypto_shim.tb / term_io.tb 函数表、extern 声明块、mem_* 内存桥、base64 双向出入桥、M0 验证点 V1–V11、性能预估与已知限制 |
-| [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md) | 提交给 Tabby 语言维护方的能力需求（P0/P1/P2 分级，四段式） |
+### 前置条件
 
-## 快速开始（未来形态，当前未实现）
+- Tabby 工具链（`cl.exe` / `mk.exe` / `vm.exe`），默认位于 `D:\GitHub\Tabby\bin`（可用环境变量 `TABBY_BIN` 覆盖）。
+- 无需任何 C 编译器、无需任何第三方库——系统加密/终端能力由 Tabby VM 内置提供。
+
+### 构建（产出单 `.t` 产物）
+
+**Windows：**
+
+```bat
+build.bat
+```
+
+**Linux / WSL2：**
+
+```bash
+./build.sh
+```
+
+两个脚本执行同一三段式流程：① 清理旧 `.tbc` → ② `cl.exe` 逐模块编译（26 个 `.tb`）→ ③ `mk.exe main.manifest` 打包，产出：
 
 ```
+myssh_com.tabbyprojects.myssh_1.0.t
+```
+
+该 `.t` 为**自包含单文件产物**（全部业务代码，零二进制附件），即 myssh 的分发物。
+
+### 运行
+
+```bash
+# 用 Tabby VM 直接运行 .t 产物
+vm.exe myssh_com.tabbyprojects.myssh_1.0.t user@server
+
+# 查看版本 / 帮助 / 内置自检
+vm.exe myssh_com.tabbyprojects.myssh_1.0.t --version
+vm.exe myssh_com.tabbyprojects.myssh_1.0.t --help
+vm.exe myssh_com.tabbyprojects.myssh_1.0.t --selftest
+```
+
+> 需要交互式终端（stdin 为 tty）才能进入全屏 TUI；非 tty 环境仅可跑 `--version` / `--help` / `--selftest`。
+
+## 使用
+
+```bash
 # 直连
 myssh user@server
 
@@ -77,11 +110,67 @@ myssh user@server -L 8080:localhost:80 -R 9000:localhost:9000 -D 1080
 
 # 使用 ~/.myssh/config.json 中注册的服务器别名
 myssh ubuntu
+
+# 指定配置文件、verbose
+myssh user@server --config ~/myconfig.json -v
 ```
+
+- **认证**：优先 publickey（`-i` 或 config `identity`，默认 `~/.ssh/id_ed25519`）；无私钥时启动交互口令提示（不回显）。口令不经 CLI 传递。
+- **逃逸键**：默认 `Ctrl+]`（config `escape_key` 可配 `ctrl+space` / `ctrl+^` / `ctrl+]` / `ctrl+\`），其后按 `1`–`5` 切 tab、`q` 退出。
+
+### 配置文件 `~/.myssh/config.json`
+
+首次运行自动写出示例文件。优先级：**CLI 显式参数 > 命中别名条目 > defaults**。
+
+```json
+{
+  "servers": {
+    "ubuntu": {
+      "host": "192.168.1.10",
+      "user": "deploy",
+      "port": 22,
+      "identity": "~/.ssh/id_ed25519"
+    }
+  },
+  "defaults": {
+    "port": 22,
+    "identity": "~/.ssh/id_ed25519",
+    "escape_key": "ctrl+]",
+    "ssh_keepalive_sec": 30,
+    "agent_heartbeat_sec": 15,
+    "transfer_pipeline": 64,
+    "part_suffix": ".part"
+  }
+}
+```
+
+未知字段忽略并警告；`escape_key` 非法回退默认；`servers` 条目缺 `host` 报配置错误。
+
+## 文档导航
+
+| 文档 | 内容 |
+|---|---|
+| [docs/00-总览与架构.md](docs/00-总览与架构.md) | 目标与非目标、可行性矩阵、三层架构、模块布局、算法套件、里程碑 M0–M7、测试策略、风险登记、被否决路线 |
+| [docs/01-SSH协议层设计.md](docs/01-SSH协议层设计.md) | L1 协议层：wire 编解码、传输/KEX/密钥推导、认证、channel 多路复用、SFTPv3、端口转发（函数签名级） |
+| [docs/02-终端交互层设计.md](docs/02-终端交互层设计.md) | L2 交互层：term_* 封装、帧缓冲与行级 diff 渲染、五 tab 视图、主循环架构、降级路径 |
+| [docs/03-扩展协议层设计.md](docs/03-扩展协议层设计.md) | L3 扩展协议：agent.sh、canonical TLV 帧与 b64lines 信封、文件同步、远端任务、RPC、能力协商、安全边界 |
+| [docs/04-插件规格.md](docs/04-插件规格.md) | **已归档**——原「系统库适配层（extern/crypto_shim）」整层废除，仅存顶部归档说明与退役存档 |
+| [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md) | 提交给 Tabby 语言维护方的能力需求（P0/P1/P2 分级，四段式） |
 
 ## 里程碑
 
-M0 骨架与地基 → M1 传输层 → M2 认证与连接 → M3 TUI 框架与 shell tab → M4 SFTP 与 files tab → M5 端口转发与 ports tab → M6 扩展协议层与 agent tab → M7 整合与分发。每阶段验收标准详见 [docs/00-总览与架构.md](docs/00-总览与架构.md)。
+M0 骨架与地基 → M1 传输层 → M2 认证与连接 → M3 TUI 框架与 shell tab → M4 SFTP 与 files tab → M5 端口转发与 ports tab → M6 扩展协议层与 agent tab → **M7 整合与分发（当前）**。各阶段验收标准与交付状态详见 [docs/00-总览与架构.md](docs/00-总览与架构.md) §7。
+
+## 测试
+
+离线单测（19 套 1980 项，无需 sshd/网络，经 `AGENT_MOCK` / 内存 seam 覆盖）：
+
+```powershell
+# Windows PowerShell（语句分隔用 ; 而非 &&）
+$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_<name>.tb
+```
+
+真机 E2E（`testcase/test_*_live.tb`：conn / auth / channel / keys / sftp / fwd / agent）需在有凭据环境经 CLI 传入目标与凭据实跑。
 
 ## 测试红线
 

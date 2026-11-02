@@ -159,6 +159,42 @@ function agent_is_ready() :
     return 0
 }
 
+// agent_caps_list() → list[string]：HELLO 协商到的全部 cap 名（每个 TAG_NAME 字段值）。
+//   SESSION.caps 为 proto_decode_fields 输出的 [{tag,value}]，value 为字节 stream。
+function agent_caps_list() :
+{
+    agent_ensure()
+    var list out = list_new()
+    var any caps = dict_get(SESSION, `caps`)
+    if (type_of(caps) != `list`) {
+        return out
+    }
+    var int i = 0
+    while (i < list_size(caps)) {
+        var dict f = list_get(caps, i)
+        if (to_int(dict_get(f, `tag`)) == proto.TAG_NAME) {
+            list_push(out, proto.proto_val_str(dict_get(f, `value`)))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// agent_has_cap(name) → 1|0：name 是否在协商 caps 中（功能族 sync/task/rpc、rpc.<cmd> 等）。
+function agent_has_cap(name) :
+{
+    var string want = to_string(name)
+    var list caps = agent_caps_list()
+    var int i = 0
+    while (i < list_size(caps)) {
+        if (to_string(list_get(caps, i)) == want) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 // ==================== mock 控制辅助 ====================
 
 function agent_mock_reset() :

@@ -146,6 +146,36 @@ function go_ready() :
     return 0
 }
 
+// 注入带自定义 caps 名列表的 agent HELLO（proto_ver=1, agent_ver=9.9.9-test）。
+function inject_hello_caps(names) :
+{
+    var list caps = list_new()
+    var int i = 0
+    while (i < list_size(names)) {
+        list_push(caps, p.proto_field_str(p.TAG_NAME, to_string(list_get(names, i))))
+        i = i + 1
+    }
+    var list hf = list_new()
+    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
+    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
+    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
+    inject_frame(p.MSG_HELLO, 0, hf)
+    return 0
+}
+
+// reset 后以自定义 caps 驱动至 READY。
+function go_ready_caps(names) :
+{
+    ac.agent_reset()
+    ac.agent_mock_enable()
+    ac.agent_connect()
+    ac.agent_mock_deploy_done()
+    ac.agent_poll()
+    inject_hello_caps(names)
+    ac.agent_poll()
+    return 0
+}
+
 // ==================== §1.1 初始 ABSENT ====================
 
 print(`== §1.1 初始 ABSENT ==`)
@@ -197,6 +227,35 @@ eqint(`client HELLO msg_id 0`, dict_get(cfr, `msg_id`), 0)
 var any cpv = p.proto_get_field(dict_get(cfr, `fields`), p.TAG_PROTO_VER)
 check(`client HELLO has proto_ver`, type_of(cpv) != `notfound`)
 eqint(`client HELLO proto_ver val`, p.proto_val_u8(cpv), p.PROTO_VERSION)
+
+// ==================== §1.4b caps 访问（agent_has_cap / agent_caps_list）====================
+
+print(`== §1.4b caps 访问 agent_has_cap / agent_caps_list ==`)
+// 当前会话 caps=[base64,sha256]（§1.4 inject_agent_hello）
+eqint(`caps_list size 2`, list_size(ac.agent_caps_list()), 2)
+eqint(`has_cap base64`, ac.agent_has_cap(`base64`), 1)
+eqint(`has_cap sha256`, ac.agent_has_cap(`sha256`), 1)
+eqint(`has_cap sync 缺`, ac.agent_has_cap(`sync`), 0)
+eqint(`has_cap rpc.disk_usage 缺`, ac.agent_has_cap(`rpc.disk_usage`), 0)
+// 注入带功能族 + rpc 命令 caps 的新会话
+var list capnames = list_new()
+list_push(capnames, `base64`)
+list_push(capnames, `sync`)
+list_push(capnames, `task`)
+list_push(capnames, `rpc`)
+list_push(capnames, `rpc.disk_usage`)
+list_push(capnames, `rpc.file_delete`)
+go_ready_caps(capnames)
+eqint(`state ready after caps`, dict_get(ac.agent_state(), `ready`), 1)
+eqint(`caps_list size 6`, list_size(ac.agent_caps_list()), 6)
+eqint(`has_cap sync`, ac.agent_has_cap(`sync`), 1)
+eqint(`has_cap task`, ac.agent_has_cap(`task`), 1)
+eqint(`has_cap rpc`, ac.agent_has_cap(`rpc`), 1)
+eqint(`has_cap rpc.disk_usage`, ac.agent_has_cap(`rpc.disk_usage`), 1)
+eqint(`has_cap rpc.file_delete`, ac.agent_has_cap(`rpc.file_delete`), 1)
+eqint(`has_cap rpc.mem_usage 缺`, ac.agent_has_cap(`rpc.mem_usage`), 0)
+// 复原为默认 caps 会话，避免影响后续段
+go_ready()
 
 // ==================== §1.5 chan open 失败 → ABSENT ====================
 

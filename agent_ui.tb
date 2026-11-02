@@ -55,6 +55,7 @@ function va_ensure() :
     va_set(`inputprompt`, ``)
     va_set(`pending_action`, ``)
     va_set(`pending_id`, -1)
+    va_set(`pending_arg`, ``)
     va_set(`confirm_text`, ``)
     va_set(`msg`, ``)
     va_set(`local_dir`, `./src`)
@@ -358,6 +359,53 @@ function va_rpc_parse(line) :
     return out
 }
 
+// va_rpc_supported(cmdname) → 1|0：某白名单 RPC 命令是否可用（agent 广播 rpc.<name> cap，或 legacy 全支持）。
+function va_rpc_supported(cmdname) :
+{
+    if (ac.agent_has_cap(`rpc.` + to_string(cmdname)) == 1) {
+        return 1
+    }
+    return va_caps_legacy()
+}
+
+// va_rpc_item：菜单项构造助手（name/id/label/argmode）。
+function va_rpc_item(name, id, label, argmode) :
+{
+    var dict d = dict_new()
+    dict_set(d, `name`, to_string(name))
+    dict_set(d, `id`, to_int(id))
+    dict_set(d, `label`, to_string(label))
+    dict_set(d, `argmode`, to_string(argmode))
+    return d
+}
+
+// va_rpc_menu() → list[dict{name,id,label,argmode}]：按 caps 过滤的白名单命令菜单（展示顺序）。
+//   argmode：none（无参，选中即执行）| optional（可选路径，如 disk_usage）| required（必需路径，破坏性，如 file_delete）。
+//   下沉到基座层供 agent_panel_rpc 与 va_move_cursor 共用，避免 agent_ui ↔ panel 循环依赖。
+function va_rpc_menu() :
+{
+    var list out = list_new()
+    if (va_rpc_supported(`sys_info`) == 1) {
+        list_push(out, va_rpc_item(`sys_info`, ac.RPC_SYS_INFO, `系统概览`, `none`))
+    }
+    if (va_rpc_supported(`disk_usage`) == 1) {
+        list_push(out, va_rpc_item(`disk_usage`, ac.RPC_DISK_USAGE, `磁盘占用`, `optional`))
+    }
+    if (va_rpc_supported(`mem_usage`) == 1) {
+        list_push(out, va_rpc_item(`mem_usage`, ac.RPC_MEM_USAGE, `内存`, `none`))
+    }
+    if (va_rpc_supported(`net_listen`) == 1) {
+        list_push(out, va_rpc_item(`net_listen`, ac.RPC_NET_LISTEN, `监听端口`, `none`))
+    }
+    if (va_rpc_supported(`process_top`) == 1) {
+        list_push(out, va_rpc_item(`process_top`, ac.RPC_PROCESS_TOP, `进程 Top`, `none`))
+    }
+    if (va_rpc_supported(`file_delete`) == 1) {
+        list_push(out, va_rpc_item(`file_delete`, ac.RPC_FILE_DELETE, `删除文件`, `required`))
+    }
+    return out
+}
+
 // va_mode_disp：同步方向模式 → 中文标签
 function va_mode_disp(mode) :
 {
@@ -371,23 +419,76 @@ function va_mode_disp(mode) :
     return `双向`
 }
 
-// va_panel_tabs：三子面板标签栏（当前面板用 [..] 括起）
-function va_panel_tabs(active) :
+// va_caps_legacy() → 1|0：agent 未广播任何功能族 cap（sync/task/rpc）→ 视为老 agent 全支持（向后兼容）。
+function va_caps_legacy() :
+{
+    if (ac.agent_has_cap(`sync`) == 1) {
+        return 0
+    }
+    if (ac.agent_has_cap(`task`) == 1) {
+        return 0
+    }
+    if (ac.agent_has_cap(`rpc`) == 1) {
+        return 0
+    }
+    return 1
+}
+
+// va_family_ok(name) → 1|0：功能族可用（agent 广播该 cap，或 legacy 全支持）。
+function va_family_ok(name) :
+{
+    if (ac.agent_has_cap(to_string(name)) == 1) {
+        return 1
+    }
+    return va_caps_legacy()
+}
+
+// va_visible_panels() → 有序 list[string]：caps 允许的子面板（sync/task/rpc 顺序）。
+function va_visible_panels() :
+{
+    var list out = list_new()
+    if (va_family_ok(`sync`) == 1) {
+        list_push(out, `sync`)
+    }
+    if (va_family_ok(`task`) == 1) {
+        list_push(out, `task`)
+    }
+    if (va_family_ok(`rpc`) == 1) {
+        list_push(out, `rpc`)
+    }
+    return out
+}
+
+// va_panel_tabs(active, visible)：子面板标签栏，仅渲染 visible（caps 允许）的面板，当前面板用 [..] 括起。
+function va_panel_tabs(active, visible) :
 {
     var string a = to_string(active)
-    var string sync = ` 同步 `
-    var string task = ` 任务 `
-    var string rpc = ` RPC  `
-    if (a == `sync`) {
-        sync = `[同步]`
+    var string out = ``
+    var int i = 0
+    while (i < list_size(visible)) {
+        var string name = to_string(list_get(visible, i))
+        var string label = name
+        if (name == `sync`) {
+            label = `同步`
+        }
+        if (name == `task`) {
+            label = `任务`
+        }
+        if (name == `rpc`) {
+            label = `RPC`
+        }
+        if (name == a) {
+            label = `[` + label + `]`
+        } else {
+            label = ` ` + label + ` `
+        }
+        if (i > 0) {
+            out = out + ` `
+        }
+        out = out + label
+        i = i + 1
     }
-    if (a == `task`) {
-        task = `[任务]`
-    }
-    if (a == `rpc`) {
-        rpc = `[RPC] `
-    }
-    return ` ` + sync + ` ` + task + ` ` + rpc
+    return ` ` + out
 }
 
 // va_title：标题行（就绪展示 agent/协议版本，否则展示状态标签）
@@ -428,7 +529,7 @@ function va_page_rows() :
 
 // ==================== 共享导航 / 数据访问 ====================
 
-// va_move_cursor：sync/task 面板共用的光标移动（rpc 面板无列表，total=0 → no-op）
+// va_move_cursor：sync/task/rpc 面板共用的光标移动（各面板 total 来源不同；空列表 → no-op）
 function va_move_cursor(delta) :
 {
     var string panel = to_string(va_get(`panel`, `sync`))
@@ -438,6 +539,9 @@ function va_move_cursor(delta) :
     }
     if (panel == `task`) {
         total = list_size(va_remote_tasks())
+    }
+    if (panel == `rpc`) {
+        total = list_size(va_rpc_menu())
     }
     if (total == 0) {
         return 0

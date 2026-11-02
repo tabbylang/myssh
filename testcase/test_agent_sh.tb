@@ -319,7 +319,32 @@ check(`收到 HELLO`, type_of(hello) != `notfound`)
 if (type_of(hello) != `notfound`) {
     eqint(`HELLO proto_ver==1`, fld_u8(ff(hello), proto.TAG_PROTO_VER), 1)
     eqstr(`HELLO agent_ver`, fld_str(ff(hello), proto.TAG_AGENT_VER), proto.AGENT_VERSION)
-    check(`HELLO 带 caps`, type_of(proto.proto_get_field(ff(hello), proto.TAG_CAPS)) != `notfound`)
+    var any cv = proto.proto_get_field(ff(hello), proto.TAG_CAPS)
+    check(`HELLO 带 caps`, type_of(cv) != `notfound`)
+    // 解出 caps 名 → 拼接为 `,a,b,` 便于子串断言（§7.1 功能族 + §10.1 rpc.<cmd>）
+    var string capstr = `,`
+    if (type_of(cv) != `notfound`) {
+        var any sub = proto.proto_decode_fields(cv)
+        if (type_of(sub) == `list`) {
+            var int ci = 0
+            while (ci < list_size(sub)) {
+                var dict cf = list_get(sub, ci)
+                if (to_int(dict_get(cf, `tag`)) == proto.TAG_NAME) {
+                    capstr = capstr + proto.proto_val_str(dict_get(cf, `value`)) + `,`
+                }
+                ci = ci + 1
+            }
+        }
+    }
+    check(`caps 含功能族 sync`, str_contains(capstr, `,sync,`) == 1)
+    check(`caps 含功能族 task`, str_contains(capstr, `,task,`) == 1)
+    check(`caps 含功能族 rpc`, str_contains(capstr, `,rpc,`) == 1)
+    check(`caps 含 rpc.sys_info`, str_contains(capstr, `,rpc.sys_info,`) == 1)
+    check(`caps 含 rpc.disk_usage`, str_contains(capstr, `,rpc.disk_usage,`) == 1)
+    check(`caps 含 rpc.mem_usage`, str_contains(capstr, `,rpc.mem_usage,`) == 1)
+    check(`caps 含 rpc.net_listen`, str_contains(capstr, `,rpc.net_listen,`) == 1)
+    check(`caps 含 rpc.process_top`, str_contains(capstr, `,rpc.process_top,`) == 1)
+    check(`caps 含 rpc.file_delete`, str_contains(capstr, `,rpc.file_delete,`) == 1)
 }
 
 print(`== PING/PONG ==`)

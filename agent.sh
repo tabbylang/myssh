@@ -13,7 +13,7 @@
 LC_ALL=C
 export LC_ALL
 
-AGENT_VERSION="0.6.1-m6"
+AGENT_VERSION="0.7.0-m7"
 PROTO_VERSION=1
 
 HOME_DIR="${HOME:-.}"
@@ -713,6 +713,17 @@ send_agent_hello() {
     [ "$HAVE_SHA256" = "1" ] && sub_add_str "$TAG_NAME" "sha256"
     [ "$STAT_STYLE" != "none" ] && sub_add_str "$TAG_NAME" "stat_$STAT_STYLE"
     [ "$HAVE_FIND" = "1" ] && sub_add_str "$TAG_NAME" "find"
+    # 功能族 caps（§7.2）：本 agent 恒支持三族，静态广播；client 据此 gate 面板可见性
+    sub_add_str "$TAG_NAME" "sync"
+    sub_add_str "$TAG_NAME" "task"
+    sub_add_str "$TAG_NAME" "rpc"
+    # RPC 命令 caps（§10.1）：与 on_rpc 的 case 白名单一一对应，client 据此过滤命令菜单
+    sub_add_str "$TAG_NAME" "rpc.sys_info"
+    sub_add_str "$TAG_NAME" "rpc.disk_usage"
+    sub_add_str "$TAG_NAME" "rpc.mem_usage"
+    sub_add_str "$TAG_NAME" "rpc.net_listen"
+    sub_add_str "$TAG_NAME" "rpc.process_top"
+    sub_add_str "$TAG_NAME" "rpc.file_delete"
     fb_reset
     fb_add_u8 "$TAG_PROTO_VER" "$PROTO_VERSION"
     fb_add_str "$TAG_AGENT_VER" "$AGENT_VERSION"

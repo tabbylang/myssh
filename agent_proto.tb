@@ -27,7 +27,7 @@ function __proto_nf() :
 // ==================== 协议常量 ====================
 
 // agent.sh 脚本版本戳（部署/升级比对，docs/03 §3.5）：与远端 version 文件不一致则重传。
-var string AGENT_VERSION = `0.6.1-m6`
+var string AGENT_VERSION = `0.7.0-m7`
 // 协议版本（HELLO 的 proto_ver 字段，1B）。
 var int PROTO_VERSION = 1
 

@@ -1,8 +1,17 @@
+# 构建产物（可由 build.bat / build.sh 复现）
 *.tbc
 .tbc/
 *.t
-*.pyc
-.claude/
-# 测试临时产物（含一次性私钥/known_hosts），勿入库
+
+# 测试临时产物（含一次性私钥 / known_hosts），勿入库
 testcase/tmp_*
+
+# 运行 / 测试产物
+application.log
 crash_dump.txt
+__*.bin
+*_live_up.bin
+
+# 工具缓存
+.claude/
+.qoder/
