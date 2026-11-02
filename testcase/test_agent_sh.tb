@@ -1,0 +1,493 @@
+// test_agent_sh.tb — agent.sh 本地互通回归测试（无需真实服务器 / sshd）
+//
+// 用 Tabby new_process 拉起真实 agent.sh（Windows=WSL bash，Linux/macOS=原生 sh），
+// 经 stdin/stdout 管道双向收发：本测试用真实 agent_proto 构造请求帧写入 agent.sh，
+// 读回其响应经 proto_feed 解码后逐字段断言。这是离线三件套（test_agent_proto /
+// test_agent_client / test_view_agent 全走 mock，从不执行真实 agent.sh）之外的
+// 「真脚本互通」防线——能抓到 wire 格式漂移、emit_listing 之类的静默逻辑 bug、
+// 以及 POSIX sh 兼容性回归。改 agent.sh 后无需连服务器即可回归。
+//
+// 覆盖：HELLO / PING·PONG / STAT / HASH(sha256 已知答案) / LIST / SYNC_MANIFEST /
+//   WRITE_CHUNK·READ_CHUNK(往返) / RPC / SYNC_DIFF / SYNC_APPLY / TASK_START /
+//   TASK_LOG / TASK_LIST / poll_loop 的 NTF(异步任务终态推送)。
+// 未覆盖（交给 test_agent_live.tb 真机 E2E）：TASK_STOP、多分片大帧、
+//   真 SSH channel 传输与 SFTP 部署。
+//
+// 运行（项目根目录）：
+//   Windows : $env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; vm.exe testcase\test_agent_sh.tb
+//   Linux/Mac: TABBY_PATH=$(pwd) ./vm testcase/test_agent_sh.tb
+// 依赖：testcase/agent_sh_run.sh（POSIX 运行器，建 fixture + 跑 agent.sh）。
+// 无 WSL（Windows）/ 无 sh / proc 能力被禁 → 自动 SKIP（退出码 0），不算失败。
+
+use agent_proto as proto
+
+// ==================== 断言框架（仿 test_agent_proto）====================
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function eqstr(name, got, want) :
+{
+    check(name + `  got=` + got + ` want=` + want, got == want)
+}
+
+function eqint(name, got, want) :
+{
+    check(name + `  got=` + to_string(got) + ` want=` + to_string(want), got == want)
+}
+
+// ==================== 常量 / fixture（须与 agent_sh_run.sh 一致）====================
+
+var string FIX = `/tmp/myssh_agent_fix`
+var string HELLO_TXT = `/tmp/myssh_agent_fix/hello.txt`
+var string W_TXT = `/tmp/myssh_agent_fix/w.txt`
+var int HELLO_SIZE = 12
+var string HELLO_SHA256 = `f45f7870c441d7b6ae4e8702c85e5ebd069edd8f193d6249cca31567201f74a1`
+var string RT_PAYLOAD = `ROUNDTRIP-OK-123`
+var int NONCE = 987654321
+var string NF_STR = `@@NF@@`
+var int COLLECT_MS = 4000          // 收集窗口：覆盖 poll_loop 的 ~2s NTF
+
+// 收集到的响应帧 + 交互状态（模块级，供 helper 读写）
+var list RESP = list_new()
+var int PID_SEEN = -1
+
+var dict __NFSRC = dict_new()
+function nf() :
+{
+    return dict_get(__NFSRC, `__missing__`)
+}
+
+// ==================== 收发 helper ====================
+
+// 构造帧 → 信封（fid 复用 msg_id）→ 写 agent.sh stdin
+function send_req(h, msg_type, msg_id, fields) :
+{
+    var stream fr = proto.proto_build_frame(msg_type, msg_id, fields)
+    var list lines = proto.proto_encode_envelope(msg_id, fr)
+    var string payload = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        payload = payload + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    process_write(h, payload)
+    return 0
+}
+
+// 读 stdout（最多等 wait_ms）→ proto_feed → 累积进 RESP
+function pump(h, wait_ms) :
+{
+    var string chunk = process_read(h, wait_ms)
+    if (str_byte_len(chunk) == 0) {
+        return 0
+    }
+    var list fr = proto.proto_feed(chunk)
+    var int n = list_size(fr)
+    var int i = 0
+    while (i < n) {
+        list_push(RESP, list_get(fr, i))
+        i = i + 1
+    }
+    return n
+}
+
+// 找 msg_id==id 的响应帧（请求 id 均 ≥1，天然排除 HELLO/NTF 的 msg_id=0）
+function find_reply(id) :
+{
+    var int i = 0
+    while (i < list_size(RESP)) {
+        var any f = list_get(RESP, i)
+        if (dict_get(f, `msg_id`) == id) {
+            return f
+        }
+        i = i + 1
+    }
+    return nf()
+}
+
+// 找首个 type==ty 的帧（HELLO / NTF）
+function find_by_type(ty) :
+{
+    var int i = 0
+    while (i < list_size(RESP)) {
+        var any f = list_get(RESP, i)
+        if (dict_get(f, `type`) == ty) {
+            return f
+        }
+        i = i + 1
+    }
+    return nf()
+}
+
+// 帧的 fields 简取
+function ff(frame) :
+{
+    return dict_get(frame, `fields`)
+}
+
+// 字段取值（缺失/异常 → 哨兵）；fields 可为帧的 fields 或子 TLV 解码结果
+function fld_u8(fields, tag) :
+{
+    var any v = proto.proto_get_field(fields, tag)
+    if (type_of(v) == `notfound`) { return -1 }
+    var any n = proto.proto_val_u8(v)
+    if (type_of(n) == `notfound`) { return -1 }
+    return n
+}
+
+function fld_u32(fields, tag) :
+{
+    var any v = proto.proto_get_field(fields, tag)
+    if (type_of(v) == `notfound`) { return -1 }
+    var any n = proto.proto_val_u32(v)
+    if (type_of(n) == `notfound`) { return -1 }
+    return n
+}
+
+function fld_u64(fields, tag) :
+{
+    var any v = proto.proto_get_field(fields, tag)
+    if (type_of(v) == `notfound`) { return -1 }
+    var any n = proto.proto_val_u64(v)
+    if (type_of(n) == `notfound`) { return -1 }
+    return n
+}
+
+function fld_str(fields, tag) :
+{
+    var any v = proto.proto_get_field(fields, tag)
+    if (type_of(v) == `notfound`) { return NF_STR }
+    return proto.proto_val_str(v)
+}
+
+// base64 数据块字段 → 解码文本
+function fld_b64(fields, tag) :
+{
+    var any v = proto.proto_get_field(fields, tag)
+    if (type_of(v) == `notfound`) { return NF_STR }
+    return base64_decode(proto.proto_val_str(v))
+}
+
+// ==================== 主流程 ====================
+
+print(`== agent.sh 本地互通回归（new_process 拉起真实脚本）==`)
+
+var string os = get_os()
+var string shell = `sh`
+if (os == `windows`) {
+    shell = `bash`
+}
+
+// ---- 预检：proc 能力 + shell 可用性（不满足则 SKIP，退出码 0）----
+var int pre = -1
+try {
+    pre = new_process(shell + ` -c "echo __READY__"`)
+} catch (e) {
+    print(`SKIP: new_process 不可用（proc 能力被 --deny proc / --sandbox 禁用）`)
+    process_exit(0)
+}
+if (pre <= 0) {
+    print(`SKIP: 无法拉起 ` + shell + `（Windows 需已安装 WSL 发行版）`)
+    process_exit(0)
+}
+var int precode = process_wait(pre, 20000)
+var string preschool = process_read(pre)
+process_close(pre)
+if (str_contains(preschool, `__READY__`) != 1) {
+    print(`SKIP: ` + shell + ` 未就绪（WSL 无发行版？）stdout=` + preschool)
+    process_exit(0)
+}
+
+// ---- 拉起 agent.sh 运行器 ----
+proto.proto_reassembly_reset()
+var int h = -1
+try {
+    h = new_process(shell + ` testcase/agent_sh_run.sh`)
+} catch (e) {
+    print(`SKIP: new_process 抛错（proc 能力被禁？）`)
+    process_exit(0)
+}
+if (h <= 0) {
+    print(`FAIL: 无法拉起 testcase/agent_sh_run.sh`)
+    process_exit(1)
+}
+
+// ---- 写入初始请求（msg_id 1..11 + 14；SYNC_APPLY 删 w.txt 须排在 READ_CHUNK 之后，DIR_USAGE(14) 排在 SYNC_APPLY 后取删后状态）----
+var list f1 = list_new()
+list_push(f1, proto.proto_field_u32(proto.TAG_NONCE, NONCE))
+send_req(h, proto.MSG_PING, 1, f1)
+
+var list f2 = list_new()
+list_push(f2, proto.proto_field_str(proto.TAG_PATH, HELLO_TXT))
+send_req(h, proto.MSG_STAT, 2, f2)
+
+var list f3 = list_new()
+list_push(f3, proto.proto_field_str(proto.TAG_PATH, HELLO_TXT))
+send_req(h, proto.MSG_HASH, 3, f3)
+
+var list f4 = list_new()
+list_push(f4, proto.proto_field_str(proto.TAG_PATH, FIX))
+list_push(f4, proto.proto_field_u8(proto.TAG_DEPTH, 1))
+send_req(h, proto.MSG_LIST, 4, f4)
+
+var list f5 = list_new()
+list_push(f5, proto.proto_field_str(proto.TAG_PATH, FIX))
+list_push(f5, proto.proto_field_u8(proto.TAG_DEPTH, 1))
+send_req(h, proto.MSG_SYNC_MANIFEST, 5, f5)
+
+var list f6 = list_new()
+list_push(f6, proto.proto_field_str(proto.TAG_PATH, W_TXT))
+list_push(f6, proto.proto_field_u64(proto.TAG_OFFSET, 0))
+list_push(f6, proto.proto_field_u8(proto.TAG_TRUNCATE, 1))
+list_push(f6, proto.proto_field_str(proto.TAG_DATA, base64_encode(str_to_stream(RT_PAYLOAD))))
+send_req(h, proto.MSG_WRITE_CHUNK, 6, f6)
+
+var list f7 = list_new()
+list_push(f7, proto.proto_field_str(proto.TAG_PATH, W_TXT))
+list_push(f7, proto.proto_field_u64(proto.TAG_OFFSET, 0))
+list_push(f7, proto.proto_field_u32(proto.TAG_LEN, 512))
+send_req(h, proto.MSG_READ_CHUNK, 7, f7)
+
+var list f8 = list_new()
+list_push(f8, proto.proto_field_u8(proto.TAG_CMD_ID, 1))
+send_req(h, proto.MSG_RPC, 8, f8)
+
+var list f9 = list_new()
+list_push(f9, proto.proto_field_str(proto.TAG_CMD, `echo TASKOK`))
+send_req(h, proto.MSG_TASK_START, 9, f9)
+
+send_req(h, proto.MSG_SYNC_DIFF, 10, list_new())
+
+var list f11 = list_new()
+list_push(f11, proto.proto_field_u8(proto.TAG_OP, 1))
+list_push(f11, proto.proto_field_str(proto.TAG_PATH, W_TXT))
+send_req(h, proto.MSG_SYNC_APPLY, 11, f11)
+
+// DIR_USAGE(14)：对 FIX 求递归用量；排在 SYNC_APPLY 后 → w.txt 已删，仅剩 hello.txt+b.txt
+var list f14 = list_new()
+list_push(f14, proto.proto_field_str(proto.TAG_PATH, FIX))
+send_req(h, proto.MSG_DIR_USAGE, 14, f14)
+
+// ---- 收集循环：喂 proto_feed；抽到 pid 后（任务已跑完）补发 TASK_LOG/TASK_LIST ----
+var int t0 = timestamp_ms()
+var int sent_followup = 0
+while (timestamp_ms() - t0 < COLLECT_MS) {
+    pump(h, 100)
+    if (PID_SEEN < 0) {
+        var any tsr = find_reply(9)
+        if (type_of(tsr) != `notfound`) {
+            PID_SEEN = fld_u32(ff(tsr), proto.TAG_PID)
+        }
+    }
+    if (PID_SEEN > 0 && sent_followup == 0 && timestamp_ms() - t0 > 800) {
+        var list f12 = list_new()
+        list_push(f12, proto.proto_field_u32(proto.TAG_PID, PID_SEEN))
+        list_push(f12, proto.proto_field_u64(proto.TAG_SINCE, 0))
+        send_req(h, proto.MSG_TASK_LOG, 12, f12)
+        send_req(h, proto.MSG_TASK_LIST, 13, list_new())
+        sent_followup = 1
+    }
+    sleep(10)
+}
+
+// ---- 关 stdin → agent.sh 走 EOF 清理退出（cleanup 杀 poll_loop）----
+process_close_stdin(h)
+var int code = process_wait(h, 8000)
+pump(h, 200)                       // 排空残余（可能含最后一帧 NTF）
+var string agerr = process_read_err(h)
+process_close(h)
+
+print(`  环境: os=` + os + ` shell=` + shell + ` 收集帧数=` + to_string(list_size(RESP)) + ` pid=` + to_string(PID_SEEN))
+
+// ==================== 断言 ====================
+
+print(`== 握手 HELLO ==`)
+var any hello = find_by_type(proto.MSG_HELLO)
+check(`收到 HELLO`, type_of(hello) != `notfound`)
+if (type_of(hello) != `notfound`) {
+    eqint(`HELLO proto_ver==1`, fld_u8(ff(hello), proto.TAG_PROTO_VER), 1)
+    eqstr(`HELLO agent_ver`, fld_str(ff(hello), proto.TAG_AGENT_VER), proto.AGENT_VERSION)
+    check(`HELLO 带 caps`, type_of(proto.proto_get_field(ff(hello), proto.TAG_CAPS)) != `notfound`)
+}
+
+print(`== PING/PONG ==`)
+var any pong = find_reply(1)
+check(`收到 PONG`, type_of(pong) != `notfound`)
+if (type_of(pong) != `notfound`) {
+    eqint(`PONG type`, dict_get(pong, `type`), proto.MSG_PONG)
+    eqint(`PONG nonce 精确回显`, fld_u32(ff(pong), proto.TAG_NONCE), NONCE)
+}
+
+print(`== STAT ==`)
+var any stat = find_reply(2)
+check(`收到 STAT 响应`, type_of(stat) != `notfound`)
+if (type_of(stat) != `notfound`) {
+    eqint(`STAT size==12`, fld_u64(ff(stat), proto.TAG_SIZE), HELLO_SIZE)
+}
+
+print(`== HASH（sha256 已知答案）==`)
+var any hash = find_reply(3)
+check(`收到 HASH 响应`, type_of(hash) != `notfound`)
+if (type_of(hash) != `notfound`) {
+    eqstr(`HASH == sha256(hello.txt)`, fld_str(ff(hash), proto.TAG_HASH), HELLO_SHA256)
+}
+
+print(`== LIST（emit_listing 回归护栏）==`)
+var any lst = find_reply(4)
+check(`收到 LIST 响应`, type_of(lst) != `notfound`)
+if (type_of(lst) != `notfound`) {
+    eqint(`LIST done==1`, fld_u8(ff(lst), proto.TAG_DONE), 1)
+    var list ents = proto.proto_get_field_all(ff(lst), proto.TAG_ENTRY)
+    check(`LIST 条目数 >=2（曾因换行检测 bug 恒为 0）`, list_size(ents) >= 2)
+    var int saw_hello = 0
+    var int i = 0
+    while (i < list_size(ents)) {
+        var any sub = proto.proto_decode_fields(list_get(ents, i))
+        if (type_of(sub) != `notfound`) {
+            if (fld_str(sub, proto.TAG_NAME) == `hello.txt`) {
+                saw_hello = 1
+                eqint(`LIST hello.txt is_dir==0`, fld_u8(sub, proto.TAG_IS_DIR), 0)
+                eqint(`LIST hello.txt size==12`, fld_u64(sub, proto.TAG_SIZE), HELLO_SIZE)
+            }
+        }
+        i = i + 1
+    }
+    check(`LIST 含 hello.txt 条目`, saw_hello == 1)
+}
+
+print(`== SYNC_MANIFEST（与 LIST 同构，共用 emit_listing）==`)
+var any man = find_reply(5)
+check(`收到 SYNC_MANIFEST 响应`, type_of(man) != `notfound`)
+if (type_of(man) != `notfound`) {
+    eqint(`MANIFEST done==1`, fld_u8(ff(man), proto.TAG_DONE), 1)
+    check(`MANIFEST 条目数 >=2`, list_size(proto.proto_get_field_all(ff(man), proto.TAG_ENTRY)) >= 2)
+}
+
+print(`== WRITE_CHUNK/READ_CHUNK 往返 ==`)
+var any wc = find_reply(6)
+check(`收到 WRITE_CHUNK 响应`, type_of(wc) != `notfound`)
+if (type_of(wc) != `notfound`) {
+    eqint(`WRITE_CHUNK ok==1`, fld_u8(ff(wc), proto.TAG_OK), 1)
+}
+var any rc = find_reply(7)
+check(`收到 READ_CHUNK 响应`, type_of(rc) != `notfound`)
+if (type_of(rc) != `notfound`) {
+    eqstr(`READ_CHUNK 数据往返一致`, fld_b64(ff(rc), proto.TAG_DATA), RT_PAYLOAD)
+}
+
+print(`== RPC（cmd_id=1 SYS_INFO）==`)
+var any rpc = find_reply(8)
+check(`收到 RPC 响应`, type_of(rpc) != `notfound`)
+if (type_of(rpc) != `notfound`) {
+    eqint(`RPC code==0`, fld_u32(ff(rpc), proto.TAG_CODE), 0)
+    check(`RPC stdout 非空`, str_byte_len(fld_b64(ff(rpc), proto.TAG_STDOUT)) > 0)
+}
+
+print(`== TASK_START ==`)
+var any ts = find_reply(9)
+check(`收到 TASK_START 响应`, type_of(ts) != `notfound`)
+if (type_of(ts) != `notfound`) {
+    check(`TASK_START pid>0`, fld_u32(ff(ts), proto.TAG_PID) > 0)
+}
+
+print(`== SYNC_DIFF / SYNC_APPLY ==`)
+var any sd = find_reply(10)
+check(`收到 SYNC_DIFF 响应`, type_of(sd) != `notfound`)
+if (type_of(sd) != `notfound`) {
+    eqint(`SYNC_DIFF ok==1`, fld_u8(ff(sd), proto.TAG_OK), 1)
+}
+var any sa = find_reply(11)
+check(`收到 SYNC_APPLY 响应`, type_of(sa) != `notfound`)
+if (type_of(sa) != `notfound`) {
+    eqint(`SYNC_APPLY 删除 w.txt ok==1`, fld_u8(ff(sa), proto.TAG_OK), 1)
+}
+
+print(`== DIR_USAGE（§7 扩展：只读目录用量 du -sk + find）==`)
+var any du = find_reply(14)
+check(`收到 DIR_USAGE 响应`, type_of(du) != `notfound`)
+if (type_of(du) != `notfound`) {
+    eqint(`DIR_USAGE type`, dict_get(du, `type`), proto.MSG_DIR_USAGE)
+    eqint(`DIR_USAGE ok==1`, fld_u8(ff(du), proto.TAG_OK), 1)
+    check(`DIR_USAGE size>0（du -sk 递归字节）`, fld_u64(ff(du), proto.TAG_SIZE) > 0)
+    check(`DIR_USAGE count>=2（hello.txt+b.txt；w.txt 已删）`, fld_u32(ff(du), proto.TAG_COUNT) >= 2)
+}
+
+print(`== TASK_LOG / TASK_LIST（交互，依赖 pid）==`)
+check(`已抽到 TASK_START 的 pid`, PID_SEEN > 0)
+var any tl = find_reply(12)
+check(`收到 TASK_LOG 响应`, type_of(tl) != `notfound`)
+if (type_of(tl) != `notfound`) {
+    eqint(`TASK_LOG pid 回带`, fld_u32(ff(tl), proto.TAG_PID), PID_SEEN)
+    check(`TASK_LOG 日志含 TASKOK`, str_contains(fld_b64(ff(tl), proto.TAG_LINES), `TASKOK`) == 1)
+}
+var any tlst = find_reply(13)
+check(`收到 TASK_LIST 响应`, type_of(tlst) != `notfound`)
+if (type_of(tlst) != `notfound`) {
+    eqint(`TASK_LIST done==1`, fld_u8(ff(tlst), proto.TAG_DONE), 1)
+    var list tents = proto.proto_get_field_all(ff(tlst), proto.TAG_ENTRY)
+    var int saw_pid = 0
+    var int k = 0
+    while (k < list_size(tents)) {
+        var any sub2 = proto.proto_decode_fields(list_get(tents, k))
+        if (type_of(sub2) != `notfound`) {
+            if (fld_u32(sub2, proto.TAG_PID) == PID_SEEN) { saw_pid = 1 }
+        }
+        k = k + 1
+    }
+    check(`TASK_LIST 含刚启动的 pid`, saw_pid == 1)
+}
+
+print(`== NTF（poll_loop 异步推送任务终态）==`)
+var any ntf_frame = find_by_type(proto.MSG_NTF)
+check(`收到 NTF`, type_of(ntf_frame) != `notfound`)
+if (type_of(ntf_frame) != `notfound`) {
+    var list nents = proto.proto_get_field_all(ff(ntf_frame), proto.TAG_ENTRY)
+    check(`NTF 含 ENTRY`, list_size(nents) >= 1)
+    var int matched = 0
+    var int m = 0
+    while (m < list_size(nents)) {
+        var any sub3 = proto.proto_decode_fields(list_get(nents, m))
+        if (type_of(sub3) != `notfound`) {
+            if (fld_u32(sub3, proto.TAG_PID) == PID_SEEN) {
+                matched = 1
+                eqint(`NTF state==0（已结束）`, fld_u8(sub3, proto.TAG_STATE), 0)
+                eqint(`NTF exit_code==0`, fld_u32(sub3, proto.TAG_EXIT_CODE), 0)
+            }
+        }
+        m = m + 1
+    }
+    check(`NTF pid 与 TASK_START 一致`, matched == 1)
+}
+
+print(`== 传输 / 进程完整性 ==`)
+eqint(`信封无协议错误`, proto.proto_env_error(), 0)
+eqint(`agent.sh 退出码==0`, code, 0)
+
+// 失败时转储 agent.sh stderr，便于定位（工具缺失 / 语法错误等）
+if (__fail > 0 && str_byte_len(agerr) > 0) {
+    print(`---- agent.sh stderr ----`)
+    print(agerr)
+    print(`-------------------------`)
+}
+
+print(``)
+print(`=================================`)
+print(`PASS=` + to_string(__pass) + `  FAIL=` + to_string(__fail))
+if (__fail == 0) {
+    print(`ALL AGENT_SH INTEROP TESTS PASSED`)
+} else {
+    print(`SOME TESTS FAILED`)
+    process_exit(1)
+}

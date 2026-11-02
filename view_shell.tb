@@ -1,9 +1,10 @@
 // view_shell.tb — L2 shell tab 透传视图（docs/02 §6.1）
 //
 // 唯一不使用帧缓冲的视图：远端 PTY 输出直接 io_write 透传，本地按键 raw 原样上发（main 经
-// tui_route_key 的 send 动作调 ssh_conn.conn_send_data）。on_focus 清屏 + 设 DECSTBM 内容区
-// （二级防护，一级防护为 pty 内容区尺寸）+ 回放 pending 缓冲 + 恢复直写；on_blur 停直写，
-// 后续输出进有界 pending 缓冲（4MB）+ tasks 环形日志。依赖 tui/ansi/tasks/ssh_conn。
+// tui_route_key 的 send 动作调 ssh_conn.conn_send_data）。输出始终入有界缓冲（4MB 滚动），
+// 切回 shell 时回放最近 128KB 重建屏幕。on_focus 清屏 + 设 DECSTBM 内容区
+// （二级防护，一级防护为 pty 内容区尺寸）+ 回放缓冲 + 恢复直写；on_blur 停直写，
+// 后续输出继续入缓冲 + tasks 环形日志。依赖 tui/ansi/tasks/ssh_conn。
 
 use tui
 use ansi
@@ -11,6 +12,7 @@ use tasks
 use ssh_conn as conn
 
 const int PENDING_CAP = 4194304      // pending 缓冲上限 4MB
+const int REPLAY_CAP = 131072        // 回放上限 128KB（避免切 tab 时写入过多）
 const int LOG_LINES_PER_CHUNK = 200  // 单 chunk 最多写日志行数
 
 var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned
@@ -36,12 +38,23 @@ function view_shell_init() :
     return vs_get(`task_id`, 0)
 }
 
-// view_shell_replay_pending：回放 pending 缓冲并清空
+// view_shell_replay_pending：回放 pending 缓冲并清空（超 REPLAY_CAP 则跳过早期条目，只回放最近部分）
 function view_shell_replay_pending() :
 {
     var list pend = vs_get(`pending`, list_new())
+    var int total = vs_get(`pending_bytes`, 0)
+    var int n = list_size(pend)
     var int i = 0
-    while (i < list_size(pend)) {
+    // 超过回放上限时，跳过早期 chunk（它们已滚出屏幕）
+    if (total > REPLAY_CAP) {
+        var int skipped = 0
+        while (i < n && (total - skipped) > REPLAY_CAP) {
+            var stream chunk = list_get(pend, i)
+            skipped = skipped + stream_size(chunk)
+            i = i + 1
+        }
+    }
+    while (i < n) {
         tui.io_write(list_get(pend, i))
         i = i + 1
     }
@@ -105,14 +118,16 @@ function on_key(keyname) :
 }
 
 // on_focus：清屏 + 设 DECSTBM 内容区（二级防护）+ 回放 pending + 恢复直写
+// 布局：行 0 状态栏、行 1 tab 栏、行 2 分隔线、行 3..rows-2 内容区、行 rows-1 提示栏
+// scroll_region(4, rows-1)：1-based，保护顶部 3 行和底部 1 行
 function on_focus() :
 {
     var int rows = tui.tui_rows()
     tui.io_write(ansi.CLEAR_SCREEN)
-    if (rows >= 5) {
-        tui.io_write(ansi.scroll_region(2, rows - 2))
+    if (rows >= 6) {
+        tui.io_write(ansi.scroll_region(4, rows - 1))
     }
-    tui.io_write(ansi.cursor_to(1, 0))
+    tui.io_write(ansi.cursor_to(3, 0))
     view_shell_replay_pending()
     dict_set(ST, `direct`, 1)
     return 1
@@ -126,7 +141,7 @@ function on_blur() :
     return 1
 }
 
-// on_event：chan_data/chan_ext → 直写或入 pending + 环形日志；close/eof/exit_status → 记日志
+// on_event：chan_data/chan_ext → 直写 + 始终入缓冲 + 环形日志；close/eof/exit_status → 记日志
 function on_event(ev) :
 {
     var string etype = to_string(dict_get(ev, `type`))
@@ -135,9 +150,9 @@ function on_event(ev) :
         if (type_of(data) == `stream` && stream_size(data) > 0) {
             if (vs_get(`direct`, 0) == 1) {
                 tui.io_write(data)
-            } else {
-                view_shell_buffer_pending(data)
             }
+            // 始终缓冲，保证切回 shell 时可回放重建屏幕
+            view_shell_buffer_pending(data)
             view_shell_log_chunk(data)
         }
         return 1

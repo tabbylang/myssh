@@ -1178,6 +1178,35 @@ function agent_hash(path) :
     return agent_nf()
 }
 
+// agent_dir_usage(path) → dict{size(bytes int), count(entries int)} | nf（§7 DIR_USAGE，只读递归用量）
+//   镜像 agent_hash：单 path 入、结构化 dict 出；du/find 由 agent 侧执行，工具缺失时对应项为 0。
+function agent_dir_usage(path) :
+{
+    if (to_string(dict_get(SESSION, `state`)) != `ready`) {
+        return agent_nf()
+    }
+    var list fields = list_new()
+    list_push(fields, proto.proto_field_str(proto.TAG_PATH, to_string(path)))
+    var any resp = agent_request(proto.MSG_DIR_USAGE, fields, 15000)
+    if (type_of(resp) == `notfound`) {
+        return agent_nf()
+    }
+    var dict out = dict_new()
+    var any szv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_SIZE)
+    if (type_of(szv) != `notfound`) {
+        dict_set(out, `size`, proto.proto_val_u64(szv))
+    } else {
+        dict_set(out, `size`, 0)
+    }
+    var any cv = proto.proto_get_field(dict_get(resp, `fields`), proto.TAG_COUNT)
+    if (type_of(cv) != `notfound`) {
+        dict_set(out, `count`, proto.proto_val_u32(cv))
+    } else {
+        dict_set(out, `count`, 0)
+    }
+    return out
+}
+
 // agent_sync_manifest(path, depth) → list[{name,size,mtime,is_dir}] | nf（§9.1 步骤1）
 function agent_sync_manifest(path, depth) :
 {

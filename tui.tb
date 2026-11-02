@@ -16,6 +16,7 @@ var int ROWS = 0
 var list DIRTY = list_new()        // 脏行号集合（每帧重建）
 var int FRAME_MS = 33              // 渲染最小间隔（30fps 上限）
 var int LAST_COMMIT_MS = 0
+var string LAST_BARS_HASH = ``      // shell 透传栏直写的去重标记
 
 // 逃逸键配置（默认 ctrl+] = 单字节 0x1D；config escape_key 可配）
 // 注：ctrl+space(0x00) 在 Windows 会被 VM translate_record 当「无字符键」吞掉（UnicodeChar=NUL），故不作默认；ctrl+] 在两平台均交付非 NUL 单字节。
@@ -302,6 +303,7 @@ function tui_init(size) :
     PREV = list_new()
     list_clear(DIRTY)
     LAST_COMMIT_MS = 0
+    LAST_BARS_HASH = `__invalid__`
     return 1
 }
 
@@ -313,6 +315,7 @@ function tui_resize(size) :
     CURR = tui_blank_frame(ROWS)
     PREV = list_new()
     list_clear(DIRTY)
+    LAST_BARS_HASH = `__invalid__`
     return 1
 }
 
@@ -320,6 +323,7 @@ function tui_resize(size) :
 function tui_force_full() :
 {
     PREV = list_new()
+    LAST_BARS_HASH = `__invalid__`
     return 1
 }
 
@@ -393,26 +397,30 @@ function tui_clear_screen() :
 
 // ==================== §5.6 布局常量与栏渲染 ====================
 
-// 行 0 状态栏；行 1..ROWS-3 内容区；行 ROWS-2 tab 栏；行 ROWS-1 提示栏
+// 行 0 状态栏；行 1 tab 栏；行 2 分隔线；行 3..ROWS-2 内容区；行 ROWS-1 提示栏
 function tui_status_row() :
 {
     return 0
 }
-function tui_content_top() :
+function tui_tab_row() :
 {
     return 1
 }
+function tui_separator_row() :
+{
+    return 2
+}
+function tui_content_top() :
+{
+    return 3
+}
 function tui_content_bottom() :
 {
-    return ROWS - 3
+    return ROWS - 2
 }
 function tui_content_rows() :
 {
-    return ROWS - 3
-}
-function tui_tab_row() :
-{
-    return ROWS - 2
+    return ROWS - 4
 }
 function tui_hint_row() :
 {
@@ -461,34 +469,64 @@ function tui_render_hint(text) :
     return tui_clip(text, COLS)
 }
 
-// tab 栏（行 ROWS-2）：[shell] [files] [tasks] [ports] [agent]，当前高亮
+// tab 栏（行 1）：[Shell] [Files] [Tasks] [Ports] [Agent] … Ctrl+]
 function tui_render_tabs(active) :
 {
     var list names = list_new()
-    list_push(names, `shell`)
-    list_push(names, `files`)
-    list_push(names, `tasks`)
-    list_push(names, `ports`)
-    list_push(names, `agent`)
-    var string bar = ` `
+    list_push(names, `Shell`)
+    list_push(names, `Files`)
+    list_push(names, `Tasks`)
+    list_push(names, `Ports`)
+    list_push(names, `Agent`)
+    var string plain = ` `
+    var string styled = ` `
     var int i = 0
     while (i < list_size(names)) {
         var string nm = to_string(list_get(names, i))
         var string cell = `[` + nm + `]`
+        plain = plain + cell + ` `
         if (active == i + 1) {
-            cell = tui_sgr1(7) + cell + ansi.RESET_SGR
+            styled = styled + tui_sgr1(7) + cell + ansi.RESET_SGR + ` `
+        } else {
+            styled = styled + cell + ` `
         }
-        bar = bar + cell + ` `
         i = i + 1
     }
-    return tui_clip(bar, COLS)
+    // 右侧提示逃逸键
+    var string rhint = ESCAPE_NAME
+    var int vis_w = str_len(plain) + str_len(rhint) + 1
+    var int pad = COLS - vis_w
+    if (pad < 1) {
+        pad = 1
+    }
+    return styled + str_repeat(` `, pad) + rhint + ` `
 }
 
-// tui_frame：组装整帧（ROWS 行）= 状态栏 + 内容区 + tab 栏 + 提示栏
-function tui_frame(content_lines, active_tab, status_text, hint_text) :
+// 逃逸态 tab 栏：整行反显显示快捷键菜单
+function tui_render_tabs_esc() :
+{
+    var string bar = ` 1:Shell  2:Files  3:Tasks  4:Ports  5:Agent  q:退出  esc:取消`
+    return tui_sgr1(7) + tui_clip(bar, COLS) + ansi.RESET_SGR
+}
+
+// 分隔线（行 2）：区分菜单与工作区
+function tui_render_separator() :
+{
+    return str_repeat(`─`, COLS)
+}
+
+// tui_frame：组装整帧（ROWS 行）= 状态栏 + tab 栏 + 分隔线 + 内容区 + 提示栏
+//   esc_active: 0 正常 / 1 逃逸选择态（tab 栏显示快捷键菜单）
+function tui_frame(content_lines, active_tab, status_text, hint_text, esc_active) :
 {
     var list frame = list_new()
     list_push(frame, tui_render_status(status_text))
+    if (esc_active == 1) {
+        list_push(frame, tui_render_tabs_esc())
+    } else {
+        list_push(frame, tui_render_tabs(active_tab))
+    }
+    list_push(frame, tui_render_separator())
     var int crows = tui_content_rows()
     var int i = 0
     while (i < crows) {
@@ -499,9 +537,40 @@ function tui_frame(content_lines, active_tab, status_text, hint_text) :
         list_push(frame, tui_clip(line, COLS))
         i = i + 1
     }
-    list_push(frame, tui_render_tabs(active_tab))
     list_push(frame, tui_render_hint(hint_text))
     return frame
+}
+
+// ==================== §5.7 Shell 透传模式栏直写 ====================
+
+// tui_bars_invalidate：强制下次 tui_draw_bars 重绘（切 tab / resize 时调用）
+function tui_bars_invalidate() :
+{
+    LAST_BARS_HASH = `__invalid__`
+    return 1
+}
+
+// tui_draw_bars：shell 透传模式下直接绘制栏（不经过帧缓冲），用 cursor save/restore 保护光标
+function tui_draw_bars(active_tab, stext, htext, esc_active) :
+{
+    var string hash = to_string(active_tab) + `|` + to_string(esc_active) + `|` + stext + `|` + htext
+    if (hash == LAST_BARS_HASH) {
+        return 0
+    }
+    LAST_BARS_HASH = hash
+    var string out = ansi.CURSOR_SAVE
+    out = out + ansi.cursor_to(0, 0) + ansi.CLEAR_LINE + tui_render_status(stext)
+    out = out + ansi.cursor_to(1, 0) + ansi.CLEAR_LINE
+    if (esc_active == 1) {
+        out = out + tui_render_tabs_esc()
+    } else {
+        out = out + tui_render_tabs(active_tab)
+    }
+    out = out + ansi.cursor_to(2, 0) + ansi.CLEAR_LINE + tui_render_separator()
+    out = out + ansi.cursor_to(ROWS - 1, 0) + ansi.CLEAR_LINE + tui_render_hint(htext)
+    out = out + ansi.CURSOR_RESTORE
+    io_write(out)
+    return 1
 }
 
 // ==================== §7.2 逃逸键三态状态机（纯函数）====================

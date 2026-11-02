@@ -268,6 +268,36 @@ ac.agent_mock_enable()
 var any notready = ac.agent_request(p.MSG_PING, list_new(), 5000)
 check(`request when absent → nf`, type_of(notready) == `notfound`)
 
+// ==================== §1.8b DIR_USAGE wrapper（agent_dir_usage，镜像 §1.7 请求/响应关联）====================
+
+print(`== §1.8b agent_dir_usage → dict{size,count} ==`)
+go_ready()
+ac.agent_mock_take_sent()
+// 预注入 DIR_USAGE 响应（msg_id=1）：OK=1, SIZE=8192 bytes, COUNT=3
+var list du_fields = list_new()
+list_push(du_fields, p.proto_field_u8(p.TAG_OK, 1))
+list_push(du_fields, p.proto_field_u64(p.TAG_SIZE, 8192))
+list_push(du_fields, p.proto_field_u32(p.TAG_COUNT, 3))
+inject_frame(p.MSG_DIR_USAGE, 1, du_fields)
+var any du_resp = ac.agent_dir_usage(`/tmp/x`)
+check(`dir_usage resolved (not nf)`, type_of(du_resp) != `notfound`)
+if (type_of(du_resp) != `notfound`) {
+    eqint(`dir_usage size`, dict_get(du_resp, `size`), 8192)
+    eqint(`dir_usage count`, dict_get(du_resp, `count`), 3)
+}
+// 校验发出的请求帧：DIR_USAGE，msg_id=1，携带 PATH
+var list du_sent = decode_sent_all(ac.agent_mock_take_sent())
+eqint(`dir_usage sent 1 frame`, list_size(du_sent), 1)
+var dict du_qfr = list_get(du_sent, 0)
+eqint(`dir_usage req type`, dict_get(du_qfr, `type`), p.MSG_DIR_USAGE)
+eqint(`dir_usage req msg_id 1`, dict_get(du_qfr, `msg_id`), 1)
+var any du_pv = p.proto_get_field(dict_get(du_qfr, `fields`), p.TAG_PATH)
+eqstr(`dir_usage req PATH`, p.proto_val_str(du_pv), `/tmp/x`)
+// 未就绪（absent）→ 立即 nf
+ac.agent_mock_enable()
+var any du_notready = ac.agent_dir_usage(`/tmp/x`)
+check(`dir_usage when absent → nf`, type_of(du_notready) == `notfound`)
+
 // ==================== §1.9 NTF 路由（msg_id==0）====================
 
 print(`== §1.9 NTF 路由 ==`)

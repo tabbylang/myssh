@@ -27,7 +27,7 @@ function __proto_nf() :
 // ==================== 协议常量 ====================
 
 // agent.sh 脚本版本戳（部署/升级比对，docs/03 §3.5）：与远端 version 文件不一致则重传。
-var string AGENT_VERSION = `0.6.0-m6`
+var string AGENT_VERSION = `0.6.1-m6`
 // 协议版本（HELLO 的 proto_ver 字段，1B）。
 var int PROTO_VERSION = 1
 
@@ -51,6 +51,7 @@ var int MSG_SYNC_MANIFEST = 0x10
 var int MSG_SYNC_DIFF = 0x11
 var int MSG_SYNC_APPLY = 0x12
 var int MSG_NTF = 0x13
+var int MSG_DIR_USAGE = 0x14   // §7 扩展：只读目录用量（du 递归字节 + find 条目计数），响应 {OK, SIZE(bytes), COUNT(entries)}
 
 // ---- tag 语义枚举（docs/03 §5.2 + §7 各消息字段表）----
 // value 形态由 tag 语义决定：路径/文本=UTF-8 字节串；整数=定长 4/8B BE；
@@ -125,6 +126,7 @@ function proto_msg_name(t) :
     if (t == MSG_SYNC_DIFF) { return `SYNC_DIFF` }
     if (t == MSG_SYNC_APPLY) { return `SYNC_APPLY` }
     if (t == MSG_NTF) { return `NTF` }
+    if (t == MSG_DIR_USAGE) { return `DIR_USAGE` }
     return `?` + to_string(t)
 }
 

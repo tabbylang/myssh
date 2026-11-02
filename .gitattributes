@@ -1,0 +1,4 @@
+# agent.sh 会被 agent_client 经 SFTP 原样上传到远端并由 `sh agent.sh` 执行。
+# Windows 上 core.autocrlf=true 会在 checkout 时把 LF 转成 CRLF，导致远端 sh
+# 报 `bad interpreter` 或每行尾 `\r` 语法错误。强制所有 .sh 保持 LF。
+*.sh text eol=lf

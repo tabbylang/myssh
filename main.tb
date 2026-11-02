@@ -22,7 +22,7 @@ use view_agent
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.6.0-m6`
+const string MYSSH_VERSION = `0.6.1-m6`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -142,7 +142,7 @@ function tab_hint() :
     if (ACTIVE_TAB == 5) {
         return ` 1/2/3面板 s选目录 d预览 m模式 ⏎应用 n新建 k终止 l认领 p延迟 b部署 r重试`
     }
-    return ` ` + to_string(dict_get(CFG, `escape_key`)) + ` 逃逸：1-5 切 tab / q 退出`
+    return ``
 }
 
 function offline_hint() :
@@ -246,7 +246,7 @@ function check_resize() :
     tui.tui_resize(sz)
     tui.io_write(ansi.CLEAR_SCREEN)
     if (conn.conn_is_connected() == 1) {
-        conn.conn_window_change(cols, rows - 3)
+        conn.conn_window_change(cols, rows - 4)
     }
     view_on_focus(ACTIVE_TAB)
     if (ACTIVE_TAB != 1) {
@@ -258,15 +258,17 @@ function check_resize() :
 function render_frame() :
 {
     if (OFFLINE == 1) {
-        var list f0 = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint())
+        var list f0 = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint(), ESC_STATE)
         tui.tui_commit(f0)
         return 1
     }
     if (ACTIVE_TAB == 1) {
-        return 0
+        // shell 透传模式：直写三栏（不经帧缓冲），逃逸态时 tab 栏变为菜单
+        tui.tui_draw_bars(ACTIVE_TAB, status_text(), tab_hint(), ESC_STATE)
+        return 1
     }
     var list content = view_render(ACTIVE_TAB)
-    var list f1 = tui.tui_frame(content, ACTIVE_TAB, status_text(), tab_hint())
+    var list f1 = tui.tui_frame(content, ACTIVE_TAB, status_text(), tab_hint(), ESC_STATE)
     tui.tui_commit(f1)
     return 1
 }
@@ -317,7 +319,7 @@ function main_retry() :
 {
     OFFLINE_MSG = `正在重试连接…`
     dict_set(CFG, `cols`, tui.tui_cols())
-    dict_set(CFG, `rows`, tui.tui_rows() - 3)
+    dict_set(CFG, `rows`, tui.tui_rows() - 4)
     var dict res = conn.conn_connect(CFG)
     if (dict_get(res, `ok`) == 1) {
         OFFLINE = 0
@@ -404,7 +406,7 @@ function main_wait_size() :
         list_push(c, ``)
         list_push(c, `  需要至少 80×24，当前 ` + to_string(tui.tui_cols()) + `×` + to_string(tui.tui_rows()) + `。`)
         list_push(c, `  请放大终端窗口，或按 q 退出。`)
-        var list f = tui.tui_frame(c, 0, ` myssh — 终端过小`, `q 退出`)
+        var list f = tui.tui_frame(c, 0, ` myssh — 终端过小`, `q 退出`, 0)
         tui.tui_commit(f)
     }
     return 0
@@ -641,7 +643,7 @@ function run(argv) :
 
     // 6/7/8. 连接 + pty + shell（失败 → 离线页）
     dict_set(CFG, `cols`, tui.tui_cols())
-    dict_set(CFG, `rows`, tui.tui_rows() - 3)
+    dict_set(CFG, `rows`, tui.tui_rows() - 4)
     var dict res = conn.conn_connect(CFG)
     if (dict_get(res, `ok`) != 1) {
         OFFLINE = 1

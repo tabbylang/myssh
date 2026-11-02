@@ -14,6 +14,8 @@ const string CURSOR_SHOW  = `\x1b[?25h`
 const string ALT_ON       = `\x1b[?1049h`                              // 备用屏幕缓冲（框架模式）
 const string ALT_OFF      = `\x1b[?1049l`
 const string MOUSE_OFF    = `\x1b[?1000l\x1b[?1002l\x1b[?1006l`       // 防外部残留设置
+const string CURSOR_SAVE  = `\x1b[s`
+const string CURSOR_RESTORE = `\x1b[u`
 const string RESET_SGR    = `\x1b[0m`
 
 // 滚动区域 DECSTBM：`\x1b[<top>;<bot>r`（1 基，含端点）——view_shell 透传二级防护

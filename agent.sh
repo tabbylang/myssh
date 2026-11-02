@@ -13,7 +13,7 @@
 LC_ALL=C
 export LC_ALL
 
-AGENT_VERSION="0.6.0-m6"
+AGENT_VERSION="0.6.1-m6"
 PROTO_VERSION=1
 
 HOME_DIR="${HOME:-.}"
@@ -24,7 +24,7 @@ TASK_DIR="$AGENT_DIR/tasks"
 MSG_HELLO=1; MSG_NOOP=2; MSG_PING=3; MSG_PONG=4; MSG_STAT=5; MSG_HASH=6
 MSG_LIST=7; MSG_READ_CHUNK=8; MSG_WRITE_CHUNK=9; MSG_TASK_START=10; MSG_TASK_LIST=11
 MSG_TASK_STATUS=12; MSG_TASK_LOG=13; MSG_TASK_STOP=14; MSG_RPC=15
-MSG_SYNC_MANIFEST=16; MSG_SYNC_DIFF=17; MSG_SYNC_APPLY=18; MSG_NTF=19
+MSG_SYNC_MANIFEST=16; MSG_SYNC_DIFF=17; MSG_SYNC_APPLY=18; MSG_NTF=19; MSG_DIR_USAGE=20
 
 # ---- tag（§5.2）----
 TAG_PROTO_VER=1; TAG_AGENT_VER=2; TAG_CAPS=3; TAG_NONCE=4; TAG_PATH=5; TAG_SIZE=6
@@ -330,6 +330,32 @@ on_hash() {
     send_frame "$MSG_HASH" "$F_MSGID"
 }
 
+# §7 扩展：只读目录用量。du -sk 递归字节（1024B 块 ×1024）+ find 后代计数；工具缺失则该项降级为 0。
+#   复用既有 tag：PATH(入)/OK/SIZE(bytes)/COUNT(entries)，无需新增 tag。
+on_dir_usage() {
+    _p=$(field_str "$TAG_PATH")
+    if ! valid_path "$_p"; then send_err "$MSG_DIR_USAGE" "$F_MSGID" "bad path"; return; fi
+    if [ ! -d "$_p" ]; then send_err "$MSG_DIR_USAGE" "$F_MSGID" "not a directory"; return; fi
+    # du -sk 首字段为 KB（GNU/busybox 均支持 -s -k）；set -- 按 IFS 拆分，兼容 tab/空格分隔
+    _kb=$(du -sk "$_p" 2>/dev/null | head -1)
+    set -- $_kb
+    _kb="$1"
+    case "$_kb" in (*[!0-9]*|'') _kb=0 ;; esac
+    _sz=$(( _kb * 1024 ))
+    # find 列出自身+后代，减 1 得后代数（不依赖 GNU 的 -mindepth）
+    _n=0
+    if [ "$HAVE_FIND" = "1" ]; then
+        _n=$(find "$_p" 2>/dev/null | wc -l | tr -d '[:space:]')
+        case "$_n" in (*[!0-9]*|'') _n=0 ;; esac
+        [ "$_n" -gt 0 ] && _n=$(( _n - 1 ))
+    fi
+    fb_reset
+    fb_add_u8 "$TAG_OK" 1
+    fb_add_u64 "$TAG_SIZE" "$_sz"
+    fb_add_u32 "$TAG_COUNT" "$_n"
+    send_frame "$MSG_DIR_USAGE" "$F_MSGID"
+}
+
 # 目录清单（LIST / SYNC_MANIFEST 同构）：find + stat，逐项 ENTRY 子 TLV
 emit_listing() {  # $1=type $2=msg_id $3=path $4=depth
     _ty="$1"; _mid="$2"; _base="$3"; _depth="$4"
@@ -341,7 +367,7 @@ emit_listing() {  # $1=type $2=msg_id $3=path $4=depth
         while IFS= read -r _f; do
             [ -n "$_f" ] || continue
             _rel="${_f#$_base/}"
-            case "$_rel" in (*"$(printf '\012')"*|*"$(printf '\015')"*) continue ;; esac
+            valid_path "$_rel" || continue
             sub_reset
             sub_add_str "$TAG_NAME" "$_rel"
             if [ -d "$_f" ]; then
@@ -589,6 +615,7 @@ handle_frame() {  # $1=十进制字节文本
         16) on_sync_manifest ;;
         17) on_sync_diff ;;
         18) on_sync_apply ;;
+        20) on_dir_usage ;;
         *) on_unknown ;;
     esac
 }

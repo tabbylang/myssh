@@ -55,7 +55,7 @@ check(`name unknown`, p.proto_msg_name(0xFE) == `?254`)
 print(`== 常量 ==`)
 check(`PROTO_VERSION==1`, p.PROTO_VERSION == 1)
 check(`AGENT_VERSION nonempty`, str_byte_len(p.AGENT_VERSION) > 0)
-check(`MSG range 0x01..0x13`, p.MSG_HELLO == 1 && p.MSG_NTF == 0x13)
+check(`MSG range 0x01..0x14`, p.MSG_HELLO == 1 && p.MSG_NTF == 0x13 && p.MSG_DIR_USAGE == 0x14)
 
 print(`== 空帧精确布局 ==`)
 // HELLO(0x01) msg_id=0 fc=0 → 01 00000000 0000
@@ -72,7 +72,7 @@ eqhex(`ping frame`, hexof(fp), `030000000100010400000004aabbccdd`)
 
 print(`== 全 msg_type 往返 ==`)
 var int t = 1
-while (t <= 0x13) {
+while (t <= 0x14) {
     var list fs = list_new()
     list_push(fs, p.proto_field_str(p.TAG_PATH, `/tmp/x`))
     var stream fr = p.proto_build_frame(t, 100 + t, fs)
@@ -85,6 +85,22 @@ while (t <= 0x13) {
     }
     t = t + 1
 }
+
+print(`== DIR_USAGE(0x14) 结构化响应往返 ==`)
+eqstr(`msg_name DIR_USAGE`, p.proto_msg_name(p.MSG_DIR_USAGE), `DIR_USAGE`)
+var list duf = list_new()
+list_push(duf, p.proto_field_u8(p.TAG_OK, 1))
+list_push(duf, p.proto_field_u64(p.TAG_SIZE, 4096))
+list_push(duf, p.proto_field_u32(p.TAG_COUNT, 2))
+var stream dur = p.proto_build_frame(p.MSG_DIR_USAGE, 77, duf)
+var any dup = p.proto_parse_frame(dur)
+check(`dir_usage parsed`, type_of(dup) != `notfound`)
+var list dfields = dict_get(dup, `fields`)
+check(`dir_usage type`, dict_get(dup, `type`) == p.MSG_DIR_USAGE)
+check(`dir_usage msg_id`, dict_get(dup, `msg_id`) == 77)
+check(`dir_usage ok`, p.proto_val_u8(p.proto_get_field(dfields, p.TAG_OK)) == 1)
+check(`dir_usage size`, p.proto_val_u64(p.proto_get_field(dfields, p.TAG_SIZE)) == 4096)
+check(`dir_usage count`, p.proto_val_u32(p.proto_get_field(dfields, p.TAG_COUNT)) == 2)
 
 print(`== msg_id 回带（边界值）==`)
 var list ids = list_new()
@@ -136,14 +152,14 @@ list_push(caps, p.proto_field_u8(p.TAG_OK, 1))
 list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
 var list hf = list_new()
 list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
-list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `0.6.0-m6`))
+list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, p.AGENT_VERSION))
 list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
 var stream hfr = p.proto_build_frame(p.MSG_HELLO, 0, hf)
 var any hpr = p.proto_parse_frame(hfr)
 check(`hello parsed`, type_of(hpr) != `notfound`)
 var list hfields = dict_get(hpr, `fields`)
 check(`hello proto_ver`, p.proto_val_u8(p.proto_get_field(hfields, p.TAG_PROTO_VER)) == 1)
-eqstr(`hello agent_ver`, p.proto_val_str(p.proto_get_field(hfields, p.TAG_AGENT_VER)), `0.6.0-m6`)
+eqstr(`hello agent_ver`, p.proto_val_str(p.proto_get_field(hfields, p.TAG_AGENT_VER)), p.AGENT_VERSION)
 var any caps_val = p.proto_get_field(hfields, p.TAG_CAPS)
 check(`caps present`, type_of(caps_val) != `notfound`)
 var any sub = p.proto_decode_fields(caps_val)
