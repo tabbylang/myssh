@@ -268,6 +268,10 @@ function crypto_hostkey_proposals() :
     }
     if (dict_has(CAPS, `rsa_verify`)) {
         list_push(out, `rsa-sha2-256`)
+        // 遗留 ssh-rsa（SHA-1 主机密钥签名，RFC 4253 §6.6）：置于最后，仅为兼容
+        // 老服务器（如 dropbear < 2020.79，只提议 ssh-rsa/ssh-dss，无 rsa-sha2-256/ed25519）。
+        // 现代 OpenSSH 默认已禁用，但保留可连通性；rsa_verify 内置支持 `sha1`。
+        list_push(out, `ssh-rsa`)
     }
     return out
 }
@@ -381,6 +385,14 @@ function crypto_hostkey_verify(hk, msg, sigblob) :
         dict_set(key, `n`, dict_get(hk, `n`))
         dict_set(key, `e`, dict_get(hk, `e`))
         return rsa_verify(key, msg, sig, `sha256`)
+    }
+    if (algo == `ssh-rsa`) {
+        // 遗留 RSA-SHA1 主机密钥（RFC 4253 §6.6）：blob 布局与 rsa-sha2-256 同（e‖n），
+        // 仅签名摘要为 SHA-1。兼容 dropbear < 2020.79 等只提供 ssh-rsa 的老服务器。
+        var dict key1 = dict_new()
+        dict_set(key1, `n`, dict_get(hk, `n`))
+        dict_set(key1, `e`, dict_get(hk, `e`))
+        return rsa_verify(key1, msg, sig, `sha1`)
     }
     throw `crypto_hostkey_verify: 白名单外主机密钥算法 ` + algo
 }
@@ -691,8 +703,17 @@ function crypto_peek_len(dir, rxbuf) :
     if (to_bool(dict_get(ds, `etm`))) {
         return bit_and(list_read_be32(rxbuf, 0), 0xFFFFFFFF)
     }
+    // 非 etm：length 是密文，须解密前 4 字节。rxbuf 可能是 list（transport 读泵传
+    // list_slice 结果）或 stream（单测传 seal 产物）；stream_slice 仅接受 stream，
+    // 故按类型取前 4 字节（仿 transport_slice），否则对 list 误切会得到错误字节 → 解出 length=0。
+    var stream head4 = stream_new()
+    if (type_of(rxbuf) == `stream`) {
+        head4 = stream_slice(rxbuf, 0, 4)
+    } else {
+        head4 = list_to_stream(list_slice(rxbuf, 0, 4))
+    }
     var stream ctr = dict_get(ds, `ctr`)
-    var stream first4 = aes_ctr_crypt(dict_get(ds, `key`), ctr, stream_slice(rxbuf, 0, 4))
+    var stream first4 = aes_ctr_crypt(dict_get(ds, `key`), ctr, head4)
     return bit_and(list_read_be32(first4, 0), 0xFFFFFFFF)
 }
 

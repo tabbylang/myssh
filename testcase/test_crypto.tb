@@ -192,11 +192,19 @@ function roundtrip_ctr_nonetm() :
         var stream wire = c.crypto_seal(`c2s`, seq, pl, body)
         var int whole = c.crypto_whole_packet_len(`c2s`, pl)
         var int peek = c.crypto_peek_len(`s2c`, wire)
+        // 生产读泵传的是 list_slice 结果（list），非 stream；回归覆盖 list 入参路径
+        // （曾因 stream_slice 对 list 误切 → 解出 length=0，dropbear aes256-ctr+非etm 现场触发）
+        var list wlist = list_new()
+        list_extend(wlist, wire)
+        var int peek_l = c.crypto_peek_len(`s2c`, list_slice(wlist, 0, 16))
         var any opened = c.crypto_open(`s2c`, seq, pl, wire)
         if (type_of(opened) == `notfound`) {
             allok = false
         } else {
             if (peek != pl) {
+                allok = false
+            }
+            if (peek_l != pl) {
                 allok = false
             }
             if (whole != stream_size(wire)) {

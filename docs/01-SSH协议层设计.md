@@ -178,7 +178,7 @@ function crypto_probe() :
 | 类别 | 静态偏好顺序（平台无关） | 生成的提议 |
 |---|---|---|
 | kex | `curve25519-sha256`（，`curve25519-sha256@libssh.org` 别名作服务端匹配兜底），`ecdh-sha2-nistp256` | ∩ CAPS |
-| host key | `ssh-ed25519`，`ecdsa-sha2-nistp256`，`rsa-sha2-256` | ∩ CAPS |
+| host key | `ssh-ed25519`，`ecdsa-sha2-nistp256`，`rsa-sha2-256`，`ssh-rsa`（遗留 SHA-1，置末位仅为兼容老服务器如 dropbear < 2020.79） | ∩ CAPS |
 | cipher | `aes256-gcm@openssh.com`，`aes256-ctr` | ∩ CAPS |
 | mac | `hmac-sha2-256-etm@openssh.com`，`hmac-sha2-256` | 恒两项（内置 hmac_sha256；**禁用 hmac-sha1**，因 VM 缺陷） |
 | compression | `none`（v1 仅提议 `none`；zlib 能力已内置，`zlib@openssh.com` 压缩路径留待后续里程碑） | 恒 `none` |
@@ -189,7 +189,7 @@ function crypto_probe() :
 
 function crypto_cipher_proposals() : { ... }        // → list[string]（恒两项 ∩ CAPS）
 function crypto_kex_proposals() : { ... }           // 恒两项：curve25519-sha256, ecdh-sha2-nistp256（∩ CAPS）
-function crypto_hostkey_proposals() : { ... }       // 恒三项：ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256（∩ CAPS）
+function crypto_hostkey_proposals() : { ... }       // 恒四项：ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256, ssh-rsa（遗留 SHA-1 置末，∩ CAPS）
 function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_sha256，禁用 hmac-sha1）
 ```
 
@@ -207,7 +207,7 @@ function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_s
 | X25519（curve25519 KEX） | 内置 `x25519_keygen` / `x25519_ecdh` | 跨平台纯 C，恒可用 |
 | ECDSA-P256（主机密钥验签/用户密钥签名） | 内置 `ec_p256_sign` / `ec_p256_verify` | 语义即 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4），与 SSH ecdsa-sha2-nistp256 一致；产出 raw 64B r‖s，wire mpint32 转换见 §2.3 |
 | Ed25519（主机密钥验签/用户密钥签名） | 内置 `ed25519_keygen` / `ed25519_sign` / `ed25519_verify` | 跨平台纯 C，恒可用 |
-| RSA-SHA2-256（主机密钥验签） | 内置 `rsa_verify`（+`rsa_import_pkcs8`） | 跨平台纯 C |
+| RSA-SHA2-256 / RSA-SHA1（主机密钥验签） | 内置 `rsa_verify`（+`rsa_import_pkcs8`） | 跨平台纯 C；`rsa-sha2-256` 用 `sha256`，遗留 `ssh-rsa` 用 `sha1`（兼容 dropbear < 2020.79 等只提供 ssh-rsa 的老服务器） |
 | AES-256-GCM / AES-256-CTR | 内置 `aes_256_gcm_encrypt/decrypt` / `aes_ctr_crypt` | 见 §3.4 |
 | SHA-512 / HMAC-SHA-512 / HKDF | 内置 `sha512` / `hmac_sha512_bytes` / `hkdf_sha256` | 供密钥推导与未来 `hmac-sha2-512`/`rsa-sha2-512` 扩展 |
 | bcrypt_pbkdf（有口令私钥 KDF） | 内置 `bcrypt_pbkdf` | openssh-key-v1 有口令私钥解密，见 §8.2 |
@@ -239,6 +239,7 @@ function hostkey_verify(algo, pub, msg, sig) : { ... }
     //   ecdsa-sha2-nistp256：内置 ec_p256_verify(Q65, msg=H, sig64)   // sig64 = r(32)‖s(32) raw；语义 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4）；wire mpint32↔raw64 见 §2.3
     //   ssh-ed25519：内置 ed25519_verify(pub32, msg, sig64)
     //   rsa-sha2-256：内置 rsa_verify(key, msg, sig, `sha256`)
+    //   ssh-rsa（遗留）：内置 rsa_verify(key, msg, sig, `sha1`)；blob 布局同 rsa-sha2-256
 ```
 
 ### 3.4 按包加解密门面（两后端）
@@ -581,13 +582,14 @@ H = SHA-256( string(V_C) || string(V_S) ||
 
 ### 5.3 主机密钥验签（RFC 5656 §5 / RFC 8709 / RFC 8332）
 
-K_S 与 H_sig 均为「string(algo) || string(算法相关负载)」结构，algo ∈ 白名单三种之一：
+K_S 与 H_sig 均为「string(algo) || string(算法相关负载)」结构，algo ∈ 白名单四种之一：
 
 | algo（协商结果） | K_S 负载 | H_sig 负载 | 验签（ecdsa / ed25519 / rsa 全部内置，跨平台纯 C） |
 |---|---|---|---|
 | `ecdsa-sha2-nistp256` | string(`nistp256`) ‖ string(Q 65B 非压缩点) | string(r mpint) ‖ string(s mpint)（RFC 5656 §3.1.2，无 DER 包裹） | 内置 `ec_p256_verify(Q65, msg=H, sig64)`（跨平台纯 C；语义 ECDSA(SHA-256(H))，RFC 5656 §6.2.1/§4；wire 侧 raw 64B r‖s ↔ mpint 转换见 §2.3） |
 | `ssh-ed25519` | pub 32B | sig 64B = r‖s（RFC 8709） | 内置 `ed25519_verify(pub32, msg=H, sig64)`（跨平台纯 C） |
 | `rsa-sha2-256` | string(e mpint) ‖ string(n mpint)（RFC 4253 §6.6 ssh-rsa 布局） | PKCS#1 v1.5 签名（RFC 8332 §3，SHA-256） | 内置 `rsa_verify(key, msg=H, sig, `sha256`)`（跨平台纯 C） |
+| `ssh-rsa`（遗留） | 同 `rsa-sha2-256`（RFC 4253 §6.6） | PKCS#1 v1.5 签名，摘要为 **SHA-1**（RFC 4253） | 内置 `rsa_verify(key, msg=H, sig, `sha1`)`（跨平台纯 C）；仅为兼容 dropbear < 2020.79 等只提供 ssh-rsa 的老服务器，提议时置末位 |
 
 统一流程：
 
