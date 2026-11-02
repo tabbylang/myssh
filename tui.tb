@@ -563,11 +563,34 @@ function tui_render_tabs(active) :
     return styled + str_repeat(` `, pad) + rhint + ` `
 }
 
-// 逃逸态 tab 栏：整行反显显示快捷键菜单
+// 逃逸态 tab 栏：正常视频菜单 [Shell][Files][Tasks][Ports][Agent][Quit]，仅各项首字母反色高亮供首字母选择
 function tui_render_tabs_esc() :
 {
-    var string bar = ` 1:Shell  2:Files  3:Tasks  4:Ports  5:Agent  q:退出  esc:取消`
-    return tui_sgr1(7) + tui_clip(bar, COLS) + ansi.RESET_SGR
+    var list names = list_new()
+    list_push(names, `Shell`)
+    list_push(names, `Files`)
+    list_push(names, `Tasks`)
+    list_push(names, `Ports`)
+    list_push(names, `Agent`)
+    list_push(names, `Quit`)
+    var string REV = tui_sgr1(7)          // 反显：仅高亮各项首字母
+    var string RST = ansi.RESET_SGR
+    var string styled = ` `
+    var int vis_w = 1                     // 可见宽（全 ASCII → 码点数 == 显示列）
+    var int i = 0
+    while (i < list_size(names)) {
+        var string nm = to_string(list_get(names, i))
+        var string first = str_sub(nm, 0, 1)
+        var string rest = str_sub(nm, 1, str_len(nm) - 1)
+        styled = styled + `[` + REV + first + RST + rest + `] `
+        vis_w = vis_w + str_len(nm) + 3
+        i = i + 1
+    }
+    var int pad = COLS - vis_w
+    if (pad < 0) {
+        pad = 0
+    }
+    return styled + str_repeat(` `, pad) + RST
 }
 
 // 分隔线（行 2）：区分菜单与工作区
@@ -724,11 +747,29 @@ function tui_route_key(raw, mode, esc_state) :
     if (type_of(name) != `notfound`) {
         kn = to_string(name)
     }
-    if (kn == `1` || kn == `2` || kn == `3` || kn == `4` || kn == `5`) {
-        list_push(actions, tui_act_tab(str_to_int(kn)))
+    // 首字母选菜单（大小写均可）：s/f/t/p/a 切对应 tab，q 退出（Quit）
+    var string kl = str_lower(kn)
+    if (kl == `s`) {
+        list_push(actions, tui_act_tab(1))
         return tui_route_result(actions, 0)
     }
-    if (kn == `q`) {
+    if (kl == `f`) {
+        list_push(actions, tui_act_tab(2))
+        return tui_route_result(actions, 0)
+    }
+    if (kl == `t`) {
+        list_push(actions, tui_act_tab(3))
+        return tui_route_result(actions, 0)
+    }
+    if (kl == `p`) {
+        list_push(actions, tui_act_tab(4))
+        return tui_route_result(actions, 0)
+    }
+    if (kl == `a`) {
+        list_push(actions, tui_act_tab(5))
+        return tui_route_result(actions, 0)
+    }
+    if (kl == `q`) {
         list_push(actions, tui_act(`exit`))
         return tui_route_result(actions, 0)
     }
