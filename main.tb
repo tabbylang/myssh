@@ -140,7 +140,8 @@ function tab_hint() :
         return ` ↑↓选 a添加 e编辑 d删除 ⏎启停 r刷新`
     }
     if (ACTIVE_TAB == 5) {
-        return ` 1/2/3面板 s选目录 d预览 m模式 ⏎应用 n新建 k终止 l认领 p延迟 b部署 r重试`
+        // agent tab：提示栏随当前子面板/视图态动态生成（委托视图，docs/02 §6.0）
+        return view_agent.hint()
     }
     return ``
 }

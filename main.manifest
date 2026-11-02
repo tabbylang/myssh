@@ -27,3 +27,7 @@ mod=view_files
 mod=view_tasks
 mod=view_ports
 mod=view_agent
+mod=agent_ui
+mod=agent_panel_sync
+mod=agent_panel_task
+mod=agent_panel_rpc

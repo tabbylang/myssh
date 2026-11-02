@@ -1,487 +1,36 @@
-// view_agent.tb — L2 agent tab（docs/02 §6.5）三子面板 + 缺席降级（docs/03 §12.2）。
+// view_agent.tb — L2 agent tab（docs/02 §6.5）协调器 + 缺席降级（docs/03 §12.2）。
+//
+// 结构（多文件拆分，便于扩展新子面板）：
+//   agent_ui         共享状态 ST + 纯助手（补齐/开窗/切分/diff 格式化/标签/RPC 解析）+ 共享导航/数据访问
+//   agent_panel_sync 「同步」子面板：render_body/key/hint + 动作
+//   agent_panel_task 「任务」子面板：render_body/key/hint + 动作
+//   agent_panel_rpc  「RPC」子面板：render_body/key/hint + 动作
+//   view_agent（本文件）协调器：视图协议（render/on_key/on_focus/on_blur/on_event/hint）+ 面板注册分派
+//     + 跨面板共享的行输入态/确认态 + 缺席降级页。
+//   新增子面板 = 新增一个 agent_panel_*.tb（导出 render_body/key/hint）+ 在本文件注册分派一处。
 //
 // 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
 //   内嵌转义会破坏宽度计算，故光标用 ▸ / 输入光标 ▉ 标记而非反显）；on_key(keyname)；
-//   on_focus/on_blur/on_event。三态（browse|input|confirm）渲染长度恒等于 tui_content_rows()。
+//   on_focus/on_blur/on_event；hint()→当前子面板/视图态对应的底部按键说明（main.tab_hint 委托）。
+//   三态（browse|input|confirm）渲染长度恒等于 tui_content_rows()。
 //
-// 依赖：tui（尺寸/强制全刷）、agent_client（会话快照 + tasks/RPC/sync 三族高层 op）、tasks（同源快照）。
-// 状态：ST dict（panel/view/cursor/top/inputbuf/inputpos/inputprompt/pending_action/pending_id/
-//   confirm_text/msg/local_dir/remote_dir/sync_mode/diff_list/diff_ready/rpc_log）。
+// 依赖：tui（尺寸/强制全刷）、agent_ui（状态+助手）、agent_panel_*（三子面板）、agent_client（会话快照）。
+// 键位（docs/02 §6.5）：1/2/3·tab 切面板；各面板键位见其 hint()；缺席页 b 一键部署 · r 重试。
 //
-// 键位（docs/02 §6.5）：1/2/3·tab 切面板；
-//   [同步] s 选目录 · d 差异预览 · m 切模式 · ⏎ 应用（含删除→确认框；冲突跳过并计数）· ↑↓ 选；
-//   [任务] n 新建（行输入→TASK_START）· k 终止（置 stop_flag，agent_poll 发 TASK_STOP）· l 认领列表 · ↑↓ 选；
-//   [RPC]  i/⏎ 行输入 `cmd 参数`→响应尾随 · p PING 往返延迟；
-//   缺席页 b 一键部署 · r 重试。
-//
-// 偏离记录：①行输入/确认渲染在内容区底部（同 view_ports/view_files——提示栏由 main.tab_hint 拥有）；
-//   ②本地无 mtime/perms（仅 file_size/dir_list），diff 降级为 size 比较（hash 留空→size 相等即 skip，
-//     docs/03 §9.3 v1 缺口）；③同步字节面走 SFTP（agent_sync_upload/download），mock 下返回 nf，
-//     故离线「应用」仅计数不真搬字节（live-only，属 test_agent_live）；④CJK 双宽未特判（v1 接受）。
+// 偏离记录：①行输入/确认渲染在内容区底部（同 view_ports/view_files——提示栏由 main.tab_hint 拥有，
+//   tab 5 起委托本模块 hint() 按子面板动态生成）；②本地无 mtime/perms（仅 file_size/dir_list），
+//   diff 降级为 size 比较（hash 留空→size 相等即 skip，docs/03 §9.3 v1 缺口）；③同步字节面走 SFTP
+//   （agent_sync_upload/download），mock 下返回 nf，故离线「应用」仅计数不真搬字节（live-only）；
+//   ④CJK 双宽未特判（v1 接受）。
 
 use tui
+use agent_ui as va
+use agent_panel_sync as psync
+use agent_panel_task as ptask
+use agent_panel_rpc as prpc
 use agent_client as ac
-use tasks
 
-var dict ST = dict_new()
-var dict __VA_NF_SRC = dict_new()
-var int VA_SYNC_DEPTH = 30        // 本地/远端清单遍历深度（§9.1）
-var int VA_RPC_LOG_CAP = 200      // RPC 尾随日志环形上限
-
-// ==================== 惰性状态存取 ====================
-
-function va_get(key, dflt) :
-{
-    if (dict_has(ST, key)) {
-        return dict_get(ST, key)
-    }
-    return dflt
-}
-
-function va_set(key, val) :
-{
-    dict_set(ST, key, val)
-    return 0
-}
-
-function va_nf() :
-{
-    return dict_get(__VA_NF_SRC, `__va_missing__`)
-}
-
-function va_ensure() :
-{
-    if (dict_has(ST, `init`)) {
-        return 0
-    }
-    dict_set(ST, `init`, 1)
-    va_set(`panel`, `sync`)
-    va_set(`view`, `browse`)
-    va_set(`cursor`, 0)
-    va_set(`top`, 0)
-    va_set(`inputbuf`, ``)
-    va_set(`inputpos`, 0)
-    va_set(`inputprompt`, ``)
-    va_set(`pending_action`, ``)
-    va_set(`pending_id`, -1)
-    va_set(`confirm_text`, ``)
-    va_set(`msg`, ``)
-    va_set(`local_dir`, `./src`)
-    va_set(`remote_dir`, `~/app/src`)
-    va_set(`sync_mode`, 0)
-    va_set(`diff_list`, list_new())
-    va_set(`diff_ready`, 0)
-    va_set(`rpc_log`, list_new())
-    return 0
-}
-
-// ==================== 纯函数（离线可测）====================
-
-// va_pad：按码点宽度补齐/截断（CJK 双宽未特判，v1 接受）
-function va_pad(str, width) :
-{
-    var string t = to_string(str)
-    var int n = str_len(t)
-    if (n >= width) {
-        return str_sub(t, 0, width)
-    }
-    return t + str_repeat(` `, width - n)
-}
-
-// va_window：给定光标/当前 top/可视行数/总数 → 调整后的 top（保证光标可见）
-function va_window(cursor, top, nrows, total) :
-{
-    var int nr = nrows
-    if (nr <= 0) {
-        nr = 1
-    }
-    var int t = top
-    if (t < 0) {
-        t = 0
-    }
-    if (total <= nr) {
-        return 0
-    }
-    if (cursor < t) {
-        t = cursor
-    }
-    if (cursor >= t + nr) {
-        t = cursor - nr + 1
-    }
-    if (t + nr > total) {
-        t = total - nr
-    }
-    if (t < 0) {
-        t = 0
-    }
-    return t
-}
-
-function va_all_digits(str) :
-{
-    var string t = to_string(str)
-    if (str_len(t) == 0) {
-        return 0
-    }
-    var int i = 0
-    while (i < str_len(t)) {
-        var string c = str_char_at(t, i)
-        if (c < `0` || c > `9`) {
-            return 0
-        }
-        i = i + 1
-    }
-    return 1
-}
-
-// va_is_named_key：导航/功能/控制键 → 1（不作为文本插入行输入）
-function va_is_named_key(kn) :
-{
-    var string k = to_string(kn)
-    if (str_starts_with(k, `ctrl+`)) {
-        return 1
-    }
-    if (str_starts_with(k, `alt+`)) {
-        return 1
-    }
-    if (str_len(k) >= 2 && str_char_at(k, 0) == `f`) {
-        if (va_all_digits(str_sub(k, 1, str_len(k) - 1))) {
-            return 1
-        }
-    }
-    if (k == `up` || k == `down` || k == `left` || k == `right`) {
-        return 1
-    }
-    if (k == `home` || k == `end` || k == `pgup` || k == `pgdn`) {
-        return 1
-    }
-    if (k == `insert` || k == `delete` || k == `enter` || k == `backspace`) {
-        return 1
-    }
-    if (k == `tab` || k == `esc`) {
-        return 1
-    }
-    return 0
-}
-
-// va_split_first_space：按首个空格切分 → [head, tail]（无空格 → [line, ``]）
-function va_split_first_space(line) :
-{
-    var string t = to_string(line)
-    var int n = str_len(t)
-    var int i = 0
-    while (i < n) {
-        if (str_char_at(t, i) == ` `) {
-            var list r = list_new()
-            list_push(r, str_sub(t, 0, i))
-            list_push(r, str_sub(t, i + 1, n - i - 1))
-            return r
-        }
-        i = i + 1
-    }
-    var list r2 = list_new()
-    list_push(r2, t)
-    list_push(r2, ``)
-    return r2
-}
-
-// va_split_spaces：按空格切分为 token 列表（跳过空 token）——RPC argv 用
-function va_split_spaces(str) :
-{
-    var list out = list_new()
-    var list parts = str_split(to_string(str), ` `)
-    var int i = 0
-    while (i < list_size(parts)) {
-        var string p = str_trim(to_string(list_get(parts, i)))
-        if (str_byte_len(p) > 0) {
-            list_push(out, p)
-        }
-        i = i + 1
-    }
-    return out
-}
-
-// va_diff_mark：diff 动作码 → 行尾标记（docs/02 §6.5 同步预览）
-function va_diff_mark(action) :
-{
-    var string a = to_string(action)
-    if (a == `upload`) {
-        return `↑上传`
-    }
-    if (a == `download`) {
-        return `↓下载`
-    }
-    if (a == `delete_remote`) {
-        return `-删远端`
-    }
-    if (a == `delete_local`) {
-        return `-删本地`
-    }
-    if (a == `conflict`) {
-        return `!冲突`
-    }
-    if (a == `skip`) {
-        return `·跳过`
-    }
-    return `?` + a
-}
-
-// va_size_disp：字节数 → 展示串（-1 表示该端不存在 → `-`）
-function va_size_disp(n) :
-{
-    var int v = to_int(n)
-    if (v < 0) {
-        return `-`
-    }
-    return tasks.format_bytes(v)
-}
-
-// va_diff_line：一条 diff 条目 → 表格行（marker + 路径 + 本地大小 + 远端大小 + 动作标记）
-function va_diff_line(entry, marker) :
-{
-    var string path = to_string(dict_get(entry, `path`))
-    var string ls = va_size_disp(dict_get(entry, `local_size`))
-    var string rs = va_size_disp(dict_get(entry, `remote_size`))
-    var string act = va_diff_mark(dict_get(entry, `action`))
-    return marker + va_pad(path, 30) + va_pad(ls, 10) + va_pad(rs, 10) + act
-}
-
-// va_diff_counts：diff 列表 → [upload, download, delete(远+本), conflict, skip]
-function va_diff_counts(dlist) :
-{
-    var int up = 0
-    var int down = 0
-    var int del = 0
-    var int conf = 0
-    var int skip = 0
-    var int i = 0
-    while (i < list_size(dlist)) {
-        var string a = to_string(dict_get(list_get(dlist, i), `action`))
-        if (a == `upload`) {
-            up = up + 1
-        }
-        if (a == `download`) {
-            down = down + 1
-        }
-        if (a == `delete_remote` || a == `delete_local`) {
-            del = del + 1
-        }
-        if (a == `conflict`) {
-            conf = conf + 1
-        }
-        if (a == `skip`) {
-            skip = skip + 1
-        }
-        i = i + 1
-    }
-    var list out = list_new()
-    list_push(out, up)
-    list_push(out, down)
-    list_push(out, del)
-    list_push(out, conf)
-    list_push(out, skip)
-    return out
-}
-
-function va_diff_summary(dlist) :
-{
-    var list c = va_diff_counts(dlist)
-    return `上传 ` + to_string(list_get(c, 0)) + `  下载 ` + to_string(list_get(c, 1)) + `  删除 ` + to_string(list_get(c, 2)) + `  冲突 ` + to_string(list_get(c, 3)) + `  跳过 ` + to_string(list_get(c, 4))
-}
-
-// va_state_disp：会话状态 → 中文标签
-function va_state_disp(st) :
-{
-    var string s = to_string(st)
-    if (s == `absent`) {
-        return `缺席`
-    }
-    if (s == `deploying`) {
-        return `部署中`
-    }
-    if (s == `starting`) {
-        return `启动中`
-    }
-    if (s == `ready`) {
-        return `就绪`
-    }
-    return s
-}
-
-// va_task_line：一条远端任务 → 表格行（marker + #id + 命令 + 状态 + PID）
-function va_task_line(tsk, marker) :
-{
-    var int id = to_int(dict_get(tsk, `id`))
-    var string title = to_string(dict_get(tsk, `title`))
-    var string st = to_string(dict_get(tsk, `state`))
-    var int pid = to_int(dict_get(tsk, `pid`))
-    var string pidstr = `-`
-    if (pid > 0) {
-        pidstr = to_string(pid)
-    }
-    return marker + va_pad(`#` + to_string(id), 6) + va_pad(title, 30) + va_pad(st, 8) + pidstr
-}
-
-// va_rpc_lookup：白名单命令名 → cmd_id | -1（docs/03 §10.1）
-function va_rpc_lookup(name) :
-{
-    var string n = to_string(name)
-    if (n == `sys_info`) {
-        return ac.RPC_SYS_INFO
-    }
-    if (n == `disk` || n == `disk_usage`) {
-        return ac.RPC_DISK_USAGE
-    }
-    if (n == `mem` || n == `mem_usage`) {
-        return ac.RPC_MEM_USAGE
-    }
-    if (n == `net` || n == `net_listen`) {
-        return ac.RPC_NET_LISTEN
-    }
-    if (n == `top` || n == `process_top`) {
-        return ac.RPC_PROCESS_TOP
-    }
-    if (n == `file_delete`) {
-        return ac.RPC_FILE_DELETE
-    }
-    return -1
-}
-
-// va_rpc_parse：`cmd 参数...` → dict{cmd_id, argv:list} | nf（未知命令/空行）
-function va_rpc_parse(line) :
-{
-    var string t = str_trim(to_string(line))
-    if (t == ``) {
-        return va_nf()
-    }
-    var list sp = va_split_first_space(t)
-    var string head = to_string(list_get(sp, 0))
-    var string tail = str_trim(to_string(list_get(sp, 1)))
-    var int cid = va_rpc_lookup(head)
-    if (cid < 0) {
-        return va_nf()
-    }
-    var dict out = dict_new()
-    dict_set(out, `cmd_id`, cid)
-    dict_set(out, `argv`, va_split_spaces(tail))
-    return out
-}
-
-// va_mode_disp：同步方向模式 → 中文标签
-function va_mode_disp(mode) :
-{
-    var int m = to_int(mode)
-    if (m == 1) {
-        return `镜像上传`
-    }
-    if (m == 2) {
-        return `镜像下载`
-    }
-    return `双向`
-}
-
-// va_panel_tabs：三子面板标签栏（当前面板用 [..] 括起）
-function va_panel_tabs(active) :
-{
-    var string a = to_string(active)
-    var string sync = ` 同步 `
-    var string task = ` 任务 `
-    var string rpc = ` RPC  `
-    if (a == `sync`) {
-        sync = `[同步]`
-    }
-    if (a == `task`) {
-        task = `[任务]`
-    }
-    if (a == `rpc`) {
-        rpc = `[RPC] `
-    }
-    return ` ` + sync + ` ` + task + ` ` + rpc
-}
-
-// va_title：标题行（就绪展示 agent/协议版本，否则展示状态标签）
-function va_title(ast) :
-{
-    var string state = to_string(dict_get(ast, `state`))
-    if (state == `ready`) {
-        var string av = to_string(dict_get(ast, `agent_ver`))
-        var int pv = to_int(dict_get(ast, `proto_ver`))
-        return `agent 扩展（就绪 · agent ` + av + ` · 协议 v` + to_string(pv) + `）`
-    }
-    return `agent 扩展（` + va_state_disp(state) + `）`
-}
-
-// va_emit_body：把 body 行写入 lines，补齐/截断到恰好 bodyrows 行（保三态长度铁律）
-function va_emit_body(lines, body, bodyrows) :
-{
-    var int i = 0
-    while (i < bodyrows) {
-        if (i < list_size(body)) {
-            list_push(lines, to_string(list_get(body, i)))
-        } else {
-            list_push(lines, ``)
-        }
-        i = i + 1
-    }
-    return 0
-}
-
-function va_page_rows() :
-{
-    var int n = tui.tui_content_rows() - 5
-    if (n < 1) {
-        n = 1
-    }
-    return n
-}
-
-// ==================== 数据访问 ====================
-
-// va_remote_tasks：tasks 同源快照中 type==remote 的条目（与 tasks tab 一致）
-function va_remote_tasks() :
-{
-    var list snap = tasks.tasks_snapshot()
-    var list out = list_new()
-    var int i = 0
-    while (i < list_size(snap)) {
-        var any t = list_get(snap, i)
-        if (to_string(dict_get(t, `type`)) == `remote`) {
-            list_push(out, t)
-        }
-        i = i + 1
-    }
-    return out
-}
-
-function va_diff_list() :
-{
-    var any dl = va_get(`diff_list`, list_new())
-    if (type_of(dl) != `list`) {
-        return list_new()
-    }
-    return dl
-}
-
-function va_profile() :
-{
-    return `default`
-}
-
-// va_load_last：上次同步的续传状态条目（§9.4；无 → 空表，diff 三方裁决退化为两端比较）
-function va_load_last() :
-{
-    var any st = ac.agent_sync_load_state(va_profile())
-    if (type_of(st) == `notfound`) {
-        return list_new()
-    }
-    var any ents = dict_get(st, `entries`)
-    if (type_of(ents) != `list`) {
-        return list_new()
-    }
-    return ents
-}
-
-// ==================== 动作 ====================
+// ==================== 连接（缺席页 b/r + on_focus 惰性部署）====================
 
 // va_ensure_connect：仅当 ABSENT 时惰性发起部署（agent_connect 对非 absent 态幂等 no-op）
 function va_ensure_connect() :
@@ -500,319 +49,29 @@ function va_force_connect() :
     var dict ast = ac.agent_state()
     var string state = to_string(dict_get(ast, `state`))
     if (state == `absent`) {
-        va_set(`msg`, `部署未启动：` + to_string(dict_get(ast, `error`)))
+        va.va_set(`msg`, `部署未启动：` + to_string(dict_get(ast, `error`)))
     } else {
-        va_set(`msg`, `正在连接 agent（` + va_state_disp(state) + `）…`)
+        va.va_set(`msg`, `正在连接 agent（` + va.va_state_disp(state) + `）…`)
     }
     tui.tui_force_full()
     return 0
 }
 
-function va_open_select_dir() :
-{
-    va_set(`view`, `input`)
-    va_set(`inputprompt`, `同步目录（本地 [远端]，空格分隔）`)
-    var string ld = to_string(va_get(`local_dir`, ``))
-    var string rd = to_string(va_get(`remote_dir`, ``))
-    var string prefill = ld
-    if (str_byte_len(rd) > 0 && rd != ld) {
-        prefill = ld + ` ` + rd
-    }
-    va_set(`inputbuf`, prefill)
-    va_set(`inputpos`, str_len(prefill))
-    va_set(`pending_action`, `dir`)
-    va_set(`msg`, ``)
-    return 0
-}
-
-// va_apply_dirs：`本地 [远端]` → 设置目录（远端缺省=本地）；清空旧预览
-function va_apply_dirs(buf) :
-{
-    var list sp = va_split_first_space(str_trim(to_string(buf)))
-    var string ld = str_trim(to_string(list_get(sp, 0)))
-    var string rd = str_trim(to_string(list_get(sp, 1)))
-    if (ld == ``) {
-        va_set(`msg`, `本地目录不能为空`)
-        return 0
-    }
-    if (rd == ``) {
-        rd = ld
-    }
-    va_set(`local_dir`, ld)
-    va_set(`remote_dir`, rd)
-    va_set(`diff_ready`, 0)
-    va_set(`diff_list`, list_new())
-    va_set(`cursor`, 0)
-    va_set(`top`, 0)
-    va_set(`msg`, `目录已设置：` + ld + ` ⇄ ` + rd + `（按 d 预览）`)
-    return 0
-}
-
-// va_do_diff：远端 SYNC_MANIFEST + 本地遍历 + 上次状态 → agent_sync_diff → 缓存预览
-function va_do_diff() :
-{
-    var dict ast = ac.agent_state()
-    if (to_string(dict_get(ast, `state`)) != `ready`) {
-        va_set(`msg`, `agent 未就绪，无法预览`)
-        return 0
-    }
-    var string ld = to_string(va_get(`local_dir`, ``))
-    var string rd = to_string(va_get(`remote_dir`, ``))
-    var any remote = ac.agent_sync_manifest(rd, VA_SYNC_DEPTH)
-    if (type_of(remote) == `notfound`) {
-        va_set(`msg`, `远端清单获取失败`)
-        return 0
-    }
-    var list local = ac.agent_local_manifest(ld, VA_SYNC_DEPTH)
-    var list last = va_load_last()
-    var int mode = to_int(va_get(`sync_mode`, 0))
-    var list dl = ac.agent_sync_diff(local, remote, last, mode)
-    va_set(`diff_list`, dl)
-    va_set(`diff_ready`, 1)
-    va_set(`cursor`, 0)
-    va_set(`top`, 0)
-    va_set(`msg`, `差异预览：` + va_diff_summary(dl))
-    return 0
-}
-
-// va_open_apply：有删除项 → 确认框；否则直接应用（冲突/跳过项在结果里计数列出）
-function va_open_apply() :
-{
-    if (va_get(`diff_ready`, 0) != 1) {
-        va_set(`msg`, `请先按 d 生成差异预览`)
-        return 0
-    }
-    var list dl = va_diff_list()
-    var list c = va_diff_counts(dl)
-    var int del = to_int(list_get(c, 2))
-    if (del > 0) {
-        va_set(`view`, `confirm`)
-        va_set(`pending_action`, `apply`)
-        va_set(`confirm_text`, `应用同步将删除 ` + to_string(del) + ` 个文件，确认？`)
-        va_set(`msg`, ``)
-        return 0
-    }
-    return va_do_apply()
-}
-
-// va_do_apply：逐条按 action 搬运（字节面走 SFTP；删除远端走 SYNC_APPLY；删除本地走 file_delete）
-function va_do_apply() :
-{
-    var dict ast = ac.agent_state()
-    if (to_string(dict_get(ast, `state`)) != `ready`) {
-        va_set(`msg`, `agent 未就绪，无法应用`)
-        return 0
-    }
-    var list dl = va_diff_list()
-    var string ld = to_string(va_get(`local_dir`, ``))
-    var string rd = to_string(va_get(`remote_dir`, ``))
-    var int applied = 0
-    var int skipped = 0
-    var int failed = 0
-    var int i = 0
-    while (i < list_size(dl)) {
-        var dict e = list_get(dl, i)
-        var string a = to_string(dict_get(e, `action`))
-        var string path = to_string(dict_get(e, `path`))
-        var string lp = ld + `/` + path
-        var string rp = rd + `/` + path
-        if (a == `upload`) {
-            var any upt = ac.agent_sync_upload(lp, rp)
-            if (type_of(upt) == `notfound`) {
-                failed = failed + 1
-            } else {
-                applied = applied + 1
-            }
-        }
-        if (a == `download`) {
-            var any dlt = ac.agent_sync_download(rp, lp)
-            if (type_of(dlt) == `notfound`) {
-                failed = failed + 1
-            } else {
-                applied = applied + 1
-            }
-        }
-        if (a == `delete_remote`) {
-            var any drok = ac.agent_sync_apply(ac.SYNC_OP_DELETE_REMOTE, rp)
-            if (to_int(drok) == 1) {
-                applied = applied + 1
-            } else {
-                failed = failed + 1
-            }
-        }
-        if (a == `delete_local`) {
-            file_delete(lp)
-            applied = applied + 1
-        }
-        if (a == `conflict` || a == `skip`) {
-            skipped = skipped + 1
-        }
-        i = i + 1
-    }
-    ac.agent_sync_save_state(va_profile(), dl)
-    va_set(`diff_ready`, 0)
-    va_set(`msg`, `同步完成：应用 ` + to_string(applied) + ` · 跳过 ` + to_string(skipped) + ` · 失败 ` + to_string(failed))
-    return 0
-}
-
-function va_open_new_task() :
-{
-    va_set(`view`, `input`)
-    va_set(`inputprompt`, `新建远端任务（完整命令，等同手敲）`)
-    va_set(`inputbuf`, ``)
-    va_set(`inputpos`, 0)
-    va_set(`pending_action`, `task`)
-    va_set(`msg`, ``)
-    return 0
-}
-
-function va_do_task_start(cmdline) :
-{
-    var string c = str_trim(to_string(cmdline))
-    if (c == ``) {
-        va_set(`msg`, `空命令，已取消`)
-        return 0
-    }
-    var int tid = ac.agent_task_start(c, list_new())
-    if (tid < 0) {
-        va_set(`msg`, `任务启动失败：` + c)
-        return 0
-    }
-    va_set(`msg`, `已启动远端任务 #` + to_string(tid) + `：` + c)
-    return 0
-}
-
-// va_open_stop：光标处活动远端任务 → 确认框（k；与 tasks tab 同源 stop_flag 机制）
-function va_open_stop() :
-{
-    var list tl = va_remote_tasks()
-    var int cur = to_int(va_get(`cursor`, 0))
-    if (cur < 0 || cur >= list_size(tl)) {
-        va_set(`msg`, `无任务可终止`)
-        return 0
-    }
-    var dict t = list_get(tl, cur)
-    var string st = to_string(dict_get(t, `state`))
-    if (st != `active` && st != `queued`) {
-        va_set(`msg`, `任务已结束，无需终止`)
-        return 0
-    }
-    va_set(`view`, `confirm`)
-    va_set(`pending_action`, `stop`)
-    va_set(`pending_id`, to_int(dict_get(t, `id`)))
-    va_set(`confirm_text`, `终止远端任务 #` + to_string(dict_get(t, `id`)) + ` ` + to_string(dict_get(t, `title`)) + `？`)
-    va_set(`msg`, ``)
-    return 0
-}
-
-// va_do_stop：置 stop_flag（agent_poll 扫描 remote+stop_flag+pid → 发 TASK_STOP，见 §8.3）
-function va_do_stop(tid) :
-{
-    tasks.tasks_request_stop(to_int(tid))
-    va_set(`msg`, `已请求终止任务 #` + to_string(tid) + `（agent 将发 TASK_STOP）`)
-    return 0
-}
-
-// va_refresh_task_list：TASK_LIST 认领远端孤儿任务（重建本地 remote 条目，§8.2）
-function va_refresh_task_list() :
-{
-    var list rl = ac.agent_task_list()
-    va_set(`msg`, `已同步远端任务列表（` + to_string(list_size(rl)) + ` 条）`)
-    return 0
-}
-
-function va_append_rpc(text) :
-{
-    var any rlv = va_get(`rpc_log`, list_new())
-    var list rl = list_new()
-    if (type_of(rlv) == `list`) {
-        rl = rlv
-    }
-    var list parts = str_split(to_string(text), `\n`)
-    var int i = 0
-    while (i < list_size(parts)) {
-        list_push(rl, to_string(list_get(parts, i)))
-        i = i + 1
-    }
-    if (list_size(rl) > VA_RPC_LOG_CAP) {
-        var list trimmed = list_new()
-        var int start = list_size(rl) - VA_RPC_LOG_CAP
-        var int j = start
-        while (j < list_size(rl)) {
-            list_push(trimmed, list_get(rl, j))
-            j = j + 1
-        }
-        rl = trimmed
-    }
-    va_set(`rpc_log`, rl)
-    return 0
-}
-
-function va_do_ping() :
-{
-    var int ms = ac.agent_ping()
-    if (ms < 0) {
-        va_append_rpc(`PING 失败（超时/未就绪）`)
-        va_set(`msg`, `PING 失败`)
-        return 0
-    }
-    va_append_rpc(`PING 往返 ` + to_string(ms) + ` ms`)
-    va_set(`msg`, `PING 往返 ` + to_string(ms) + ` ms`)
-    return 0
-}
-
-// va_do_rpc：解析白名单命令 → agent_rpc → 尾随 `> 命令行` / `[code N]` / stdout
-function va_do_rpc(line) :
-{
-    var string l = str_trim(to_string(line))
-    if (l == ``) {
-        va_set(`msg`, `空输入，已取消`)
-        return 0
-    }
-    va_append_rpc(`> ` + l)
-    var any pr = va_rpc_parse(l)
-    if (type_of(pr) == `notfound`) {
-        va_append_rpc(`未知命令（白名单：sys_info disk mem net top file_delete）`)
-        va_set(`msg`, `未知 RPC 命令`)
-        return 0
-    }
-    var int cid = to_int(dict_get(pr, `cmd_id`))
-    var any resp = ac.agent_rpc(cid, dict_get(pr, `argv`))
-    if (type_of(resp) == `notfound`) {
-        va_append_rpc(`[无响应/超时]`)
-        va_set(`msg`, `RPC 无响应`)
-        return 0
-    }
-    va_append_rpc(`[code ` + to_string(dict_get(resp, `code`)) + `]`)
-    va_append_rpc(to_string(dict_get(resp, `stdout`)))
-    va_set(`msg`, `RPC 完成：` + l)
-    return 0
-}
-
-function va_open_rpc_input() :
-{
-    va_set(`view`, `input`)
-    va_set(`inputprompt`, `RPC 命令（sys_info / disk / mem / net / top / file_delete）`)
-    va_set(`inputbuf`, `sys_info`)
-    va_set(`inputpos`, 8)
-    va_set(`pending_action`, `rpc`)
-    va_set(`msg`, ``)
-    return 0
-}
+// ==================== 面板切换 ====================
 
 function va_switch_panel(name) :
 {
-    va_set(`panel`, to_string(name))
-    va_set(`cursor`, 0)
-    va_set(`top`, 0)
-    va_set(`view`, `browse`)
-    va_set(`msg`, ``)
+    va.va_set(`panel`, to_string(name))
+    va.va_set(`cursor`, 0)
+    va.va_set(`top`, 0)
+    va.va_set(`view`, `browse`)
+    va.va_set(`msg`, ``)
     return 0
 }
 
 function va_cycle_panel() :
 {
-    var string p = to_string(va_get(`panel`, `sync`))
+    var string p = to_string(va.va_get(`panel`, `sync`))
     if (p == `sync`) {
         return va_switch_panel(`task`)
     }
@@ -822,131 +81,7 @@ function va_cycle_panel() :
     return va_switch_panel(`sync`)
 }
 
-function va_cycle_mode() :
-{
-    var int m = to_int(va_get(`sync_mode`, 0)) + 1
-    if (m > 2) {
-        m = 0
-    }
-    va_set(`sync_mode`, m)
-    va_set(`diff_ready`, 0)
-    va_set(`msg`, `同步模式：` + va_mode_disp(m) + `（按 d 重新预览）`)
-    return 0
-}
-
-function va_move_cursor(delta) :
-{
-    var string panel = to_string(va_get(`panel`, `sync`))
-    var int total = 0
-    if (panel == `sync`) {
-        total = list_size(va_diff_list())
-    }
-    if (panel == `task`) {
-        total = list_size(va_remote_tasks())
-    }
-    if (total == 0) {
-        return 0
-    }
-    var int cur = to_int(va_get(`cursor`, 0)) + delta
-    if (cur < 0) {
-        cur = 0
-    }
-    if (cur >= total) {
-        cur = total - 1
-    }
-    va_set(`cursor`, cur)
-    return 0
-}
-
 // ==================== 键处理 ====================
-
-function va_key_sync(kn) :
-{
-    if (kn == `up`) {
-        return va_move_cursor(-1)
-    }
-    if (kn == `down`) {
-        return va_move_cursor(1)
-    }
-    if (kn == `home`) {
-        va_set(`cursor`, 0)
-        return 0
-    }
-    if (kn == `end`) {
-        var list dl = va_diff_list()
-        if (list_size(dl) > 0) {
-            va_set(`cursor`, list_size(dl) - 1)
-        }
-        return 0
-    }
-    if (kn == `pgup`) {
-        return va_move_cursor(0 - va_page_rows())
-    }
-    if (kn == `pgdn`) {
-        return va_move_cursor(va_page_rows())
-    }
-    if (kn == `s`) {
-        return va_open_select_dir()
-    }
-    if (kn == `d`) {
-        return va_do_diff()
-    }
-    if (kn == `m`) {
-        return va_cycle_mode()
-    }
-    if (kn == `enter`) {
-        return va_open_apply()
-    }
-    return 0
-}
-
-function va_key_task(kn) :
-{
-    if (kn == `up`) {
-        return va_move_cursor(-1)
-    }
-    if (kn == `down`) {
-        return va_move_cursor(1)
-    }
-    if (kn == `home`) {
-        va_set(`cursor`, 0)
-        return 0
-    }
-    if (kn == `end`) {
-        var list tl = va_remote_tasks()
-        if (list_size(tl) > 0) {
-            va_set(`cursor`, list_size(tl) - 1)
-        }
-        return 0
-    }
-    if (kn == `pgup`) {
-        return va_move_cursor(0 - va_page_rows())
-    }
-    if (kn == `pgdn`) {
-        return va_move_cursor(va_page_rows())
-    }
-    if (kn == `n`) {
-        return va_open_new_task()
-    }
-    if (kn == `k`) {
-        return va_open_stop()
-    }
-    if (kn == `l`) {
-        return va_refresh_task_list()
-    }
-    return 0
-}
-
-function va_key_rpc(kn) :
-{
-    if (kn == `p`) {
-        return va_do_ping()
-    }
-    if (kn == `i` || kn == `enter`) {
-        return va_open_rpc_input()
-    }
-    return 0
-}
 
 function va_key_browse(kn) :
 {
@@ -970,38 +105,39 @@ function va_key_browse(kn) :
     if (kn == `tab`) {
         return va_cycle_panel()
     }
-    var string panel = to_string(va_get(`panel`, `sync`))
+    var string panel = to_string(va.va_get(`panel`, `sync`))
     if (panel == `sync`) {
-        return va_key_sync(kn)
+        return psync.key(kn)
     }
     if (panel == `task`) {
-        return va_key_task(kn)
+        return ptask.key(kn)
     }
     if (panel == `rpc`) {
-        return va_key_rpc(kn)
+        return prpc.key(kn)
     }
     return 0
 }
 
+// va_input_submit：行输入 ⏎ 提交 → 按 pending_action 分派到对应子面板动作
 function va_input_submit() :
 {
-    var string action = to_string(va_get(`pending_action`, ``))
-    var string buf = str_trim(to_string(va_get(`inputbuf`, ``)))
-    va_set(`view`, `browse`)
-    va_set(`inputbuf`, ``)
-    va_set(`inputpos`, 0)
+    var string action = to_string(va.va_get(`pending_action`, ``))
+    var string buf = str_trim(to_string(va.va_get(`inputbuf`, ``)))
+    va.va_set(`view`, `browse`)
+    va.va_set(`inputbuf`, ``)
+    va.va_set(`inputpos`, 0)
     if (buf == ``) {
-        va_set(`msg`, `空输入，已取消`)
+        va.va_set(`msg`, `空输入，已取消`)
         return 0
     }
     if (action == `dir`) {
-        return va_apply_dirs(buf)
+        return psync.apply_dirs(buf)
     }
     if (action == `task`) {
-        return va_do_task_start(buf)
+        return ptask.do_task_start(buf)
     }
     if (action == `rpc`) {
-        return va_do_rpc(buf)
+        return prpc.do_rpc(buf)
     }
     return 0
 }
@@ -1009,15 +145,15 @@ function va_input_submit() :
 function va_key_input(kn) :
 {
     if (kn == `esc`) {
-        va_set(`view`, `browse`)
-        va_set(`msg`, `已取消输入`)
+        va.va_set(`view`, `browse`)
+        va.va_set(`msg`, `已取消输入`)
         return 0
     }
     if (kn == `enter`) {
         return va_input_submit()
     }
-    var string buf = to_string(va_get(`inputbuf`, ``))
-    var int pos = to_int(va_get(`inputpos`, 0))
+    var string buf = to_string(va.va_get(`inputbuf`, ``))
+    var int pos = to_int(va.va_get(`inputpos`, 0))
     var int blen = str_len(buf)
     if (pos > blen) {
         pos = blen
@@ -1029,206 +165,79 @@ function va_key_input(kn) :
         if (pos > 0) {
             pos = pos - 1
         }
-        va_set(`inputpos`, pos)
+        va.va_set(`inputpos`, pos)
         return 0
     }
     if (kn == `right`) {
         if (pos < blen) {
             pos = pos + 1
         }
-        va_set(`inputpos`, pos)
+        va.va_set(`inputpos`, pos)
         return 0
     }
     if (kn == `home`) {
-        va_set(`inputpos`, 0)
+        va.va_set(`inputpos`, 0)
         return 0
     }
     if (kn == `end`) {
-        va_set(`inputpos`, blen)
+        va.va_set(`inputpos`, blen)
         return 0
     }
     if (kn == `backspace`) {
         if (pos > 0) {
             buf = str_sub(buf, 0, pos - 1) + str_sub(buf, pos, blen - pos)
-            va_set(`inputbuf`, buf)
-            va_set(`inputpos`, pos - 1)
+            va.va_set(`inputbuf`, buf)
+            va.va_set(`inputpos`, pos - 1)
         }
         return 0
     }
     if (kn == `delete`) {
         if (pos < blen) {
             buf = str_sub(buf, 0, pos) + str_sub(buf, pos + 1, blen - pos - 1)
-            va_set(`inputbuf`, buf)
+            va.va_set(`inputbuf`, buf)
         }
         return 0
     }
-    if (va_is_named_key(kn) == 0) {
+    if (va.va_is_named_key(kn) == 0) {
         buf = str_sub(buf, 0, pos) + kn + str_sub(buf, pos, blen - pos)
-        va_set(`inputbuf`, buf)
-        va_set(`inputpos`, pos + str_len(kn))
+        va.va_set(`inputbuf`, buf)
+        va.va_set(`inputpos`, pos + str_len(kn))
         return 0
     }
     return 0
 }
 
+// va_key_confirm：确认框 y → 按 pending_action 分派到对应子面板动作；n/esc → 取消
 function va_key_confirm(kn) :
 {
     if (kn == `n` || kn == `esc`) {
-        va_set(`view`, `browse`)
-        va_set(`msg`, `已取消`)
+        va.va_set(`view`, `browse`)
+        va.va_set(`msg`, `已取消`)
         return 0
     }
     if (kn == `y`) {
-        var string action = to_string(va_get(`pending_action`, ``))
-        var int id = to_int(va_get(`pending_id`, -1))
-        va_set(`view`, `browse`)
+        var string action = to_string(va.va_get(`pending_action`, ``))
+        var int id = to_int(va.va_get(`pending_id`, -1))
+        va.va_set(`view`, `browse`)
         if (action == `apply`) {
-            return va_do_apply()
+            return psync.do_apply()
         }
         if (action == `stop`) {
-            return va_do_stop(id)
+            return ptask.do_stop(id)
         }
         return 0
     }
     return 0
 }
 
-// ==================== 面板渲染（各返回 body 行；由 va_emit_body 补齐到 bodyrows）====================
-
-function va_render_sync(body, bodyrows) :
-{
-    var string ldir = to_string(va_get(`local_dir`, ``))
-    var string rdir = to_string(va_get(`remote_dir`, ``))
-    var string mode = va_mode_disp(va_get(`sync_mode`, 0))
-    list_push(body, `本地 ` + ldir + ` ⇄ 远端 ` + rdir + `   模式 ` + mode)
-    if (va_get(`diff_ready`, 0) != 1) {
-        list_push(body, `  （未预览）s 选目录 · d 生成差异预览 · m 切模式 · ⏎ 应用`)
-        return 0
-    }
-    var list dl = va_diff_list()
-    list_push(body, `  ` + va_diff_summary(dl))
-    list_push(body, `  ` + va_pad(`路径`, 30) + va_pad(`本地`, 10) + va_pad(`远端`, 10) + `动作`)
-    var int listrows = bodyrows - 3
-    if (listrows < 1) {
-        listrows = 1
-    }
-    var int total = list_size(dl)
-    if (total == 0) {
-        list_push(body, `  （两端一致，无差异）`)
-        return 0
-    }
-    var int cur = to_int(va_get(`cursor`, 0))
-    if (cur >= total) {
-        cur = 0
-    }
-    if (cur < 0) {
-        cur = 0
-    }
-    var int top = va_window(cur, to_int(va_get(`top`, 0)), listrows, total)
-    va_set(`top`, top)
-    va_set(`cursor`, cur)
-    var int r = 0
-    while (r < listrows) {
-        var int idx = top + r
-        if (idx < total) {
-            var string marker = ` `
-            if (idx == cur) {
-                marker = `▸`
-            }
-            list_push(body, va_diff_line(list_get(dl, idx), marker))
-        }
-        r = r + 1
-    }
-    return 0
-}
-
-function va_render_task(body, bodyrows) :
-{
-    var list tl = va_remote_tasks()
-    var int active = 0
-    var int done = 0
-    var int i = 0
-    while (i < list_size(tl)) {
-        var string s = to_string(dict_get(list_get(tl, i), `state`))
-        if (s == `active` || s == `queued`) {
-            active = active + 1
-        } else {
-            done = done + 1
-        }
-        i = i + 1
-    }
-    list_push(body, `远端任务（` + to_string(active) + ` 活动 / ` + to_string(done) + ` 完成）  n 新建 · k 终止 · l 认领列表`)
-    list_push(body, `  ` + va_pad(`ID`, 6) + va_pad(`命令`, 30) + va_pad(`状态`, 8) + `PID`)
-    var int listrows = bodyrows - 2
-    if (listrows < 1) {
-        listrows = 1
-    }
-    var int total = list_size(tl)
-    if (total == 0) {
-        list_push(body, `  （无远端任务）按 n 新建，如：make test -j4`)
-        return 0
-    }
-    var int cur = to_int(va_get(`cursor`, 0))
-    if (cur >= total) {
-        cur = 0
-    }
-    if (cur < 0) {
-        cur = 0
-    }
-    var int top = va_window(cur, to_int(va_get(`top`, 0)), listrows, total)
-    va_set(`top`, top)
-    va_set(`cursor`, cur)
-    var int r = 0
-    while (r < listrows) {
-        var int idx = top + r
-        if (idx < total) {
-            var string marker = ` `
-            if (idx == cur) {
-                marker = `▸`
-            }
-            list_push(body, va_task_line(list_get(tl, idx), marker))
-        }
-        r = r + 1
-    }
-    return 0
-}
-
-function va_render_rpc(body, bodyrows) :
-{
-    list_push(body, `RPC 白名单：sys_info disk mem net top file_delete`)
-    list_push(body, `  （i/⏎ 输入命令 · p 测往返延迟）`)
-    var any rlv = va_get(`rpc_log`, list_new())
-    var list rl = list_new()
-    if (type_of(rlv) == `list`) {
-        rl = rlv
-    }
-    var int total = list_size(rl)
-    if (total == 0) {
-        list_push(body, `  （无输出）`)
-        return 0
-    }
-    var int listrows = bodyrows - 2
-    if (listrows < 1) {
-        listrows = 1
-    }
-    var int start = total - listrows
-    if (start < 0) {
-        start = 0
-    }
-    var int i = start
-    while (i < total) {
-        list_push(body, `  ` + to_string(list_get(rl, i)))
-        i = i + 1
-    }
-    return 0
-}
+// ==================== 缺席/连接中整页渲染 ====================
 
 // va_render_notready：非就绪态整页（标题 + 缺席降级指引/连接中 + msg），长度 == crows
 function va_render_notready(ast, crows) :
 {
     var list lines = list_new()
     var string state = to_string(dict_get(ast, `state`))
-    list_push(lines, va_title(ast))
+    list_push(lines, va.va_title(ast))
     var int bodyrows = crows - 2
     if (bodyrows < 1) {
         bodyrows = 1
@@ -1251,7 +260,7 @@ function va_render_notready(ast, crows) :
         list_push(body, ``)
         list_push(body, `  [b] 一键部署 agent.sh    [r] 重试连接`)
     } else {
-        list_push(body, `  正在连接 agent（` + va_state_disp(state) + `）…`)
+        list_push(body, `  正在连接 agent（` + va.va_state_disp(state) + `）…`)
         list_push(body, ``)
         if (state == `deploying`) {
             list_push(body, `  正在上传 agent.sh 到远端 ~/.myssh-agent/ …`)
@@ -1262,8 +271,8 @@ function va_render_notready(ast, crows) :
         list_push(body, ``)
         list_push(body, `  请稍候；若长时间无响应将自动回退到缺席页。`)
     }
-    va_emit_body(lines, body, bodyrows)
-    list_push(lines, ` ` + to_string(va_get(`msg`, ``)))
+    va.va_emit_body(lines, body, bodyrows)
+    list_push(lines, ` ` + to_string(va.va_get(`msg`, ``)))
     return lines
 }
 
@@ -1271,7 +280,7 @@ function va_render_notready(ast, crows) :
 
 function render() :
 {
-    va_ensure()
+    va.va_ensure()
     var int crows = tui.tui_content_rows()
     var dict ast = ac.agent_state()
     var string state = to_string(dict_get(ast, `state`))
@@ -1279,10 +288,10 @@ function render() :
         return va_render_notready(ast, crows)
     }
     var list lines = list_new()
-    list_push(lines, va_title(ast))
-    var string panel = to_string(va_get(`panel`, `sync`))
-    list_push(lines, va_panel_tabs(panel))
-    var string view = to_string(va_get(`view`, `browse`))
+    list_push(lines, va.va_title(ast))
+    var string panel = to_string(va.va_get(`panel`, `sync`))
+    list_push(lines, va.va_panel_tabs(panel))
+    var string view = to_string(va.va_get(`view`, `browse`))
     var int extra = 0
     if (view == `input`) {
         extra = 2
@@ -1296,19 +305,19 @@ function render() :
     }
     var list body = list_new()
     if (panel == `sync`) {
-        va_render_sync(body, bodyrows)
+        psync.render_body(body, bodyrows)
     }
     if (panel == `task`) {
-        va_render_task(body, bodyrows)
+        ptask.render_body(body, bodyrows)
     }
     if (panel == `rpc`) {
-        va_render_rpc(body, bodyrows)
+        prpc.render_body(body, bodyrows)
     }
-    va_emit_body(lines, body, bodyrows)
+    va.va_emit_body(lines, body, bodyrows)
     if (view == `input`) {
-        list_push(lines, to_string(va_get(`inputprompt`, ``)) + `：`)
-        var string buf = to_string(va_get(`inputbuf`, ``))
-        var int pos = to_int(va_get(`inputpos`, 0))
+        list_push(lines, to_string(va.va_get(`inputprompt`, ``)) + `：`)
+        var string buf = to_string(va.va_get(`inputbuf`, ``))
+        var int pos = to_int(va.va_get(`inputpos`, 0))
         if (pos > str_len(buf)) {
             pos = str_len(buf)
         }
@@ -1318,17 +327,50 @@ function render() :
         list_push(lines, `> ` + str_sub(buf, 0, pos) + `▉` + str_sub(buf, pos, str_len(buf) - pos))
     }
     if (view == `confirm`) {
-        list_push(lines, to_string(va_get(`confirm_text`, ``)))
+        list_push(lines, to_string(va.va_get(`confirm_text`, ``)))
         list_push(lines, `  [y] 确认    [n]/[esc] 取消`)
     }
-    list_push(lines, ` ` + to_string(va_get(`msg`, ``)))
+    list_push(lines, ` ` + to_string(va.va_get(`msg`, ``)))
     return lines
+}
+
+// hint：底部按键说明，随当前视图态与子面板动态生成（main.tab_hint 对 tab 5 委托本函数）
+function hint() :
+{
+    va.va_ensure()
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state != `ready`) {
+        if (state == `absent`) {
+            return ` b 一键部署 r 重试`
+        }
+        return ``
+    }
+    var string view = to_string(va.va_get(`view`, `browse`))
+    if (view == `input`) {
+        return ` ⏎提交 esc取消 ←→/home/end 移动 backspace删`
+    }
+    if (view == `confirm`) {
+        return ` y确认 n/esc取消`
+    }
+    var string base = ` 1/2/3·tab 切面板`
+    var string panel = to_string(va.va_get(`panel`, `sync`))
+    if (panel == `sync`) {
+        return base + psync.hint()
+    }
+    if (panel == `task`) {
+        return base + ptask.hint()
+    }
+    if (panel == `rpc`) {
+        return base + prpc.hint()
+    }
+    return base
 }
 
 function on_key(keyname) :
 {
-    va_ensure()
-    var string view = to_string(va_get(`view`, `browse`))
+    va.va_ensure()
+    var string view = to_string(va.va_get(`view`, `browse`))
     if (view == `input`) {
         return va_key_input(keyname)
     }
@@ -1341,8 +383,8 @@ function on_key(keyname) :
 // on_focus：惰性触发部署（仅 ABSENT 时；agent_connect 对其余态幂等 no-op），仿 view_files。
 function on_focus() :
 {
-    va_ensure()
-    va_set(`msg`, ``)
+    va.va_ensure()
+    va.va_set(`msg`, ``)
     va_ensure_connect()
     tui.tui_force_full()
     return 1

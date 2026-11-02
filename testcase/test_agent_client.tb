@@ -708,6 +708,11 @@ list_push(rd4, ment(`f7`, 30, 0, `R`))
 var list sd4 = list_new()
 list_push(sd4, ment(`f7`, 30, 0, `S`))
 eqstr(`D''' both changed → conflict`, diff_action(ac.agent_sync_diff(ld4, rd4, sd4, ac.SYNC_MODE_TWO_WAY), `f7`), `conflict`)
+// D-mirror 镜像模式：两端差异不再判冲突，由权威方覆盖（回归：镜像上传冲突无法覆盖 bug）
+eqstr(`D mirror_up differ no last → upload`, diff_action(ac.agent_sync_diff(ld, rd, list_new(), ac.SYNC_MODE_MIRROR_UP), `f4`), `upload`)
+eqstr(`D mirror_down differ no last → download`, diff_action(ac.agent_sync_diff(ld, rd, list_new(), ac.SYNC_MODE_MIRROR_DOWN), `f4`), `download`)
+eqstr(`D''' mirror_up both changed → upload`, diff_action(ac.agent_sync_diff(ld4, rd4, sd4, ac.SYNC_MODE_MIRROR_UP), `f7`), `upload`)
+eqstr(`D''' mirror_down both changed → download`, diff_action(ac.agent_sync_diff(ld4, rd4, sd4, ac.SYNC_MODE_MIRROR_DOWN), `f7`), `download`)
 // E 目录项 → skip
 var list le = list_new()
 list_push(le, ment(`dir1`, 0, 1, ``))

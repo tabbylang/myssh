@@ -1,0 +1,526 @@
+// agent_ui.tb — agent tab 视图基座（view_agent 家族共享层）。
+//
+// 职责：拥有共享状态 ST + 惰性存取器，以及全部与面板无关的纯助手（补齐/开窗/切分/
+//   diff 格式化/标签/RPC 白名单解析）与共享导航/数据访问（光标移动、同源任务快照、
+//   diff 列表、续传状态、RPC 尾随日志）。view_agent（协调器）与 agent_panel_*（各子面板）
+//   经本模块读写同一份 ST，故 ST 单一真源在此。
+//
+// 依赖（无环）：tui（尺寸）、agent_client（会话/同步/RPC 常量与高层 op）、tasks（同源快照/字节格式）。
+//   本模块不 use view_agent 或任何 agent_panel_*，保证依赖树无循环。
+//
+// 命名沿用历史 `va_` 前缀（agent view）——test_view_agent 直接引用这些符号。
+
+use tui
+use agent_client as ac
+use tasks
+
+var dict ST = dict_new()
+var dict __VA_NF_SRC = dict_new()
+var int VA_SYNC_DEPTH = 30        // 本地/远端清单遍历深度（§9.1）
+var int VA_RPC_LOG_CAP = 200      // RPC 尾随日志环形上限
+
+// ==================== 惰性状态存取 ====================
+
+function va_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+function va_set(key, val) :
+{
+    dict_set(ST, key, val)
+    return 0
+}
+
+function va_nf() :
+{
+    return dict_get(__VA_NF_SRC, `__va_missing__`)
+}
+
+function va_ensure() :
+{
+    if (dict_has(ST, `init`)) {
+        return 0
+    }
+    dict_set(ST, `init`, 1)
+    va_set(`panel`, `sync`)
+    va_set(`view`, `browse`)
+    va_set(`cursor`, 0)
+    va_set(`top`, 0)
+    va_set(`inputbuf`, ``)
+    va_set(`inputpos`, 0)
+    va_set(`inputprompt`, ``)
+    va_set(`pending_action`, ``)
+    va_set(`pending_id`, -1)
+    va_set(`confirm_text`, ``)
+    va_set(`msg`, ``)
+    va_set(`local_dir`, `./src`)
+    va_set(`remote_dir`, `~/app/src`)
+    va_set(`sync_mode`, 0)
+    va_set(`diff_list`, list_new())
+    va_set(`diff_ready`, 0)
+    va_set(`rpc_log`, list_new())
+    return 0
+}
+
+// ==================== 纯函数（离线可测）====================
+
+// va_pad：按码点宽度补齐/截断（CJK 双宽未特判，v1 接受）
+function va_pad(str, width) :
+{
+    var string t = to_string(str)
+    var int n = str_len(t)
+    if (n >= width) {
+        return str_sub(t, 0, width)
+    }
+    return t + str_repeat(` `, width - n)
+}
+
+// va_window：给定光标/当前 top/可视行数/总数 → 调整后的 top（保证光标可见）
+function va_window(cursor, top, nrows, total) :
+{
+    var int nr = nrows
+    if (nr <= 0) {
+        nr = 1
+    }
+    var int t = top
+    if (t < 0) {
+        t = 0
+    }
+    if (total <= nr) {
+        return 0
+    }
+    if (cursor < t) {
+        t = cursor
+    }
+    if (cursor >= t + nr) {
+        t = cursor - nr + 1
+    }
+    if (t + nr > total) {
+        t = total - nr
+    }
+    if (t < 0) {
+        t = 0
+    }
+    return t
+}
+
+function va_all_digits(str) :
+{
+    var string t = to_string(str)
+    if (str_len(t) == 0) {
+        return 0
+    }
+    var int i = 0
+    while (i < str_len(t)) {
+        var string c = str_char_at(t, i)
+        if (c < `0` || c > `9`) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// va_is_named_key：导航/功能/控制键 → 1（不作为文本插入行输入）
+function va_is_named_key(kn) :
+{
+    var string k = to_string(kn)
+    if (str_starts_with(k, `ctrl+`)) {
+        return 1
+    }
+    if (str_starts_with(k, `alt+`)) {
+        return 1
+    }
+    if (str_len(k) >= 2 && str_char_at(k, 0) == `f`) {
+        if (va_all_digits(str_sub(k, 1, str_len(k) - 1))) {
+            return 1
+        }
+    }
+    if (k == `up` || k == `down` || k == `left` || k == `right`) {
+        return 1
+    }
+    if (k == `home` || k == `end` || k == `pgup` || k == `pgdn`) {
+        return 1
+    }
+    if (k == `insert` || k == `delete` || k == `enter` || k == `backspace`) {
+        return 1
+    }
+    if (k == `tab` || k == `esc`) {
+        return 1
+    }
+    return 0
+}
+
+// va_split_first_space：按首个空格切分 → [head, tail]（无空格 → [line, ``]）
+function va_split_first_space(line) :
+{
+    var string t = to_string(line)
+    var int n = str_len(t)
+    var int i = 0
+    while (i < n) {
+        if (str_char_at(t, i) == ` `) {
+            var list r = list_new()
+            list_push(r, str_sub(t, 0, i))
+            list_push(r, str_sub(t, i + 1, n - i - 1))
+            return r
+        }
+        i = i + 1
+    }
+    var list r2 = list_new()
+    list_push(r2, t)
+    list_push(r2, ``)
+    return r2
+}
+
+// va_split_spaces：按空格切分为 token 列表（跳过空 token）——RPC argv 用
+function va_split_spaces(str) :
+{
+    var list out = list_new()
+    var list parts = str_split(to_string(str), ` `)
+    var int i = 0
+    while (i < list_size(parts)) {
+        var string p = str_trim(to_string(list_get(parts, i)))
+        if (str_byte_len(p) > 0) {
+            list_push(out, p)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// va_diff_mark：diff 动作码 → 行尾标记（docs/02 §6.5 同步预览）
+function va_diff_mark(action) :
+{
+    var string a = to_string(action)
+    if (a == `upload`) {
+        return `↑上传`
+    }
+    if (a == `download`) {
+        return `↓下载`
+    }
+    if (a == `delete_remote`) {
+        return `-删远端`
+    }
+    if (a == `delete_local`) {
+        return `-删本地`
+    }
+    if (a == `conflict`) {
+        return `!冲突`
+    }
+    if (a == `skip`) {
+        return `·跳过`
+    }
+    return `?` + a
+}
+
+// va_size_disp：字节数 → 展示串（-1 表示该端不存在 → `-`）
+function va_size_disp(n) :
+{
+    var int v = to_int(n)
+    if (v < 0) {
+        return `-`
+    }
+    return tasks.format_bytes(v)
+}
+
+// va_diff_line：一条 diff 条目 → 表格行（marker + 路径 + 本地大小 + 远端大小 + 动作标记）
+function va_diff_line(entry, marker) :
+{
+    var string path = to_string(dict_get(entry, `path`))
+    var string ls = va_size_disp(dict_get(entry, `local_size`))
+    var string rs = va_size_disp(dict_get(entry, `remote_size`))
+    var string act = va_diff_mark(dict_get(entry, `action`))
+    return marker + va_pad(path, 30) + va_pad(ls, 10) + va_pad(rs, 10) + act
+}
+
+// va_diff_counts：diff 列表 → [upload, download, delete(远+本), conflict, skip]
+function va_diff_counts(dlist) :
+{
+    var int up = 0
+    var int down = 0
+    var int del = 0
+    var int conf = 0
+    var int skip = 0
+    var int i = 0
+    while (i < list_size(dlist)) {
+        var string a = to_string(dict_get(list_get(dlist, i), `action`))
+        if (a == `upload`) {
+            up = up + 1
+        }
+        if (a == `download`) {
+            down = down + 1
+        }
+        if (a == `delete_remote` || a == `delete_local`) {
+            del = del + 1
+        }
+        if (a == `conflict`) {
+            conf = conf + 1
+        }
+        if (a == `skip`) {
+            skip = skip + 1
+        }
+        i = i + 1
+    }
+    var list out = list_new()
+    list_push(out, up)
+    list_push(out, down)
+    list_push(out, del)
+    list_push(out, conf)
+    list_push(out, skip)
+    return out
+}
+
+function va_diff_summary(dlist) :
+{
+    var list c = va_diff_counts(dlist)
+    return `上传 ` + to_string(list_get(c, 0)) + `  下载 ` + to_string(list_get(c, 1)) + `  删除 ` + to_string(list_get(c, 2)) + `  冲突 ` + to_string(list_get(c, 3)) + `  跳过 ` + to_string(list_get(c, 4))
+}
+
+// va_state_disp：会话状态 → 中文标签
+function va_state_disp(st) :
+{
+    var string s = to_string(st)
+    if (s == `absent`) {
+        return `缺席`
+    }
+    if (s == `deploying`) {
+        return `部署中`
+    }
+    if (s == `starting`) {
+        return `启动中`
+    }
+    if (s == `ready`) {
+        return `就绪`
+    }
+    return s
+}
+
+// va_task_line：一条远端任务 → 表格行（marker + #id + 命令 + 状态 + PID）
+function va_task_line(tsk, marker) :
+{
+    var int id = to_int(dict_get(tsk, `id`))
+    var string title = to_string(dict_get(tsk, `title`))
+    var string st = to_string(dict_get(tsk, `state`))
+    var int pid = to_int(dict_get(tsk, `pid`))
+    var string pidstr = `-`
+    if (pid > 0) {
+        pidstr = to_string(pid)
+    }
+    return marker + va_pad(`#` + to_string(id), 6) + va_pad(title, 30) + va_pad(st, 8) + pidstr
+}
+
+// va_rpc_lookup：白名单命令名 → cmd_id | -1（docs/03 §10.1）
+function va_rpc_lookup(name) :
+{
+    var string n = to_string(name)
+    if (n == `sys_info`) {
+        return ac.RPC_SYS_INFO
+    }
+    if (n == `disk` || n == `disk_usage`) {
+        return ac.RPC_DISK_USAGE
+    }
+    if (n == `mem` || n == `mem_usage`) {
+        return ac.RPC_MEM_USAGE
+    }
+    if (n == `net` || n == `net_listen`) {
+        return ac.RPC_NET_LISTEN
+    }
+    if (n == `top` || n == `process_top`) {
+        return ac.RPC_PROCESS_TOP
+    }
+    if (n == `file_delete`) {
+        return ac.RPC_FILE_DELETE
+    }
+    return -1
+}
+
+// va_rpc_parse：`cmd 参数...` → dict{cmd_id, argv:list} | nf（未知命令/空行）
+function va_rpc_parse(line) :
+{
+    var string t = str_trim(to_string(line))
+    if (t == ``) {
+        return va_nf()
+    }
+    var list sp = va_split_first_space(t)
+    var string head = to_string(list_get(sp, 0))
+    var string tail = str_trim(to_string(list_get(sp, 1)))
+    var int cid = va_rpc_lookup(head)
+    if (cid < 0) {
+        return va_nf()
+    }
+    var dict out = dict_new()
+    dict_set(out, `cmd_id`, cid)
+    dict_set(out, `argv`, va_split_spaces(tail))
+    return out
+}
+
+// va_mode_disp：同步方向模式 → 中文标签
+function va_mode_disp(mode) :
+{
+    var int m = to_int(mode)
+    if (m == 1) {
+        return `镜像上传`
+    }
+    if (m == 2) {
+        return `镜像下载`
+    }
+    return `双向`
+}
+
+// va_panel_tabs：三子面板标签栏（当前面板用 [..] 括起）
+function va_panel_tabs(active) :
+{
+    var string a = to_string(active)
+    var string sync = ` 同步 `
+    var string task = ` 任务 `
+    var string rpc = ` RPC  `
+    if (a == `sync`) {
+        sync = `[同步]`
+    }
+    if (a == `task`) {
+        task = `[任务]`
+    }
+    if (a == `rpc`) {
+        rpc = `[RPC] `
+    }
+    return ` ` + sync + ` ` + task + ` ` + rpc
+}
+
+// va_title：标题行（就绪展示 agent/协议版本，否则展示状态标签）
+function va_title(ast) :
+{
+    var string state = to_string(dict_get(ast, `state`))
+    if (state == `ready`) {
+        var string av = to_string(dict_get(ast, `agent_ver`))
+        var int pv = to_int(dict_get(ast, `proto_ver`))
+        return `agent 扩展（就绪 · agent ` + av + ` · 协议 v` + to_string(pv) + `）`
+    }
+    return `agent 扩展（` + va_state_disp(state) + `）`
+}
+
+// va_emit_body：把 body 行写入 lines，补齐/截断到恰好 bodyrows 行（保三态长度铁律）
+function va_emit_body(lines, body, bodyrows) :
+{
+    var int i = 0
+    while (i < bodyrows) {
+        if (i < list_size(body)) {
+            list_push(lines, to_string(list_get(body, i)))
+        } else {
+            list_push(lines, ``)
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+function va_page_rows() :
+{
+    var int n = tui.tui_content_rows() - 5
+    if (n < 1) {
+        n = 1
+    }
+    return n
+}
+
+// ==================== 共享导航 / 数据访问 ====================
+
+// va_move_cursor：sync/task 面板共用的光标移动（rpc 面板无列表，total=0 → no-op）
+function va_move_cursor(delta) :
+{
+    var string panel = to_string(va_get(`panel`, `sync`))
+    var int total = 0
+    if (panel == `sync`) {
+        total = list_size(va_diff_list())
+    }
+    if (panel == `task`) {
+        total = list_size(va_remote_tasks())
+    }
+    if (total == 0) {
+        return 0
+    }
+    var int cur = to_int(va_get(`cursor`, 0)) + delta
+    if (cur < 0) {
+        cur = 0
+    }
+    if (cur >= total) {
+        cur = total - 1
+    }
+    va_set(`cursor`, cur)
+    return 0
+}
+
+// va_remote_tasks：tasks 同源快照中 type==remote 的条目（与 tasks tab 一致）
+function va_remote_tasks() :
+{
+    var list snap = tasks.tasks_snapshot()
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(snap)) {
+        var any t = list_get(snap, i)
+        if (to_string(dict_get(t, `type`)) == `remote`) {
+            list_push(out, t)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+function va_diff_list() :
+{
+    var any dl = va_get(`diff_list`, list_new())
+    if (type_of(dl) != `list`) {
+        return list_new()
+    }
+    return dl
+}
+
+function va_profile() :
+{
+    return `default`
+}
+
+// va_load_last：上次同步的续传状态条目（§9.4；无 → 空表，diff 三方裁决退化为两端比较）
+function va_load_last() :
+{
+    var any st = ac.agent_sync_load_state(va_profile())
+    if (type_of(st) == `notfound`) {
+        return list_new()
+    }
+    var any ents = dict_get(st, `entries`)
+    if (type_of(ents) != `list`) {
+        return list_new()
+    }
+    return ents
+}
+
+// va_append_rpc：把多行文本追加到 RPC 尾随日志（环形上限 VA_RPC_LOG_CAP）
+function va_append_rpc(text) :
+{
+    var any rlv = va_get(`rpc_log`, list_new())
+    var list rl = list_new()
+    if (type_of(rlv) == `list`) {
+        rl = rlv
+    }
+    var list parts = str_split(to_string(text), `\n`)
+    var int i = 0
+    while (i < list_size(parts)) {
+        list_push(rl, to_string(list_get(parts, i)))
+        i = i + 1
+    }
+    if (list_size(rl) > VA_RPC_LOG_CAP) {
+        var list trimmed = list_new()
+        var int start = list_size(rl) - VA_RPC_LOG_CAP
+        var int j = start
+        while (j < list_size(rl)) {
+            list_push(trimmed, list_get(rl, j))
+            j = j + 1
+        }
+        rl = trimmed
+    }
+    va_set(`rpc_log`, rl)
+    return 0
+}

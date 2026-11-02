@@ -1406,9 +1406,17 @@ function agent_entry_hash(e) :
     return ``
 }
 
-// 两端都存在且有差异时的三方裁决（§9.3 第4行）。
+// 两端都存在且有差异时的裁决（§9.3 第4行）。
+//   镜像模式为单向权威，冲突由权威方直接覆盖：镜像上传→本地覆盖远端（upload）、
+//   镜像下载→远端覆盖本地（download）；仅双向模式做三方裁决（与上次同步戳比对，双变判冲突默认跳过）。
 function agent_diff_both_changed(lv, rv, sv, mode) :
 {
+    if (mode == SYNC_MODE_MIRROR_UP) {
+        return DIFF_UPLOAD
+    }
+    if (mode == SYNC_MODE_MIRROR_DOWN) {
+        return DIFF_DOWNLOAD
+    }
     if (type_of(sv) != `notfound`) {
         var string sh = agent_entry_hash(sv)
         var string lh = agent_entry_hash(lv)
