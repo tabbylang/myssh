@@ -17,6 +17,7 @@
 
 use ssh_conn as conn
 use sftp
+use shfs
 use tasks
 use agent_client as ac
 
@@ -73,12 +74,14 @@ function short(s) :
     return t
 }
 
-// pump_once：驱动一帧——conn_drain_events 泵 socket→chan_dispatch（喂 agent/sftp channel rxq），
-//   sftp_poll 推进部署/同步字节流水线，agent_poll 推进会话状态机 + 抽干自有 channel rxq。
+// pump_once：驱动一帧——conn_drain_events 泵 socket→chan_dispatch（喂 agent/sftp/shfs channel rxq），
+//   sftp_poll / shfs_poll 推进部署/同步字节流水线（SFTP 不可用时部署回退 shell），
+//   agent_poll 推进会话状态机 + 抽干自有 channel rxq。
 function pump_once() :
 {
     conn.conn_drain_events()
     sftp.sftp_poll()
+    shfs.shfs_poll()
     ac.agent_poll()
     return 0
 }
@@ -119,7 +122,7 @@ function task_state(tid) :
     return to_string(dict_get(tk, `state`))
 }
 
-// xfer_wait：泵一个 SFTP 传输 task 至 done(1)/error(0)/超时(0)（同步字节面走 SFTP，docs/03 §9.5）
+// xfer_wait：泵一个传输 task 至 done(1)/error(0)/超时(0)（字节面优先 SFTP，无 SFTP 时回退 shell）
 function xfer_wait(tid) :
 {
     if (tid < 0) {
@@ -129,6 +132,7 @@ function xfer_wait(tid) :
     while (timestamp_ms() - ut0 < 30000) {
         conn.conn_drain_events()
         sftp.sftp_poll()
+        shfs.shfs_poll()
         var string us = task_state(tid)
         if (us == `done`) {
             return 1
@@ -231,9 +235,7 @@ if (rdy == 1) {
     // ---- 阶段2：任务全链路 START→STATUS NTF→LOG 增量→STOP→exit_code ----
     print(`== 阶段2：任务全链路（自然结束 + 显式 STOP）==`)
     var list aa = list_new()
-    list_push(aa, `-c`)
-    list_push(aa, `sleep 2; echo done`)
-    var int tidA = ac.agent_task_start(`sh`, aa)
+    var int tidA = ac.agent_task_start(`sh -c 'sleep 2; echo done'`, aa)
     check(`TASK_START(sh -c 'sleep 2; echo done') → 本地 id`, tidA >= 0)
     var int pidA = task_pid(tidA)
     check(`TASK_START 回填 pid > 0`, pidA > 0)
@@ -279,11 +281,10 @@ if (rdy == 1) {
     }
     check(`TASK_LOG 增量含 'done'`, sawDone == 1)
 
-    // Task B：显式 STOP（graceful SIGTERM）
+    // Task B：显式 STOP（graceful SIGTERM）——完整命令行作为单一 cmd（同 view_tasks `n` 真实调用），
+    //   保留引号使 `sleep 30` 真正长运；若拆成 args 会被空格拼接扁平为 `sh -c sleep 30`（sleep 无时长立即退出）。
     var list bb = list_new()
-    list_push(bb, `-c`)
-    list_push(bb, `sleep 30`)
-    var int tidB = ac.agent_task_start(`sh`, bb)
+    var int tidB = ac.agent_task_start(`sh -c 'sleep 30'`, bb)
     check(`TASK_START(sh -c 'sleep 30') → 本地 id`, tidB >= 0)
     var int pidB = task_pid(tidB)
     check(`长任务 pid > 0`, pidB > 0)
@@ -303,7 +304,12 @@ if (rdy == 1) {
         tdok = 1
     }
     check(`本地 testdata 就绪`, tdok == 1)
-    var any mkR = sftp.sftp_mkdir(REMOTE_DIR, 8000)
+    // 创建远端同步目录：SFTP 优先，无 SFTP 子系统（dropbear 等）回退 shell mkdir
+    if (sftp.sftp_ready() == 1) {
+        var any mkR = sftp.sftp_mkdir(REMOTE_DIR, 8000)
+    } else {
+        var any mkR2 = shfs.shfs_mkdir(REMOTE_DIR, 8000)
+    }
     pump_for(200)
     var list loc = ac.agent_local_manifest(LOCAL_TD, -1)
     check(`本地 manifest ≥2 条目`, list_size(loc) >= 2)

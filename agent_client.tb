@@ -17,6 +17,7 @@ use agent_proto as proto
 use ssh_channel as ch
 use ssh_conn as conn
 use sftp
+use shfs
 use tasks
 
 // sync 续传状态持久化用（§9.4）：与 config.tb 同源 json 插件（plugin_load 幂等，重复加载安全）。
@@ -86,6 +87,7 @@ function agent_reset() :
     dict_set(SESSION, `frame_seq`, 1)
     dict_set(SESSION, `msg_seq`, 1)
     dict_set(SESSION, `deploy_task`, -1)
+    dict_set(SESSION, `deploy_backend`, `sftp`)
     dict_set(SESSION, `error`, ``)
     dict_set(SESSION, `start_ms`, 0)
     dict_set(SESSION, `last_hb_ms`, 0)
@@ -675,18 +677,31 @@ function agent_connect() :
         dict_set(SESSION, `deploy_task`, -1)
         return 0
     }
-    // real：确保远端目录 + 启动 SFTP 上传（非阻塞；agent_poll 等 task done）
+    // real：部署 agent.sh —— SFTP 优先；无 SFTP 子系统（dropbear 等）回退 shell(cat) 上传。
+    //   镜像 view_files 后端回退（docs/02 §6.2）：两条上传路径都注册进 tasks，agent_deploy_finished
+    //   按 task 状态推进 DEPLOYING→STARTING（sftp_poll / shfs_poll 均在 main.tick_timers 内每帧驱动）。
     if (sftp.sftp_ready() != 1) {
         sftp.sftp_connect(AGENT_OPEN_TIMEOUT_MS)
     }
-    sftp.sftp_mkdir(AGENT_REMOTE_DIR, AGENT_OPEN_TIMEOUT_MS)
-    var any tid = sftp.sftp_start_upload(AGENT_LOCAL_SH, AGENT_REMOTE_SH)
-    if (type_of(tid) == `notfound`) {
-        dict_set(SESSION, `error`, `agent.sh 上传启动失败`)
+    if (sftp.sftp_ready() == 1) {
+        sftp.sftp_mkdir(AGENT_REMOTE_DIR, AGENT_OPEN_TIMEOUT_MS)
+        var any tid = sftp.sftp_start_upload(AGENT_LOCAL_SH, AGENT_REMOTE_SH)
+        if (type_of(tid) != `notfound`) {
+            dict_set(SESSION, `deploy_task`, tid)
+            dict_set(SESSION, `deploy_backend`, `sftp`)
+            return 0
+        }
+    }
+    // 回退 shell 后端：mkdir + cat 上传（相对路径解析于 exec cwd=home，与 sftp 相对 home 语义一致）
+    shfs.shfs_mkdir(AGENT_REMOTE_DIR, AGENT_OPEN_TIMEOUT_MS)
+    var any stid = shfs.shfs_start_upload(AGENT_LOCAL_SH, AGENT_REMOTE_SH, AGENT_OPEN_TIMEOUT_MS)
+    if (type_of(stid) == `notfound`) {
+        dict_set(SESSION, `error`, `agent.sh 上传启动失败（` + shfs.shfs_last_error() + `）`)
         agent_to_absent()
         return 0
     }
-    dict_set(SESSION, `deploy_task`, tid)
+    dict_set(SESSION, `deploy_task`, stid)
+    dict_set(SESSION, `deploy_backend`, `shell`)
     return 0
 }
 
@@ -1333,7 +1348,11 @@ function agent_sync_upload(local_path, remote_path) :
     if (AGENT_MOCK == 1) {
         return agent_nf()
     }
-    return sftp.sftp_start_upload(to_string(local_path), to_string(remote_path))
+    // 字节面优先 SFTP；无 SFTP 子系统（dropbear 等）回退 shell(cat) 上传（与部署同源后端选择）
+    if (sftp.sftp_ready() == 1) {
+        return sftp.sftp_start_upload(to_string(local_path), to_string(remote_path))
+    }
+    return shfs.shfs_start_upload(to_string(local_path), to_string(remote_path), AGENT_OPEN_TIMEOUT_MS)
 }
 
 function agent_sync_download(remote_path, local_path) :
@@ -1341,7 +1360,10 @@ function agent_sync_download(remote_path, local_path) :
     if (AGENT_MOCK == 1) {
         return agent_nf()
     }
-    return sftp.sftp_start_download(to_string(remote_path), to_string(local_path))
+    if (sftp.sftp_ready() == 1) {
+        return sftp.sftp_start_download(to_string(remote_path), to_string(local_path))
+    }
+    return shfs.shfs_start_download(to_string(remote_path), to_string(local_path), -1, AGENT_OPEN_TIMEOUT_MS)
 }
 
 // ---- 本地清单遍历（file_* 内置；本地无 mtime/perms，仅 name/size/is_dir）----
