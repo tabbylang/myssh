@@ -1,0 +1,686 @@
+// connmgr.tb — 无参数启动时的连接管理器（docs/02 §10 扩展）
+//
+// 会话建立前的独立 TUI 循环：列出 ~/.myssh/config.json 的 servers（已保存连接），支持
+//   ⏎ 选中即连、a 表单新增（名字/IP/端口/账号/密码，名字留空则用 IP）、d 删除确认、q 退出。
+// 选中/新增后返回连接名（string）给 main，由 main 经 config.config_load_named 组装 CFG 并连接；
+//   退出返回 notfound。
+// 渲染铁律：内容行必须纯文本（无 SGR/转义）——tui_clip 按显示列宽补齐且原样透传 ESC，
+//   故光标用 ▸ / ▉ 标记而非反显（同 view_ports/view_files 约定）。状态/提示栏复用 tui 渲染器。
+// 依赖：tui（尺寸/渲染/按键解码）、config（servers 读写）。无循环依赖。
+
+use tui
+use config
+
+// 表单字段序号
+const int CM_F_NAME = 0
+const int CM_F_HOST = 1
+const int CM_F_PORT = 2
+const int CM_F_USER = 3
+const int CM_F_PASS = 4
+const int CM_FIELD_N = 5
+
+var dict ST = dict_new()
+var dict __CM_NF_SRC = dict_new()
+
+function cm_nf() :
+{
+    return dict_get(__CM_NF_SRC, `__cm_missing__`)
+}
+
+// ==================== 惰性状态存取 ====================
+
+function cm_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+function cm_set(key, val) :
+{
+    dict_set(ST, key, val)
+    return 0
+}
+
+// ==================== 纯助手 ====================
+
+function cm_empty_fields() :
+{
+    var list f = list_new()
+    list_push(f, ``)        // 名字
+    list_push(f, ``)        // IP/主机
+    list_push(f, `22`)      // 端口（默认）
+    list_push(f, ``)        // 账号
+    list_push(f, ``)        // 密码
+    return f
+}
+
+function cm_field_label(idx) :
+{
+    if (idx == CM_F_NAME) {
+        return `名字`
+    }
+    if (idx == CM_F_HOST) {
+        return `IP/主机`
+    }
+    if (idx == CM_F_PORT) {
+        return `端口`
+    }
+    if (idx == CM_F_USER) {
+        return `账号`
+    }
+    return `密码`
+}
+
+function cm_all_digits(str) :
+{
+    var string t = to_string(str)
+    if (str_len(t) == 0) {
+        return 0
+    }
+    var int i = 0
+    while (i < str_len(t)) {
+        var int c = ord(str_char_at(t, i))
+        if (c < 48 || c > 57) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// cm_is_named_key：导航/功能/控制键 → 1（不作为文本插入表单字段）
+function cm_is_named_key(kn) :
+{
+    var string k = to_string(kn)
+    if (str_starts_with(k, `ctrl+`)) {
+        return 1
+    }
+    if (str_starts_with(k, `alt+`)) {
+        return 1
+    }
+    if (k == `up` || k == `down` || k == `left` || k == `right`) {
+        return 1
+    }
+    if (k == `home` || k == `end` || k == `pgup` || k == `pgdn`) {
+        return 1
+    }
+    if (k == `insert` || k == `delete` || k == `enter` || k == `backspace`) {
+        return 1
+    }
+    if (k == `tab` || k == `esc`) {
+        return 1
+    }
+    if (str_len(k) >= 2 && str_char_at(k, 0) == `f`) {
+        if (cm_all_digits(str_sub(k, 1, str_len(k) - 1)) == 1) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// cm_window：给定光标/top/可视行数/总数 → 调整后 top（保证光标可见）
+function cm_window(cursor, top, nrows, total) :
+{
+    if (nrows <= 0) {
+        nrows = 1
+    }
+    var int t = top
+    if (t < 0) {
+        t = 0
+    }
+    if (total <= nrows) {
+        return 0
+    }
+    if (cursor < t) {
+        t = cursor
+    }
+    if (cursor >= t + nrows) {
+        t = cursor - nrows + 1
+    }
+    if (t + nrows > total) {
+        t = total - nrows
+    }
+    if (t < 0) {
+        t = 0
+    }
+    return t
+}
+
+// ==================== 状态初始化 / 数据加载 ====================
+
+function cm_reload() :
+{
+    cm_set(`servers`, config.config_servers_list(cm_get(`cfg_path`, ``)))
+    var int total = list_size(cm_get(`servers`, list_new()))
+    var int cur = cm_get(`cursor`, 0)
+    if (cur >= total) {
+        cur = total - 1
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    cm_set(`cursor`, cur)
+    return 0
+}
+
+function cm_init(cfg_path) :
+{
+    cm_set(`cfg_path`, to_string(cfg_path))
+    cm_set(`view`, `list`)
+    cm_set(`cursor`, 0)
+    cm_set(`top`, 0)
+    cm_set(`msg`, ``)
+    cm_set(`fidx`, 0)
+    cm_set(`fpos`, 0)
+    cm_set(`fields`, cm_empty_fields())
+    cm_set(`confirm_name`, ``)
+    cm_set(`quit`, 0)
+    cm_set(`chosen`, ``)
+    cm_set(`servers`, list_new())
+    cm_reload()
+    return 0
+}
+
+// ==================== 列表光标 / 分页 ====================
+
+function cm_page_rows() :
+{
+    var int n = tui.tui_rows() - 6
+    if (n < 1) {
+        n = 1
+    }
+    return n
+}
+
+function cm_move_cursor(delta) :
+{
+    var int total = list_size(cm_get(`servers`, list_new()))
+    if (total == 0) {
+        return 0
+    }
+    var int cur = cm_get(`cursor`, 0) + delta
+    if (cur < 0) {
+        cur = 0
+    }
+    if (cur >= total) {
+        cur = total - 1
+    }
+    cm_set(`cursor`, cur)
+    return 0
+}
+
+function cm_selected() :
+{
+    var list servers = cm_get(`servers`, list_new())
+    var int cur = cm_get(`cursor`, 0)
+    if (cur < 0 || cur >= list_size(servers)) {
+        return cm_nf()
+    }
+    return list_get(servers, cur)
+}
+
+// ==================== 表单字段存取 ====================
+
+function cm_cur_field() :
+{
+    var list f = cm_get(`fields`, cm_empty_fields())
+    var int idx = cm_get(`fidx`, 0)
+    if (idx < 0 || idx >= list_size(f)) {
+        return ``
+    }
+    return to_string(list_get(f, idx))
+}
+
+function cm_set_field(idx, val) :
+{
+    var list f = cm_get(`fields`, cm_empty_fields())
+    if (idx >= 0 && idx < list_size(f)) {
+        list_set(f, idx, to_string(val))
+        cm_set(`fields`, f)
+    }
+    return 0
+}
+
+function cm_field_move(delta) :
+{
+    var int idx = cm_get(`fidx`, 0) + delta
+    if (idx < 0) {
+        idx = 0
+    }
+    if (idx >= CM_FIELD_N) {
+        idx = CM_FIELD_N - 1
+    }
+    cm_set(`fidx`, idx)
+    cm_set(`fpos`, str_len(cm_cur_field()))
+    return 0
+}
+
+function cm_pos_move(delta) :
+{
+    var int len = str_len(cm_cur_field())
+    var int pos = cm_get(`fpos`, 0) + delta
+    if (pos < 0) {
+        pos = 0
+    }
+    if (pos > len) {
+        pos = len
+    }
+    cm_set(`fpos`, pos)
+    return 0
+}
+
+// ==================== 动作 ====================
+
+function cm_open_form() :
+{
+    cm_set(`view`, `form`)
+    cm_set(`fields`, cm_empty_fields())
+    cm_set(`fidx`, 0)
+    cm_set(`fpos`, 0)
+    cm_set(`msg`, ``)
+    return 0
+}
+
+// cm_submit_form：校验 → 名字留空用 IP → 保存 → 置 chosen 并结束循环（1）；校验失败留在表单（0）
+function cm_submit_form() :
+{
+    var list f = cm_get(`fields`, cm_empty_fields())
+    var string name = str_trim(to_string(list_get(f, CM_F_NAME)))
+    var string host = str_trim(to_string(list_get(f, CM_F_HOST)))
+    var string ports = str_trim(to_string(list_get(f, CM_F_PORT)))
+    var string user = str_trim(to_string(list_get(f, CM_F_USER)))
+    var string pass = to_string(list_get(f, CM_F_PASS))
+    if (host == ``) {
+        cm_set(`msg`, `IP/主机不能为空`)
+        return 0
+    }
+    var int port = 22
+    if (ports != ``) {
+        if (cm_all_digits(ports) == 0) {
+            cm_set(`msg`, `端口非法：` + ports)
+            return 0
+        }
+        port = to_int(ports)
+        if (port <= 0 || port > 65535) {
+            cm_set(`msg`, `端口超出范围：` + ports)
+            return 0
+        }
+    }
+    if (name == ``) {
+        name = host
+    }
+    config.config_save_server(cm_get(`cfg_path`, ``), name, host, user, port, pass)
+    cm_set(`chosen`, name)
+    return 1
+}
+
+function cm_open_delete() :
+{
+    var any e = cm_selected()
+    if (type_of(e) == `notfound`) {
+        cm_set(`msg`, `无连接可删除`)
+        return 0
+    }
+    cm_set(`view`, `confirm`)
+    cm_set(`confirm_name`, to_string(dict_get(e, `name`)))
+    cm_set(`msg`, ``)
+    return 0
+}
+
+function cm_do_delete() :
+{
+    var string name = to_string(cm_get(`confirm_name`, ``))
+    config.config_delete_server(cm_get(`cfg_path`, ``), name)
+    cm_set(`view`, `list`)
+    cm_reload()
+    cm_set(`msg`, `已删除连接 ` + name)
+    return 0
+}
+
+function cm_do_connect() :
+{
+    var any e = cm_selected()
+    if (type_of(e) == `notfound`) {
+        cm_set(`msg`, `无连接可选，按 a 新增`)
+        return 0
+    }
+    cm_set(`chosen`, to_string(dict_get(e, `name`)))
+    return 1
+}
+
+// ==================== 键处理 ====================
+
+function cm_key_list(k) :
+{
+    if (k == `q` || k == `ctrl+c` || k == `ctrl+]`) {
+        cm_set(`quit`, 1)
+        return 1
+    }
+    if (k == `up`) {
+        return cm_move_cursor(-1)
+    }
+    if (k == `down`) {
+        return cm_move_cursor(1)
+    }
+    if (k == `home`) {
+        cm_set(`cursor`, 0)
+        return 0
+    }
+    if (k == `end`) {
+        var int total = list_size(cm_get(`servers`, list_new()))
+        if (total > 0) {
+            cm_set(`cursor`, total - 1)
+        }
+        return 0
+    }
+    if (k == `pgup`) {
+        return cm_move_cursor(0 - cm_page_rows())
+    }
+    if (k == `pgdn`) {
+        return cm_move_cursor(cm_page_rows())
+    }
+    if (k == `a`) {
+        return cm_open_form()
+    }
+    if (k == `d` || k == `delete`) {
+        return cm_open_delete()
+    }
+    if (k == `enter`) {
+        return cm_do_connect()
+    }
+    return 0
+}
+
+function cm_key_form(k) :
+{
+    if (k == `ctrl+c`) {
+        cm_set(`quit`, 1)
+        return 1
+    }
+    if (k == `esc`) {
+        cm_set(`view`, `list`)
+        cm_set(`msg`, `已取消新增`)
+        return 0
+    }
+    if (k == `enter`) {
+        return cm_submit_form()
+    }
+    if (k == `up`) {
+        return cm_field_move(-1)
+    }
+    if (k == `down` || k == `tab`) {
+        return cm_field_move(1)
+    }
+    if (k == `left`) {
+        return cm_pos_move(-1)
+    }
+    if (k == `right`) {
+        return cm_pos_move(1)
+    }
+    if (k == `home`) {
+        cm_set(`fpos`, 0)
+        return 0
+    }
+    if (k == `end`) {
+        cm_set(`fpos`, str_len(cm_cur_field()))
+        return 0
+    }
+    var string buf = cm_cur_field()
+    var int pos = cm_get(`fpos`, 0)
+    var int blen = str_len(buf)
+    var int fidx = cm_get(`fidx`, 0)
+    if (pos > blen) {
+        pos = blen
+    }
+    if (pos < 0) {
+        pos = 0
+    }
+    if (k == `backspace`) {
+        if (pos > 0) {
+            cm_set_field(fidx, str_sub(buf, 0, pos - 1) + str_sub(buf, pos, blen - pos))
+            cm_set(`fpos`, pos - 1)
+        }
+        return 0
+    }
+    if (k == `delete`) {
+        if (pos < blen) {
+            cm_set_field(fidx, str_sub(buf, 0, pos) + str_sub(buf, pos + 1, blen - pos - 1))
+        }
+        return 0
+    }
+    if (k != `` && cm_is_named_key(k) == 0) {
+        cm_set_field(fidx, str_sub(buf, 0, pos) + k + str_sub(buf, pos, blen - pos))
+        cm_set(`fpos`, pos + str_len(k))
+        return 0
+    }
+    return 0
+}
+
+function cm_key_confirm(k) :
+{
+    if (k == `ctrl+c`) {
+        cm_set(`quit`, 1)
+        return 1
+    }
+    if (k == `y`) {
+        return cm_do_delete()
+    }
+    if (k == `n` || k == `esc`) {
+        cm_set(`view`, `list`)
+        cm_set(`msg`, `已取消`)
+        return 0
+    }
+    return 0
+}
+
+function cm_handle_raw(raw) :
+{
+    var any kn = tui.io_key_decode(raw)
+    var string k = ``
+    if (type_of(kn) != `notfound`) {
+        k = to_string(kn)
+    }
+    var string view = to_string(cm_get(`view`, `list`))
+    if (view == `form`) {
+        return cm_key_form(k)
+    }
+    if (view == `confirm`) {
+        return cm_key_confirm(k)
+    }
+    return cm_key_list(k)
+}
+
+// ==================== 渲染 ====================
+
+// cm_frame：状态栏 + 分隔线 + 内容区(ROWS-3) + 提示栏，凑满 ROWS 行交 tui_commit
+function cm_frame(content, status, hint) :
+{
+    var list frame = list_new()
+    list_push(frame, tui.tui_render_status(status))
+    list_push(frame, tui.tui_render_separator())
+    var int crows = tui.tui_rows() - 3
+    if (crows < 0) {
+        crows = 0
+    }
+    var int i = 0
+    while (i < crows) {
+        var string line = ``
+        if (i < list_size(content)) {
+            line = to_string(list_get(content, i))
+        }
+        list_push(frame, tui.tui_clip(line, tui.tui_cols()))
+        i = i + 1
+    }
+    list_push(frame, tui.tui_render_hint(hint))
+    return frame
+}
+
+function cm_render_list() :
+{
+    var list lines = list_new()
+    var list servers = cm_get(`servers`, list_new())
+    var int total = list_size(servers)
+    list_push(lines, `已保存的连接（` + to_string(total) + `）`)
+    list_push(lines, `  ` + tui.tui_clip(`名字`, 18) + ` ` + tui.tui_clip(`主机/IP`, 22) + ` ` + tui.tui_clip(`端口`, 6) + ` ` + tui.tui_clip(`账号`, 12) + `口令`)
+    var int rows = cm_page_rows()
+    var int cur = cm_get(`cursor`, 0)
+    if (cur >= total) {
+        cur = 0
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    var int top = cm_window(cur, cm_get(`top`, 0), rows, total)
+    cm_set(`top`, top)
+    if (total == 0) {
+        list_push(lines, `  （无已保存连接）按 a 新增：名字 / IP / 端口 / 账号 / 密码`)
+        var int b = 1
+        while (b < rows) {
+            list_push(lines, ``)
+            b = b + 1
+        }
+    } else {
+        var int r = 0
+        while (r < rows) {
+            var int idx = top + r
+            if (idx < total) {
+                var dict e = list_get(servers, idx)
+                var string marker = ` `
+                if (idx == cur) {
+                    marker = `▸`
+                }
+                var string line = marker + ` `
+                line = line + tui.tui_clip(to_string(dict_get(e, `name`)), 18) + ` `
+                line = line + tui.tui_clip(to_string(dict_get(e, `host`)), 22) + ` `
+                line = line + tui.tui_clip(to_string(dict_get(e, `port`)), 6) + ` `
+                line = line + tui.tui_clip(to_string(dict_get(e, `user`)), 12)
+                if (dict_get(e, `has_pw`) == 1) {
+                    line = line + `已存`
+                } else {
+                    line = line + `无`
+                }
+                list_push(lines, line)
+            } else {
+                list_push(lines, ``)
+            }
+            r = r + 1
+        }
+    }
+    list_push(lines, ` ` + to_string(cm_get(`msg`, ``)))
+    return lines
+}
+
+// cm_field_display：字段值（密码打星）；活动字段在 fpos 处插入 ▉ 伪光标
+function cm_field_display(idx) :
+{
+    var list f = cm_get(`fields`, cm_empty_fields())
+    if (idx < 0 || idx >= list_size(f)) {
+        return ``
+    }
+    var string val = to_string(list_get(f, idx))
+    var string shown = val
+    if (idx == CM_F_PASS) {
+        shown = str_repeat(`*`, str_len(val))
+    }
+    if (idx != cm_get(`fidx`, 0)) {
+        return shown
+    }
+    var int slen = str_len(shown)
+    var int pos = cm_get(`fpos`, 0)
+    if (pos > slen) {
+        pos = slen
+    }
+    if (pos < 0) {
+        pos = 0
+    }
+    return str_sub(shown, 0, pos) + `▉` + str_sub(shown, pos, slen - pos)
+}
+
+function cm_render_form() :
+{
+    var list lines = list_new()
+    list_push(lines, `新增连接`)
+    list_push(lines, `  名字留空则自动使用 IP；密码将明文保存到 config.json`)
+    list_push(lines, ``)
+    var int i = 0
+    while (i < CM_FIELD_N) {
+        var string mark = ` `
+        if (i == cm_get(`fidx`, 0)) {
+            mark = `▸`
+        }
+        list_push(lines, `  ` + mark + ` ` + tui.tui_clip(cm_field_label(i), 9) + `: ` + cm_field_display(i))
+        i = i + 1
+    }
+    list_push(lines, ``)
+    list_push(lines, ` ` + to_string(cm_get(`msg`, ``)))
+    return lines
+}
+
+function cm_render_confirm() :
+{
+    var list lines = list_new()
+    list_push(lines, `删除连接`)
+    list_push(lines, ``)
+    list_push(lines, `  确认删除 ` + to_string(cm_get(`confirm_name`, ``)) + ` ？此操作会写回 config.json。`)
+    list_push(lines, ``)
+    list_push(lines, `  [y] 确认删除    [n]/[Esc] 取消`)
+    list_push(lines, ``)
+    list_push(lines, ` ` + to_string(cm_get(`msg`, ``)))
+    return lines
+}
+
+function cm_render() :
+{
+    var string view = to_string(cm_get(`view`, `list`))
+    var list content = cm_render_list()
+    var string hint = ` ↑↓选择  ⏎连接  a新增  d删除  q退出`
+    if (view == `form`) {
+        content = cm_render_form()
+        hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存并连接  Esc取消`
+    }
+    if (view == `confirm`) {
+        content = cm_render_confirm()
+        hint = ` y确认删除  n/Esc取消`
+    }
+    var list frame = cm_frame(content, ` myssh — 连接管理`, hint)
+    tui.tui_commit(frame)
+    return 1
+}
+
+// ==================== 主循环 ====================
+
+// connmgr_run：进入连接管理器循环 → 选定连接名（string）| 退出（notfound）
+//   前置：调用方已 io_enable_raw + tui_init（本函数只负责渲染与按键）。
+function connmgr_run(cfg_path) :
+{
+    cm_init(cfg_path)
+    tui.tui_force_full()
+    var int done = 0
+    while (done == 0) {
+        cm_render()
+        var any raw = tui.io_key_poll(50)
+        if (type_of(raw) == `notfound`) {
+            cm_set(`quit`, 1)
+            done = 1
+        } else {
+            if (str_byte_len(raw) > 0) {
+                done = cm_handle_raw(raw)
+            }
+            var any sz = tui.io_size()
+            if (type_of(sz) != `notfound`) {
+                var int c = dict_get(sz, `cols`)
+                var int r = dict_get(sz, `rows`)
+                if (c != tui.tui_cols() || r != tui.tui_rows()) {
+                    tui.tui_resize(sz)
+                    tui.tui_force_full()
+                }
+            }
+        }
+    }
+    if (cm_get(`quit`, 0) == 1) {
+        return cm_nf()
+    }
+    return cm_get(`chosen`, ``)
+}

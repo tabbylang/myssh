@@ -253,6 +253,42 @@ function config_parse_cli(argv) :
     return cli
 }
 
+// ==================== cfg 组装（config_load / config_load_named 共用）====================
+
+// config_build_cfg：由已解析的连接要素组装 cfg dict（escape_key 校验 + 全字段）。
+//   password 为空串则不写入 cfg（conn 侧据 dict_has(`password`) 判定是否交互提示）。
+function config_build_cfg(host, user, port, identity, alias, forwards, dfl, cfg_path, verbose, servers, password) :
+{
+    // escape_key 校验
+    var string esc = to_string(dict_get(dfl, `escape_key`))
+    var int eb = config_escape_byte(esc)
+    if (eb < 0) {
+        config_warn(`escape_key 非法值 ` + esc + `，回退默认 ctrl+]`)
+        esc = `ctrl+]`
+        eb = 29
+    }
+    var dict cfg = dict_new()
+    dict_set(cfg, `host`, host)
+    dict_set(cfg, `user`, user)
+    dict_set(cfg, `port`, port)
+    dict_set(cfg, `identity`, identity)
+    dict_set(cfg, `forwards`, forwards)
+    dict_set(cfg, `config_path`, cfg_path)
+    dict_set(cfg, `alias`, alias)
+    dict_set(cfg, `escape_key`, esc)
+    dict_set(cfg, `escape_byte`, eb)
+    dict_set(cfg, `ssh_keepalive_sec`, dict_get(dfl, `ssh_keepalive_sec`))
+    dict_set(cfg, `agent_heartbeat_sec`, dict_get(dfl, `agent_heartbeat_sec`))
+    dict_set(cfg, `transfer_pipeline`, dict_get(dfl, `transfer_pipeline`))
+    dict_set(cfg, `part_suffix`, to_string(dict_get(dfl, `part_suffix`)))
+    dict_set(cfg, `verbose`, verbose)
+    dict_set(cfg, `servers`, servers)
+    if (str_byte_len(to_string(password)) > 0) {
+        dict_set(cfg, `password`, to_string(password))
+    }
+    return cfg
+}
+
 // ==================== 主入口 ====================
 
 // config_load(argv) → dict cfg（合并解析结果）；致命配置错误 throw
@@ -292,6 +328,7 @@ function config_load(argv) :
     }
     var int port = dict_get(dfl, `port`)
     var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
+    var string password = ``
     // 别名解析（CLI > 别名条目 > defaults）
     var string alias = ``
     if (host != `` && dict_has(servers, host)) {
@@ -314,6 +351,9 @@ function config_load(argv) :
         if (dict_has(cli, `identity`) == false && dict_has(entry, `identity`)) {
             identity = config_expand(to_string(dict_get(entry, `identity`)))
         }
+        if (dict_has(entry, `password`)) {
+            password = to_string(dict_get(entry, `password`))
+        }
     }
     // CLI 显式覆盖
     if (dict_has(cli, `port`)) {
@@ -332,34 +372,221 @@ function config_load(argv) :
         config_warn(`端口非法 ` + to_string(port) + `，回退 22`)
         port = 22
     }
-    // escape_key 校验
-    var string esc = to_string(dict_get(dfl, `escape_key`))
-    var int eb = config_escape_byte(esc)
-    if (eb < 0) {
-        config_warn(`escape_key 非法值 ` + esc + `，回退默认 ctrl+]`)
-        esc = `ctrl+]`
-        eb = 29
-    }
-    // 组装
-    var dict cfg = dict_new()
-    dict_set(cfg, `host`, host)
-    dict_set(cfg, `user`, user)
-    dict_set(cfg, `port`, port)
-    dict_set(cfg, `identity`, identity)
-    dict_set(cfg, `forwards`, dict_get(cli, `forwards`))
-    dict_set(cfg, `config_path`, cfg_path)
-    dict_set(cfg, `alias`, alias)
-    dict_set(cfg, `escape_key`, esc)
-    dict_set(cfg, `escape_byte`, eb)
-    dict_set(cfg, `ssh_keepalive_sec`, dict_get(dfl, `ssh_keepalive_sec`))
-    dict_set(cfg, `agent_heartbeat_sec`, dict_get(dfl, `agent_heartbeat_sec`))
-    dict_set(cfg, `transfer_pipeline`, dict_get(dfl, `transfer_pipeline`))
-    dict_set(cfg, `part_suffix`, to_string(dict_get(dfl, `part_suffix`)))
     var int verbose = 0
     if (dict_has(cli, `verbose`)) {
         verbose = dict_get(cli, `verbose`)
     }
-    dict_set(cfg, `verbose`, verbose)
-    dict_set(cfg, `servers`, servers)
-    return cfg
+    return config_build_cfg(host, user, port, identity, alias, dict_get(cli, `forwards`), dfl, cfg_path, verbose, servers, password)
+}
+
+// ==================== servers 表读写（连接管理器用）====================
+//
+// 无参数启动的连接管理器需列出/新增/删除已保存连接。与 config_load 不同，这里不写示例
+// 文件（config_read_root 缺失时返回空 servers），避免把示例 ubuntu 当成真连接展示。
+
+// config_read_root：读取并解析 config.json 全量根对象（不写示例）；缺失/损坏 → {servers:{}}
+function config_read_root(path) :
+{
+    var dict root = dict_new()
+    dict_set(root, `servers`, dict_new())
+    if (file_exists(path) == 0) {
+        return root
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return root
+    }
+    return parsed
+}
+
+// config_write_root：确保目录存在并写出根对象（pretty 2 空格）
+function config_write_root(path, root) :
+{
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_root_servers：取 root.servers（dict 引用）；缺失/非对象 → 游离空 dict（不附着 root）
+function config_root_servers(root) :
+{
+    if (dict_has(root, `servers`) && type_of(dict_get(root, `servers`)) == `dict`) {
+        return dict_get(root, `servers`)
+    }
+    return dict_new()
+}
+
+// config_ensure_servers：取/建 root.servers（保证附着于 root，供写回）
+function config_ensure_servers(root) :
+{
+    if (dict_has(root, `servers`) == false || type_of(dict_get(root, `servers`)) != `dict`) {
+        dict_set(root, `servers`, dict_new())
+    }
+    return dict_get(root, `servers`)
+}
+
+// config_str_lt：字节序 a<b → 1 / 否 → 0（避免依赖字符串比较运算符）
+function config_str_lt(a, b) :
+{
+    var string x = to_string(a)
+    var string y = to_string(b)
+    var int n = str_len(x)
+    var int m = str_len(y)
+    var int lim = n
+    if (m < lim) {
+        lim = m
+    }
+    var int i = 0
+    while (i < lim) {
+        var int cx = ord(str_char_at(x, i))
+        var int cy = ord(str_char_at(y, i))
+        if (cx != cy) {
+            if (cx < cy) {
+                return 1
+            }
+            return 0
+        }
+        i = i + 1
+    }
+    if (n < m) {
+        return 1
+    }
+    return 0
+}
+
+// config_sort_names：插入排序按名升序（跳过空串）——保证列表光标映射跨帧稳定
+function config_sort_names(names) :
+{
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(names)) {
+        var string nm = to_string(list_get(names, i))
+        if (nm != ``) {
+            var int j = list_size(out)
+            while (j > 0 && config_str_lt(nm, to_string(list_get(out, j - 1))) == 1) {
+                j = j - 1
+            }
+            list_insert(out, j, nm)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// config_servers_list：servers 表 → 按名稳定排序的连接列表 list[dict{name,host,user,port,has_pw}]
+function config_servers_list(path) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    var list names = config_sort_names(str_split(dict_keys(servers), `,`))
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(names)) {
+        var string name = to_string(list_get(names, i))
+        var any ev = dict_get(servers, name)
+        if (type_of(ev) == `dict`) {
+            var dict e = dict_new()
+            dict_set(e, `name`, name)
+            dict_set(e, `host`, to_string(dict_get(ev, `host`)))
+            var string u = ``
+            if (dict_has(ev, `user`)) {
+                u = to_string(dict_get(ev, `user`))
+            }
+            dict_set(e, `user`, u)
+            var int p = 22
+            if (dict_has(ev, `port`)) {
+                p = to_int(dict_get(ev, `port`))
+            }
+            dict_set(e, `port`, p)
+            var int hp = 0
+            if (dict_has(ev, `password`) && str_byte_len(to_string(dict_get(ev, `password`))) > 0) {
+                hp = 1
+            }
+            dict_set(e, `has_pw`, hp)
+            list_push(out, e)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// config_save_server：写入/覆盖一条 servers.<name>（host/user/port/password）并落盘
+function config_save_server(path, name, host, user, port, password) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_ensure_servers(root)
+    var dict entry = dict_new()
+    dict_set(entry, `host`, to_string(host))
+    if (str_byte_len(to_string(user)) > 0) {
+        dict_set(entry, `user`, to_string(user))
+    }
+    dict_set(entry, `port`, to_int(port))
+    if (str_byte_len(to_string(password)) > 0) {
+        dict_set(entry, `password`, to_string(password))
+    }
+    dict_set(servers, to_string(name), entry)
+    return config_write_root(path, root)
+}
+
+// config_delete_server：删除 servers.<name> 并落盘；不存在 → 0 / 已删 → 1
+function config_delete_server(path, name) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    if (dict_has(servers, to_string(name)) == false) {
+        return 0
+    }
+    dict_remove(servers, to_string(name))
+    config_write_root(path, root)
+    return 1
+}
+
+// config_load_named：直接由 servers.<name> 条目组装 cfg（连接管理器选中后调用）。
+//   绕过 CLI [user@]host 解析，故名字含 @ / 前导 - 亦安全；缺条目或缺 host → throw。
+function config_load_named(path, name) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    if (dict_has(servers, to_string(name)) == false) {
+        throw `配置错误：未找到连接 ` + to_string(name)
+    }
+    var any ev = dict_get(servers, to_string(name))
+    if (type_of(ev) != `dict`) {
+        throw `配置错误：servers.` + to_string(name) + ` 不是对象`
+    }
+    var dict entry = ev
+    if (dict_has(entry, `host`) == false) {
+        throw `配置错误：servers.` + to_string(name) + ` 缺少 host 字段`
+    }
+    var dict dfl = config_defaults()
+    if (dict_has(root, `defaults`) && type_of(dict_get(root, `defaults`)) == `dict`) {
+        config_merge_defaults(dfl, dict_get(root, `defaults`))
+    }
+    var string host = to_string(dict_get(entry, `host`))
+    var string user = ``
+    if (dict_has(entry, `user`)) {
+        user = to_string(dict_get(entry, `user`))
+    }
+    if (user == ``) {
+        user = config_current_user()
+    }
+    var int port = to_int(dict_get(dfl, `port`))
+    if (dict_has(entry, `port`)) {
+        port = to_int(dict_get(entry, `port`))
+    }
+    if (port <= 0 || port > 65535) {
+        port = 22
+    }
+    var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
+    if (dict_has(entry, `identity`)) {
+        identity = config_expand(to_string(dict_get(entry, `identity`)))
+    }
+    var string password = ``
+    if (dict_has(entry, `password`)) {
+        password = to_string(dict_get(entry, `password`))
+    }
+    return config_build_cfg(host, user, port, identity, to_string(name), list_new(), dfl, path, 0, servers, password)
 }

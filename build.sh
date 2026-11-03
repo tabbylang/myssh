@@ -12,7 +12,7 @@ rm -f "$PROJECT_DIR"/.tbc/*.tbc
 
 echo "[2/3] Compiling modules..."
 MODS="main ssh_wire ssh_crypto ssh_transport ssh_keys ssh_auth ssh_channel ssh_conn \
-ansi tui tasks config sftp scp fwd agent_proto agent_client \
+ansi tui tasks config connmgr sftp shfs scp fwd agent_proto agent_client \
 view_shell view_files view_tasks view_ports view_mirror view_command \
 agent_ui"
 for m in $MODS; do

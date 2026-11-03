@@ -236,6 +236,12 @@ function vs_set_fullscreen(fs) :
 {
     dict_set(ST, `fullscreen`, fs)
     tui.tui_bars_invalidate()
+    // 退出全屏：远端 TUI（htop/vim）已释放整屏，其鼠标请求随之失效 → 清空 flags，令 term_mouse 回落
+    //   模式 1（仅 tab 栏可点）。避免残留的拖动/全移动模式在 shell 提示符下把划过 tab 栏的移动、内容区
+    //   点击误当交互（误切标签 / 把 SGR 灌进 shell）。htop 退出未必发齐 DECRST，故在此兜底补一道。
+    if (fs == 0) {
+        dict_set(ST, `mouse_flags`, vs_new_mouse_flags())
+    }
     if (vs_get(`direct`, 0) != 1) {
         return fs                       // 未聚焦：仅记状态，on_focus 时按 fullscreen 决定几何
     }

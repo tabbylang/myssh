@@ -20,7 +20,9 @@ echo [2/3] Compiling modules...
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%tui.tb"             || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%tasks.tb"           || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%config.tb"          || goto :err
+"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%connmgr.tb"         || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%sftp.tb"            || goto :err
+"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%shfs.tb"            || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%scp.tb"             || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%fwd.tb"             || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%agent_proto.tb"     || goto :err

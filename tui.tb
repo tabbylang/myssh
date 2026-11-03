@@ -812,6 +812,24 @@ function tui_mouse_parse(raw) :
     return d
 }
 
+// tui_mouse_is_press（纯）：一条已解析的鼠标报告（tui_mouse_parse 输出）是否为「按键按下」。
+//   仅认 fin==`M` 且 cb<32（左/中/右键按下）；排除移动/拖动（cb 含 32 位）、滚轮（cb≥64）、释放（fin==`m`）。
+//   动机：本地 UI 命中（如点 tab 栏切标签）只应在「按下」时触发一次；远端 TUI（htop）会把 term_mouse
+//   抬到拖动(2)/全移动(3)模式，此时鼠标划过 tab 栏、松开、滚轮都会上报事件，若不过滤则掠过即误切标签。
+function tui_mouse_is_press(mp) :
+{
+    if (type_of(mp) != `dict`) {
+        return 0
+    }
+    if (to_string(dict_get(mp, `fin`)) != `M`) {
+        return 0
+    }
+    if (to_int(dict_get(mp, `cb`)) >= 32) {
+        return 0
+    }
+    return 1
+}
+
 // tui_mouse_scan（纯）：在远端输出文本里探测 DECSET/DECRST 的鼠标跟踪开关（1000/1002/1003），就地更新
 //   flags dict（键 m1000 / m1002 / m1003，0/1）并返回。远端程序开鼠标时写 `\x1b[?1000h`（或 1002/1003），
 //   关时写对应 `...l`——本地据此决定 term_mouse 的模式（这正是终端模拟器所做的事）。

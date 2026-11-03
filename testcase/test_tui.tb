@@ -370,6 +370,16 @@ check(`parse release fin m`, to_string(dict_get(mp3, `fin`)) == `m`)
 check(`parse arrow nf`, is_nf(tui.tui_mouse_parse(`\x1b[A`)))
 check(`parse char nf`, is_nf(tui.tui_mouse_parse(`a`)))
 check(`parse short nf`, is_nf(tui.tui_mouse_parse(`\x1b[<0;12M`)))
+// tui_mouse_is_press：仅「按下」为真，排除释放/滚轮/移动/拖动/非鼠标（防高鼠标模式下掠过 tab 栏误切）
+check(`is_press 左键按下`, tui.tui_mouse_is_press(mp1) == 1)
+check(`is_press 滚轮非按下`, tui.tui_mouse_is_press(mp2) == 0)
+check(`is_press 释放非按下`, tui.tui_mouse_is_press(mp3) == 0)
+check(`is_press 右键按下 cb2`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[<2;12;5M`)) == 1)
+check(`is_press 拖动 cb32 非按下`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[<32;12;5M`)) == 0)
+check(`is_press 左拖动 cb33 非按下`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[<33;12;5M`)) == 0)
+check(`is_press 全移动 cb35 非按下`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[<35;12;5M`)) == 0)
+check(`is_press 滚轮下 cb65 非按下`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[<65;12;5M`)) == 0)
+check(`is_press notfound 非按下`, tui.tui_mouse_is_press(tui.tui_mouse_parse(`\x1b[A`)) == 0)
 
 // ==================== 汇总 ====================
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)

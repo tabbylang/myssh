@@ -11,8 +11,10 @@ use tui
 use ansi
 use tasks
 use config
+use connmgr
 use ssh_conn as conn
 use sftp
+use shfs
 use fwd
 use view_shell
 use view_files
@@ -238,8 +240,9 @@ function dispatch_event(ev) :
 function tick_timers() :
 {
     conn.conn_keepalive_tick()
-    // 先推进 SFTP 传输流水线（排空 rxq / 恢复阻塞 / 排队准入），再推进端口转发，最后刷新速度快照
+    // 先推进 SFTP 传输流水线（排空 rxq / 恢复阻塞 / 排队准入），再推进 shell 兜底传输与端口转发，最后刷新速度快照
     sftp.sftp_poll()
+    shfs.shfs_poll()
     fwd.fwd_poll()
     agent_client.agent_poll()
     var list snap = tasks.tasks_snapshot()
@@ -353,11 +356,15 @@ function handle_key(raw) :
         if (type_of(mp) != `notfound`) {
             var int mrow = to_int(dict_get(mp, `row`))
             var int mcol = to_int(dict_get(mp, `col`))
-            // 非全屏时 tab 栏在本地 1-based 行 2 → 命中则切 tab（全屏应用持有整屏时无栏，点击全归远端）
+            // 非全屏时 tab 栏在本地 1-based 行 2 → 命中则切 tab（全屏应用持有整屏时无栏，点击全归远端）。
+            //   仅认「按下」事件：远端把 term_mouse 抬到拖动/全移动模式后，划过 tab 栏的移动、松开、滚轮都会上报，
+            //   若一律当点击则鼠标掠过即误切标签。
             if (mrow == 2 && view_shell.vs_is_fullscreen() == 0) {
-                var int ti = tui.tui_tab_at(mcol)
-                if (ti >= 1 && ti <= 6 && ti != ACTIVE_TAB) {
-                    switch_tab(ti)
+                if (tui.tui_mouse_is_press(mp) == 1) {
+                    var int ti = tui.tui_tab_at(mcol)
+                    if (ti >= 1 && ti <= 6 && ti != ACTIVE_TAB) {
+                        switch_tab(ti)
+                    }
                 }
                 return 1
             }
@@ -647,18 +654,119 @@ function selftest() :
     return fail
 }
 
+// ==================== 会话启动收敛点 ====================
+
+// main_enter_session：tui 已初始化后的会话启动（direct 与 connmgr 两入口共用）。
+//   前置：CFG 就绪、raw 已启用、tui_init 已调用、LAST_COLS/ROWS 已设。
+function main_enter_session() :
+{
+    tui.tui_set_escape(dict_get(CFG, `escape_byte`), dict_get(CFG, `escape_key`))
+    // 5. tasks.init + shell 视图任务
+    tasks.tasks_init()
+    view_shell.view_shell_init()
+
+    // 小屏占位页：等待恢复或退出
+    if (LAST_COLS < MIN_COLS || LAST_ROWS < MIN_ROWS) {
+        if (main_wait_size() == 0) {
+            main_term_reset()
+            return 0
+        }
+    }
+
+    // 6/7/8. 连接 + pty + shell（失败 → 离线页）
+    dict_set(CFG, `cols`, tui.tui_cols())
+    dict_set(CFG, `rows`, tui.tui_rows() - 4)
+    var dict res = conn.conn_connect(CFG)
+    if (dict_get(res, `ok`) != 1) {
+        OFFLINE = 1
+        OFFLINE_MSG = `连接失败：` + to_string(dict_get(res, `error`))
+    } else {
+        ACTIVE_TAB = 1
+        view_shell.on_focus()
+        main_apply_forwards()
+        // 连接建立即触发 agent 后台部署/连接（agent_connect 幂等：state≠absent 直接返回）；
+        // agent_poll 在 tick_timers 中非阻塞推进至 ready，标题栏 ping 无需打开 Mirror/Command 即激活
+        agent_client.agent_connect()
+    }
+
+    // 主循环（先同步一次鼠标：tab 栏常开可点）
+    main_apply_mouse()
+    main_loop()
+    main_cleanup()
+    return 0
+}
+
+// run_connmgr：无目标参数入口——连接管理器（列出/新增/删除已保存连接）→ 选定后组装 CFG 进入会话。
+//   cli0：已解析 CLI（取 --config 路径）。返回进程退出码。
+function run_connmgr(cli0) :
+{
+    var string cfg_path = config.config_default_path()
+    if (dict_has(cli0, `config_path`)) {
+        cfg_path = config.config_expand(to_string(dict_get(cli0, `config_path`)))
+    }
+    // raw 模式 + 尺寸（非 tty → 报错退出）
+    if (tui.io_enable_raw() == false) {
+        print(`myssh: 需要交互式终端（stdin 非 tty，无法进入 raw 模式）`)
+        return 1
+    }
+    var any sz = tui.io_size()
+    if (type_of(sz) == `notfound`) {
+        tui.io_restore()
+        print(`myssh: 需要交互式终端（无法获取终端尺寸）`)
+        return 1
+    }
+    tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME + ansi.ALT_ON + ansi.MOUSE_OFF + ansi.CURSOR_HIDE)
+    tui.tui_init(sz)
+    LAST_COLS = dict_get(sz, `cols`)
+    LAST_ROWS = dict_get(sz, `rows`)
+
+    // 连接管理器循环 → 选定连接名 | notfound（退出）
+    var any chosen = connmgr.connmgr_run(cfg_path)
+    if (type_of(chosen) == `notfound`) {
+        main_term_reset()
+        return 0
+    }
+    var string name = to_string(chosen)
+
+    // 由选定连接组装 CFG（含已保存口令；缺 host 等致命错误 throw）
+    try {
+        CFG = config.config_load_named(cfg_path, name)
+    } catch (e) {
+        main_term_reset()
+        print(`myssh: ` + to_string(e))
+        return 1
+    }
+
+    // agent 心跳间隔
+    var any hbs = dict_get(CFG, `agent_heartbeat_sec`)
+    if (type_of(hbs) != `notfound`) {
+        agent_client.agent_set_heartbeat(hbs)
+    }
+
+    // 无私钥且无已保存口令 → 交互提示（临时退出 alt 屏做无回显读取，再回 alt 屏）
+    if (file_exists(to_string(dict_get(CFG, `identity`))) == 0) {
+        if (dict_has(CFG, `password`) == false) {
+            tui.io_write(ansi.ALT_OFF + ansi.CURSOR_SHOW + ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
+            var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
+            var string pw = prompt_password(lbl)
+            dict_set(CFG, `password`, pw)
+            tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME + ansi.ALT_ON + ansi.CURSOR_HIDE)
+            tui.tui_force_full()
+        }
+    }
+
+    return main_enter_session()
+}
+
 // ==================== 入口 ====================
 
 function run(argv) :
 {
     var int n = list_size(argv)
-    if (n == 0) {
-        print_banner()
-        print(``)
-        print_usage()
-        return 0
+    var string a0 = ``
+    if (n > 0) {
+        a0 = to_string(list_get(argv, 0))
     }
-    var string a0 = to_string(list_get(argv, 0))
     if (a0 == `--version`) {
         print(`myssh ` + MYSSH_VERSION)
         return 0
@@ -672,6 +780,11 @@ function run(argv) :
         print_banner()
         print(`运行自检…`)
         return selftest()
+    }
+    // 无目标参数（含无参数启动）→ 连接管理器
+    var dict cli0 = config.config_parse_cli(argv)
+    if (dict_has(cli0, `target`) == false) {
+        return run_connmgr(cli0)
     }
 
     // 1. config.load（行模式；失败 → print 错误退出）
@@ -717,40 +830,9 @@ function run(argv) :
     tui.tui_init(sz)
     LAST_COLS = dict_get(sz, `cols`)
     LAST_ROWS = dict_get(sz, `rows`)
-    tui.tui_set_escape(dict_get(CFG, `escape_byte`), dict_get(CFG, `escape_key`))
-    // 5. tasks.init + shell 视图任务
-    tasks.tasks_init()
-    view_shell.view_shell_init()
 
-    // 小屏占位页：等待恢复或退出
-    if (LAST_COLS < MIN_COLS || LAST_ROWS < MIN_ROWS) {
-        if (main_wait_size() == 0) {
-            main_term_reset()
-            return 0
-        }
-    }
-
-    // 6/7/8. 连接 + pty + shell（失败 → 离线页）
-    dict_set(CFG, `cols`, tui.tui_cols())
-    dict_set(CFG, `rows`, tui.tui_rows() - 4)
-    var dict res = conn.conn_connect(CFG)
-    if (dict_get(res, `ok`) != 1) {
-        OFFLINE = 1
-        OFFLINE_MSG = `连接失败：` + to_string(dict_get(res, `error`))
-    } else {
-        ACTIVE_TAB = 1
-        view_shell.on_focus()
-        main_apply_forwards()
-        // 连接建立即触发 agent 后台部署/连接（agent_connect 幂等：state≠absent 直接返回）；
-        // agent_poll 在 tick_timers 中非阻塞推进至 ready，标题栏 ping 无需打开 Mirror/Command 即激活
-        agent_client.agent_connect()
-    }
-
-    // 主循环（先同步一次鼠标：tab 栏常开可点）
-    main_apply_mouse()
-    main_loop()
-    main_cleanup()
-    return 0
+    // 5+ 会话启动收敛点（escape/tasks/shell init → 连接 → 主循环 → 清理）
+    return main_enter_session()
 }
 
 var list argv = args()

@@ -104,6 +104,18 @@ vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`))
 check(`分隔单参 burst → 远端模式 2`, vsh.vs_remote_mouse_mode() == 2)
 vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000l\x1b[?1002l\x1b[?1003l`))     // 末态复位
 
+// ==================== 6) 退出全屏清空鼠标 flags（term_mouse 回落模式1）====================
+// 回归：htop 退出后若残留拖动/全移动模式，在 shell 提示符下划过 tab 栏的移动会误切标签、内容区点击会灌进 shell。
+print(`== fullscreen exit clears mouse flags ==`)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000;1002;1006h`))     // htop 开鼠标（组合 DECSET）→ 模式 2
+check(`htop 开鼠标后模式 2`, vsh.vs_remote_mouse_mode() == 2)
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049h`))                 // 进全屏
+check(`进全屏 is_fullscreen=1`, vsh.vs_is_fullscreen() == 1)
+check(`进全屏不清鼠标（模式仍 2）`, vsh.vs_remote_mouse_mode() == 2)
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))                 // 退全屏 → 清 flags
+check(`退全屏 is_fullscreen=0`, vsh.vs_is_fullscreen() == 0)
+check(`退全屏后远端模式回落 0`, vsh.vs_remote_mouse_mode() == 0)
+
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {
     process_exit(1)
