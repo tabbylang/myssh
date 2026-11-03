@@ -54,6 +54,7 @@ function io_enable_raw() :
 // io_restore：term_raw(false)；置 RAW_ENABLED=0（内置另有四条退出路径自动还原兜底）
 function io_restore() :
 {
+    term_mouse(0)
     term_raw(false)
     RAW_ENABLED = 0
     return 1
@@ -564,6 +565,31 @@ function tui_render_tabs(active) :
     return styled + str_repeat(` `, pad) + rhint + ` `
 }
 
+// tui_tab_at（纯）：tab 栏（本地 1-based 行 2）上第 col 列命中的 tab 序号（1..6）；未命中任何 tab
+//   （前导空格、右侧填充/逃逸键提示区）→ 0。布局须与 tui_render_tabs 保持一致：前导 1 空格，随后每项
+//   `[name]`（占 len(name)+2 列）再跟 1 空格；name 顺序 = Shell/Files/Tasks/Ports/Mirror/Command。
+function tui_tab_at(col) :
+{
+    var list names = list_new()
+    list_push(names, `Shell`)
+    list_push(names, `Files`)
+    list_push(names, `Tasks`)
+    list_push(names, `Ports`)
+    list_push(names, `Mirror`)
+    list_push(names, `Command`)
+    var int pos = 2                       // 第 1 列为前导空格，首个 `[name]` 从第 2 列起
+    var int i = 0
+    while (i < list_size(names)) {
+        var int w = str_len(to_string(list_get(names, i))) + 3   // `[name]` + 尾随空格
+        if (col >= pos && col < pos + w) {
+            return i + 1
+        }
+        pos = pos + w
+        i = i + 1
+    }
+    return 0
+}
+
 // 逃逸态 tab 栏：正常视频菜单 [Shell][Files][Tasks][Ports][Mirror][Command][Quit]，仅各项首字母反色高亮供首字母选择
 function tui_render_tabs_esc() :
 {
@@ -756,6 +782,36 @@ function tui_mouse_translate(raw, row_offset, max_row) :
     return `\x1b[<` + to_string(cb) + `;` + to_string(col) + `;` + to_string(rrow) + fin
 }
 
+// tui_mouse_parse（纯）：解析一条鼠标 SGR 报告 → dict {cb,col,row,fin}（col/row 为 1-based 视口坐标，
+//   未平移）；非鼠标序列或格式非法 → notfound。供 main 做 tab 栏命中等本地路由（与 tui_mouse_translate
+//   的差别：这里返回原始坐标而非平移后的序列）。
+function tui_mouse_parse(raw) :
+{
+    if (str_sub(raw, 0, 3) != `\x1b[<`) {
+        return tui_nf()
+    }
+    var int n = str_len(raw)
+    var string seq = str_sub(raw, 3, n - 3)
+    var int sl = str_len(seq)
+    if (sl < 4) {
+        return tui_nf()
+    }
+    var string fin = str_sub(seq, sl - 1, 1)
+    if (fin != `M` && fin != `m`) {
+        return tui_nf()
+    }
+    var list parts = str_split(str_sub(seq, 0, sl - 1), `;`)
+    if (list_size(parts) < 3) {
+        return tui_nf()
+    }
+    var dict d = dict_new()
+    dict_set(d, `cb`, to_int(list_get(parts, 0)))
+    dict_set(d, `col`, to_int(list_get(parts, 1)))
+    dict_set(d, `row`, to_int(list_get(parts, 2)))
+    dict_set(d, `fin`, fin)
+    return d
+}
+
 // tui_mouse_scan（纯）：在远端输出文本里探测 DECSET/DECRST 1000/1002/1003，就地更新 flags dict 并返回
 //   flags 键：m1000 / m1002 / m1003（0/1）。远端程序开鼠标时写 `\x1b[?1000h`（或 1002/1003），
 //   关时写对应 `...l`——本地据此决定 term_mouse 的模式（这正是终端模拟器所做的事）。
@@ -794,6 +850,99 @@ function tui_mouse_mode(flags) :
     }
     if (dict_has(flags, `m1000`) && to_int(dict_get(flags, `m1000`)) == 1) {
         return 1
+    }
+    return 0
+}
+
+// tui_mouse_code（纯）：DEC 私有序列的单个参数码是否与鼠标相关（命中即应从透传输出中剥离）
+//   1000 点击 / 1001 高亮 / 1002 拖动 / 1003 全部移动 / 1005 UTF-8 编码 / 1006 SGR 编码 / 1015 urxvt 编码
+function tui_mouse_code(p) :
+{
+    if (p == `1000` || p == `1001` || p == `1002` || p == `1003`) {
+        return 1
+    }
+    if (p == `1005` || p == `1006` || p == `1015`) {
+        return 1
+    }
+    return 0
+}
+
+// tui_params_have_mouse（纯）：DEC 参数体（单参 `1000` 或组合 `1000;1006`）里是否含鼠标参数码
+function tui_params_have_mouse(params) :
+{
+    var list parts = str_split(params, `;`)
+    var int i = 0
+    while (i < list_size(parts)) {
+        if (tui_mouse_code(to_string(list_get(parts, i))) == 1) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// tui_strip_mouse（纯）：移除文本里所有鼠标 DECSET/DECRST 序列（`\x1b[?1000h` 等单参数，以及
+//   `\x1b[?1000;1006h` 等组合参数），其余字节（含 `\x1b[?1049h` 备用屏、`\x1b[?25l` 光标等非鼠标
+//   私有序列）原样保留。用 str_find 定位 `\x1b[?` 起点、就地解析参数体到 h/l，命中鼠标码则跳过整条。
+//   动机：远端 TUI 的鼠标开关序列若透传到本地终端，会与 term_mouse 经 ConPTY 建立的鼠标上报协商
+//   冲突——本地终端按远端编码上报，ConPTY 无法还原成 MOUSE_EVENT，点击回不到 term_read_key。
+//   故本地鼠标一律以 term_mouse 为唯一权威；远端仍按它自己请求的 SGR 编码收我们平移后的点击。
+function tui_strip_mouse(text) :
+{
+    var int n = str_len(text)
+    var string out = ``
+    var int pos = 0
+    var int p = str_find(text, `\x1b[?`)
+    while (p >= 0) {
+        var int q = p + 3                     // 跳过 `\x1b[?`
+        var string params = ``
+        var string fin = ``
+        var int stop = 0
+        while (q < n && stop == 0) {
+            var string ch = str_char_at(text, q)
+            var int c = ord(ch)
+            if ((c >= 48 && c <= 57) || c == 59) {   // 0-9 或 ;
+                params = params + ch
+                q = q + 1
+            } else {
+                if (c == 104 || c == 108) {          // h 或 l
+                    fin = ch
+                    q = q + 1
+                }
+                stop = 1
+            }
+        }
+        if (fin != `` && tui_params_have_mouse(params)) {
+            out = out + str_sub(text, pos, p - pos)   // 补出 [pos,p) 原样字节
+            pos = q                                   // 跳过整条鼠标序列 [p,q)
+        }
+        p = str_find(text, `\x1b[?`, p + 1)
+    }
+    out = out + str_sub(text, pos, n - pos)
+    return out
+}
+
+// tui_tail_hold（纯）：text 末尾若停在一条「未终结的 DEC 私有序列」（`\x1b[?` 后只有数字/分号、
+//   尚无 h/l，即被 chunk 边界截断）→ 返回其字符长度，供上层保留到下个 chunk 拼接后再剥离；否则 0。
+//   从尾部回退越过参数体（数字/分号），再校验其前 3 字符是否为 `\x1b[?`。
+function tui_tail_hold(text) :
+{
+    var int n = str_len(text)
+    var int i = n - 1
+    var int scanning = 1
+    while (i >= 0 && scanning == 1) {
+        var int c = ord(str_char_at(text, i))
+        if ((c >= 48 && c <= 57) || c == 59) {
+            i = i - 1
+        } else {
+            scanning = 0
+        }
+    }
+    if (i < 2) {
+        return 0
+    }
+    if (str_sub(text, i - 2, 3) == `\x1b[?`) {
+        return n - (i - 2)
     }
     return 0
 }

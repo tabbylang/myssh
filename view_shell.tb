@@ -15,10 +15,9 @@ const int PENDING_CAP = 4194304      // pending 缓冲上限 4MB
 const int REPLAY_CAP = 131072        // 回放上限 128KB（避免切 tab 时写入过多）
 const int LOG_LINES_PER_CHUNK = 200  // 单 chunk 最多写日志行数
 const int MOUSE_ROW_OFFSET = 3       // 内容区顶部偏移：本地 1-based 行 4 = 远端行 1（状态/tab/分隔共 3 行）
-const int MOUSE_CARRY = 16           // DECSET 序列跨 chunk 拆分时保留的进位尾字节数
 const int ALT_CARRY = 16             // alt-screen 切换序列（如 \x1b[?1049h，8 字节）跨 chunk 拆分时保留的进位尾字节数
 
-var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned/mouse_flags/mouse_applied/mouse_carry/fullscreen/alt_carry
+var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned/mouse_flags/mouse_carry/fullscreen/alt_carry
 
 function vs_get(key, dflt) :
 {
@@ -36,7 +35,6 @@ function view_shell_init() :
     dict_set(ST, `pending_bytes`, 0)
     dict_set(ST, `warned`, 0)
     dict_set(ST, `mouse_flags`, vs_new_mouse_flags())
-    dict_set(ST, `mouse_applied`, -1)
     dict_set(ST, `mouse_carry`, ``)
     dict_set(ST, `fullscreen`, 0)
     dict_set(ST, `alt_carry`, ``)
@@ -127,43 +125,43 @@ function vs_new_mouse_flags() :
     return f
 }
 
-// vs_apply_mouse：按「shell 是否聚焦(direct) × 远端是否请求鼠标(flags)」算有效模式，变化才调 term_mouse。
-//   离开 shell（direct=0）或远端关闭 → term_mouse(0)，避免框架 tab 收到点击灌入乱码。
-function vs_apply_mouse() :
+// vs_remote_mouse_mode：远端 TUI（htop/vim…）当前请求的鼠标模式（0/1/2/3），0=未请求。
+//   term_mouse 的实际开关由 main 统一管理（tab 栏常开可点 → 至少模式 1，再叠加此处远端请求），
+//   本视图不再直接调 term_mouse，避免与 main 争夺鼠标所有权。
+function vs_remote_mouse_mode() :
 {
-    var int mode = 0
-    if (vs_get(`direct`, 0) == 1) {
-        mode = tui.tui_mouse_mode(vs_get(`mouse_flags`, vs_new_mouse_flags()))
-    }
-    if (mode != vs_get(`mouse_applied`, -1)) {
-        term_mouse(mode)
-        dict_set(ST, `mouse_applied`, mode)
-    }
-    return mode
+    return tui.tui_mouse_mode(vs_get(`mouse_flags`, vs_new_mouse_flags()))
 }
 
-// vs_scan_mouse：在远端输出 chunk 里探测鼠标 DECSET/DECRST，更新 flags + 进位（处理跨 chunk 拆分），再 apply
+// vs_scan_mouse：处理远端输出 chunk 的鼠标面，返回「剥离鼠标序列后、可安全写给本地终端」的 stream。
+//   ① 在 carry+本 chunk 拼接串上探测鼠标 DECSET/DECRST → 更新 flags（term_mouse 由 main 据此同步）；
+//   ② 剥离鼠标序列（本地鼠标只认 term_mouse，透传远端 `\x1b[?1000h` 会与 ConPTY 协商冲突 → 点击回不来）；
+//   ③ 末尾被 chunk 边界截断的半截 DEC 私有序列经 mouse_carry 保留到下个 chunk 拼接，防漏剥/误剥。
+//   alt-screen 等非鼠标序列不剥离，仍留在返回 stream 里（vs_scan_alt 另行探测）。
 function vs_scan_mouse(data) :
 {
     var string cs = stream_to_str(data)
-    var dict flags = vs_get(`mouse_flags`, vs_new_mouse_flags())
-    var int cl = str_len(cs)
     var string carry = to_string(vs_get(`mouse_carry`, ``))
-    var string head = cs
-    if (cl > MOUSE_CARRY) {
-        head = str_sub(cs, 0, MOUSE_CARRY)
+    var string combined = cs
+    if (str_len(carry) > 0) {
+        combined = carry + cs
     }
-    // 先扫本 chunk 内完整序列，再扫「上尾 + 本头」以捕获被拆分的序列
-    tui.tui_mouse_scan(cs, flags)
-    tui.tui_mouse_scan(carry + head, flags)
+    var dict flags = vs_get(`mouse_flags`, vs_new_mouse_flags())
+    tui.tui_mouse_scan(combined, flags)          // 半截序列拼接后才完整可辨
     dict_set(ST, `mouse_flags`, flags)
-    if (cl > MOUSE_CARRY) {
-        dict_set(ST, `mouse_carry`, str_sub(cs, cl - MOUSE_CARRY, MOUSE_CARRY))
-    } else {
-        dict_set(ST, `mouse_carry`, cs)
+    var string out = combined
+    if (str_find(combined, `\x1b[?`) >= 0) {      // 仅含 DEC 私有序列时才扫描剥离，普通输出直接跳过
+        out = tui.tui_strip_mouse(combined)
     }
-    vs_apply_mouse()
-    return 1
+    var int hold = tui.tui_tail_hold(out)         // 末尾半截序列留到下个 chunk
+    var string outpart = out
+    if (hold > 0) {
+        outpart = str_sub(out, 0, str_len(out) - hold)
+        dict_set(ST, `mouse_carry`, str_sub(out, str_len(out) - hold, hold))
+    } else {
+        dict_set(ST, `mouse_carry`, ``)
+    }
+    return str_to_stream(outpart)
 }
 
 // view_shell_mouse_key：透传模式下 main 交来的一条 raw。若是鼠标 SGR 报告，平移坐标后转发远端，
@@ -172,6 +170,11 @@ function view_shell_mouse_key(raw) :
 {
     if (str_sub(raw, 0, 3) != `\x1b[<`) {
         return 0
+    }
+    // 仅当远端确实请求了鼠标（htop/vim 等）才转发；提示符处「tab 栏常开鼠标」落到内容区的
+    //   点击/滚轮直接丢弃，避免把 SGR 灌进 bash。tab 栏命中已由 main 先行处理，这里只管内容区。
+    if (vs_remote_mouse_mode() == 0) {
+        return 1
     }
     // 全屏应用持有整屏时坐标不平移（应用行 1 = 本地行 1）；否则平移掉顶部 3 行栏
     var int off = MOUSE_ROW_OFFSET
@@ -319,7 +322,6 @@ function on_focus() :
     }
     view_shell_replay_pending()
     dict_set(ST, `direct`, 1)
-    vs_apply_mouse()
     tui.tui_bars_invalidate()
     return 1
 }
@@ -329,25 +331,25 @@ function on_blur() :
 {
     dict_set(ST, `direct`, 0)
     tui.io_write(ansi.scroll_region(1, tui.tui_rows()))
-    vs_apply_mouse()
     return 1
 }
 
-// on_event：chan_data/chan_ext → 直写 + 始终入缓冲 + 环形日志；close/eof/exit_status → 记日志
+// on_event：chan_data/chan_ext → 剥离鼠标序列后直写 + 始终入缓冲 + 环形日志；close/eof/exit_status → 记日志
 function on_event(ev) :
 {
     var string etype = to_string(dict_get(ev, `type`))
     if (etype == `chan_data` || etype == `chan_ext`) {
         var any data = dict_get(ev, `data`)
         if (type_of(data) == `stream` && stream_size(data) > 0) {
+            // vs_scan_mouse 探测并 apply term_mouse，返回剥离鼠标 DECSET 后的 stream（本地鼠标只认 term_mouse）
+            var any cleaned = vs_scan_mouse(data)
             if (vs_get(`direct`, 0) == 1) {
-                tui.io_write(data)
+                tui.io_write(cleaned)             // 先写（含 alt-screen 切换），再据 alt 态调整几何
             }
             // 始终缓冲，保证切回 shell 时可回放重建屏幕
-            view_shell_buffer_pending(data)
-            view_shell_log_chunk(data)
-            vs_scan_mouse(data)
-            vs_scan_alt(data)
+            view_shell_buffer_pending(cleaned)
+            view_shell_log_chunk(cleaned)
+            vs_scan_alt(data)                     // 在原始 data 上探测 alt-screen（自有 carry 处理跨 chunk）
         }
         return 1
     }

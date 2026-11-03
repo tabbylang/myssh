@@ -7,6 +7,7 @@
 //   1) vs_find_max：三候选序列首现下标取最大 / 全缺席 -1
 //   2) vs_alt_state：1049h·1047h·47h → 1；对应 l → 0；无序列原样返回 cur；同段开/关取最后出现者
 //   3) vs_scan_alt：态变检测 + is_fullscreen 一致；跨 chunk 拆分序列经 carry 拼接捕获
+//   4) vs_scan_mouse：剥离鼠标 DECSET 后返回可写 stream（备用屏/光标等非鼠标序列保留）；跨 chunk 半截拼接
 // 真实透传直写/pty 尺寸属 live 套件（需真实 sshd），此处仅验纯函数与状态机。
 
 use view_shell as vsh
@@ -72,6 +73,21 @@ check(`长 chunk 尾部序列检出=1`, vsh.vs_is_fullscreen() == 1)
 // 末态复位
 vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))
 check(`末尾复位=0`, vsh.vs_is_fullscreen() == 0)
+
+// ==================== 4) vs_scan_mouse（返回剥离鼠标序列后的可写 stream）====================
+// 背景：远端 htop/vim 开鼠标时写 `\x1b[?1000h`，若原样透传到本地终端，会与 term_mouse
+//   经 ConPTY 建立的鼠标协商冲突（本地按远端编码上报 → ConPTY 还原不出 MOUSE_EVENT → 点击回不来）。
+//   故 vs_scan_mouse 探测后剥离鼠标序列再返回；备用屏/光标等非鼠标序列必须保留。
+print(`== vs_scan_mouse ==`)
+check(`纯文本原样`, stream_to_str(vsh.vs_scan_mouse(str_to_stream(`hello world`))) == `hello world`)
+check(`剥离鼠标开启`, stream_to_str(vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000h`))) == ``)
+check(`保留备用屏`, stream_to_str(vsh.vs_scan_mouse(str_to_stream(`\x1b[?1049h`))) == `\x1b[?1049h`)
+check(`混合：留备用屏去鼠标`, stream_to_str(vsh.vs_scan_mouse(str_to_stream(`\x1b[?1049h\x1b[?1000h\x1b[2J`))) == `\x1b[?1049h\x1b[2J`)
+// 跨 chunk 拆分：前半结尾半截鼠标序列被 hold，后半拼接后整体剥离，本地终端不泄漏任何半截
+var any s1 = vsh.vs_scan_mouse(str_to_stream(`abc\x1b[?10`))
+check(`拆分前半 hold`, stream_to_str(s1) == `abc`)
+var any s2 = vsh.vs_scan_mouse(str_to_stream(`00h body`))
+check(`拆分后半剥离`, stream_to_str(s2) == ` body`)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

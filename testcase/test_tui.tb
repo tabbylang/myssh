@@ -267,6 +267,71 @@ dict_set(mf2, `m1003`, 0)
 tui.tui_mouse_scan(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`, mf2)
 check(`htop burst mode2`, tui.tui_mouse_mode(mf2) == 2)
 
+// ==================== 9. 鼠标 DECSET 剥离（透传前去除，term_mouse 独占本地鼠标）====================
+print(`== strip mouse ==`)
+// 参数码判定：鼠标相关 vs 非鼠标（备用屏 1049 / 光标 25 / 焦点 1004 / 括号粘贴 2004）
+check(`code 1000`, tui.tui_mouse_code(`1000`) == 1)
+check(`code 1006`, tui.tui_mouse_code(`1006`) == 1)
+check(`code 1015`, tui.tui_mouse_code(`1015`) == 1)
+check(`code 1049 not mouse`, tui.tui_mouse_code(`1049`) == 0)
+check(`code 25 not mouse`, tui.tui_mouse_code(`25`) == 0)
+check(`code 2004 not mouse`, tui.tui_mouse_code(`2004`) == 0)
+// 参数体：单参与组合
+check(`params single`, tui.tui_params_have_mouse(`1000`) == 1)
+check(`params combo`, tui.tui_params_have_mouse(`1000;1006`) == 1)
+check(`params non-mouse`, tui.tui_params_have_mouse(`25;1049`) == 0)
+check(`params empty`, tui.tui_params_have_mouse(``) == 0)
+// 剥离：单条 / 多条 / DECRST / 组合参数
+check(`strip single 1000h`, tui.tui_strip_mouse(`\x1b[?1000h`) == ``)
+check(`strip decrst 1000l`, tui.tui_strip_mouse(`\x1b[?1000l`) == ``)
+check(`strip embedded`, tui.tui_strip_mouse(`abc\x1b[?1000hdef`) == `abcdef`)
+check(`strip burst`, tui.tui_strip_mouse(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`) == ``)
+check(`strip combined param`, tui.tui_strip_mouse(`\x1b[?1000;1006h`) == ``)
+check(`strip interspersed`, tui.tui_strip_mouse(`A\x1b[?1000hB\x1b[?1006hC`) == `ABC`)
+// 保留：备用屏 / 光标 / 括号粘贴等非鼠标私有序列
+check(`keep alt-screen`, tui.tui_strip_mouse(`\x1b[?1049h`) == `\x1b[?1049h`)
+check(`keep cursor hide`, tui.tui_strip_mouse(`\x1b[?25l`) == `\x1b[?25l`)
+check(`keep bracketed paste`, tui.tui_strip_mouse(`\x1b[?1000h\x1b[?2004h\x1b[?1000l`) == `\x1b[?2004h`)
+check(`keep plain text`, tui.tui_strip_mouse(`plain shell output`) == `plain shell output`)
+// 真实 htop 开场：备用屏 + 鼠标全开 + 清屏定位 → 只留非鼠标部分
+check(`strip htop open`, tui.tui_strip_mouse(`\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[H\x1b[2J`) == `\x1b[?1049h\x1b[H\x1b[2J`)
+// 末尾半截 DEC 私有序列 → 返回应保留长度（跨 chunk 拼接用）
+check(`tail partial 10`, tui.tui_tail_hold(`abc\x1b[?10`) == 5)
+check(`tail partial bare`, tui.tui_tail_hold(`\x1b[?`) == 3)
+check(`tail partial alt`, tui.tui_tail_hold(`\x1b[?104`) == 6)
+check(`tail complete 0`, tui.tui_tail_hold(`abc\x1b[?1000h`) == 0)
+check(`tail plain 0`, tui.tui_tail_hold(`plain`) == 0)
+check(`tail digits no esc 0`, tui.tui_tail_hold(`abc123`) == 0)
+
+// ==================== 10. tab 栏命中 + 鼠标 SGR 解析（点击 tab 栏切标签）====================
+print(`== tab hit / mouse parse ==`)
+// tab 栏列 → tab 序号，布局须与 tui_render_tabs 一致（前导空格 + 每项 `[name] `）
+check(`tab_at leading space`, tui.tui_tab_at(1) == 0)
+check(`tab_at Shell start`, tui.tui_tab_at(2) == 1)
+check(`tab_at Shell end`, tui.tui_tab_at(9) == 1)
+check(`tab_at Files start`, tui.tui_tab_at(10) == 2)
+check(`tab_at Tasks`, tui.tui_tab_at(18) == 3)
+check(`tab_at Ports`, tui.tui_tab_at(26) == 4)
+check(`tab_at Mirror`, tui.tui_tab_at(34) == 5)
+check(`tab_at Command`, tui.tui_tab_at(43) == 6)
+check(`tab_at Command end`, tui.tui_tab_at(52) == 6)
+check(`tab_at padding`, tui.tui_tab_at(53) == 0)
+check(`tab_at far`, tui.tui_tab_at(100) == 0)
+// 鼠标解析：原始 col/row（未平移）+ cb + fin
+var any mp1 = tui.tui_mouse_parse(`\x1b[<0;12;5M`)
+check(`parse press cb`, to_int(dict_get(mp1, `cb`)) == 0)
+check(`parse press col`, to_int(dict_get(mp1, `col`)) == 12)
+check(`parse press row`, to_int(dict_get(mp1, `row`)) == 5)
+check(`parse press fin`, to_string(dict_get(mp1, `fin`)) == `M`)
+var any mp2 = tui.tui_mouse_parse(`\x1b[<64;3;8M`)
+check(`parse wheel cb64`, to_int(dict_get(mp2, `cb`)) == 64)
+check(`parse wheel row`, to_int(dict_get(mp2, `row`)) == 8)
+var any mp3 = tui.tui_mouse_parse(`\x1b[<0;12;5m`)
+check(`parse release fin m`, to_string(dict_get(mp3, `fin`)) == `m`)
+check(`parse arrow nf`, is_nf(tui.tui_mouse_parse(`\x1b[A`)))
+check(`parse char nf`, is_nf(tui.tui_mouse_parse(`a`)))
+check(`parse short nf`, is_nf(tui.tui_mouse_parse(`\x1b[<0;12M`)))
+
 // ==================== 汇总 ====================
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail > 0) {

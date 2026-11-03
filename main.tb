@@ -40,6 +40,7 @@ var int LAST_COLS = 0
 var int LAST_ROWS = 0
 var int PING_MS = -1            // agent 往返延迟 ms（标题栏[已连接]后展示；<0=未就绪/失败，不显示）
 var int LAST_PING_MS = 0        // 上次周期 ping 的时间戳（timestamp_ms），每 5s 刷新一次
+var int MAIN_MOUSE = -1         // 上次经 term_mouse 应用的鼠标模式（去重；-1=未初始化）
 
 // ==================== 视图分派（Tabby 无函数指针，if 链集中）====================
 
@@ -315,6 +316,25 @@ function render_frame() :
     return 1
 }
 
+// main_apply_mouse：据当前 tab + 远端鼠标请求同步 term_mouse（变化才真正调用，每轮主循环兜底）。
+//   tab 栏常开可点 → 至少模式 1（点击+滚轮）；shell 聚焦且已连接时叠加远端（htop/vim）请求的更高模式；
+//   框架 tab → 模式 1（仍可点 tab 栏切回）。落到内容区的点击取舍由 handle_key 决定。
+function main_apply_mouse() :
+{
+    var int mode = 1
+    if (ACTIVE_TAB == 1 && OFFLINE == 0) {
+        var int remote = view_shell.vs_remote_mouse_mode()
+        if (remote > mode) {
+            mode = remote
+        }
+    }
+    if (mode != MAIN_MOUSE) {
+        term_mouse(mode)
+        MAIN_MOUSE = mode
+    }
+    return mode
+}
+
 // ==================== 按键处理 ====================
 
 function handle_key(raw) :
@@ -323,11 +343,28 @@ function handle_key(raw) :
     if (ACTIVE_TAB == 1 && OFFLINE == 0) {
         mode = `passthrough`
     }
-    if (mode == `passthrough`) {
-        // 鼠标 SGR 报告（term_mouse 开启后从 term_read_key 整段读出）：交 view_shell 平移坐标后
-        // 转发远端（htop/vim 等），绕过常规按键路由；非鼠标报告返回 0，继续走 route_key。
-        // 逃逸菜单挂起（ESC_STATE≠0）时不拦截，让点击走常规路由（取消菜单）而非误发远端。
-        if (ESC_STATE == 0 && view_shell.view_shell_mouse_key(raw) == 1) {
+    // 鼠标 SGR 报告（term_mouse 常开以支持点击 tab 栏，从 term_read_key 整段读出）：常规路由前统一拦截。
+    if (str_sub(raw, 0, 3) == `\x1b[<`) {
+        if (ESC_STATE != 0) {
+            ESC_STATE = 0                       // 逃逸菜单挂起时，点击取消菜单
+            return 1
+        }
+        var any mp = tui.tui_mouse_parse(raw)
+        if (type_of(mp) != `notfound`) {
+            var int mrow = to_int(dict_get(mp, `row`))
+            var int mcol = to_int(dict_get(mp, `col`))
+            // 非全屏时 tab 栏在本地 1-based 行 2 → 命中则切 tab（全屏应用持有整屏时无栏，点击全归远端）
+            if (mrow == 2 && view_shell.vs_is_fullscreen() == 0) {
+                var int ti = tui.tui_tab_at(mcol)
+                if (ti >= 1 && ti <= 6 && ti != ACTIVE_TAB) {
+                    switch_tab(ti)
+                }
+                return 1
+            }
+            // 内容区/其它栏：shell 透传交 view_shell（仅远端请求鼠标时转发，否则丢弃）；框架 tab 丢弃
+            if (mode == `passthrough`) {
+                view_shell.view_shell_mouse_key(raw)
+            }
             return 1
         }
     }
@@ -407,6 +444,7 @@ function main_loop() :
             }
             tick_timers()
             check_resize()
+            main_apply_mouse()
             render_frame()
         }
     }
@@ -708,7 +746,8 @@ function run(argv) :
         agent_client.agent_connect()
     }
 
-    // 主循环
+    // 主循环（先同步一次鼠标：tab 栏常开可点）
+    main_apply_mouse()
     main_loop()
     main_cleanup()
     return 0
