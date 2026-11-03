@@ -13,8 +13,8 @@ rm -f "$PROJECT_DIR"/.tbc/*.tbc
 echo "[2/3] Compiling modules..."
 MODS="main ssh_wire ssh_crypto ssh_transport ssh_keys ssh_auth ssh_channel ssh_conn \
 ansi tui tasks config sftp scp fwd agent_proto agent_client \
-view_shell view_files view_tasks view_ports view_agent \
-agent_ui agent_panel_sync agent_panel_task agent_panel_rpc"
+view_shell view_files view_tasks view_ports view_mirror view_command \
+agent_ui"
 for m in $MODS; do
     "$TABBY_BIN/cl.exe" "$PROJECT_DIR/$m.tb"
 done

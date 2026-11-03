@@ -4,19 +4,24 @@
 //   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_focus/on_blur/on_event。
 // 依赖：tui（尺寸/强制全刷）、tasks（注册表快照 tasks_snapshot + 环形日志 tasks_log_tail +
 //   终止 tasks_request_stop + 清理 tasks_prune_done + 进度格式化 format_bytes/format_speed）。
-//   tasks tab 与连接态无关（注册表由 sftp/scp/fwd/view_shell 填充），故不 import ssh_conn。
-// 状态：ST dict（view(browse|log|confirm)/cursor/top/logtop/pending_id/confirm_text/msg）。
+//   tasks tab 主体与连接态无关（注册表由 sftp/scp/fwd/view_shell 填充），故不 import ssh_conn；
+//   但 n 新建远端命令经 agent_client（基础设施）→ agent_task_start 启动，需 agent ready。
+// 状态：ST dict（view(browse|log|input|confirm)/cursor/top/logtop/pending_id/confirm_text/inputbuf/inputpos/msg）。
 //   数据全部来自 tasks 注册表快照（§6.3「视图无自有状态（除光标）」），每帧重拉，无自有缓存。
-// 键位（docs/02 §6.3）：↑↓ 选任务 / l·L·⏎ 查看日志尾随（全屏翻页）/ k 终止（确认框）/ r·F5 刷新（清理历史）。
+// 键位（docs/02 §6.3）：↑↓ 选任务 / n 新建远端命令（经 agent 后台执行）/ l·L·⏎ 查看日志尾随（全屏翻页）
+//   / k 终止（确认框）/ r·F5 刷新（清理历史）。
 // 偏离记录：①l/L/⏎ 均进全屏日志视图、esc/l/L 返回（终端 shift+l 未必可辨）；底部 pane 常态显示尾随；
 //   ②k 经确认框 → tasks_request_stop 置 stop_flag，本地传输/转发由各 poll 消费；远端 agent TASK_STOP 随 M6 点亮；
 //   ③r → tasks_prune_done(100)（§6.3「清理已完成超过 100 条的历史」）；
 //   ④进度列：活动且有总量→「N% 已传/总量」；错误→「title（error）」；无总量有字节→「title（已传）」；否则→title。
 //     转发连接数不入注册表（避免 fwd 耦合，违背「数据全部来自 tasks」），故不显示「N 连接」；
-//   ⑤渲染铁律纯文本无 SGR、光标 ▸、CJK 双宽未特判（按码点计数，同 view_files/view_ports，v1 接受）。
+//   ⑤渲染铁律纯文本无 SGR、光标 ▸、CJK 双宽未特判（按码点计数，同 view_files/view_ports，v1 接受）；
+//   ⑥n 新建远端命令承原 agent 任务子面板（agent_panel_task）的「新建」能力：输入完整命令行 →
+//     agent_task_start 注册 type==remote 任务并经 agent 后台执行，即时出现在本列表；agent 未就绪则提示。
 
 use tui
 use tasks
+use agent_client as ac
 
 var dict ST = dict_new()
 var dict __VT_NF_SRC = dict_new()
@@ -54,6 +59,9 @@ function vt_ensure() :
     vt_set(`logtop`, 0)
     vt_set(`pending_id`, -1)
     vt_set(`confirm_text`, ``)
+    vt_set(`inputbuf`, ``)
+    vt_set(`inputpos`, 0)
+    vt_set(`inputprompt`, ``)
     vt_set(`msg`, ``)
     return 0
 }
@@ -123,6 +131,48 @@ function vt_pad(str, width) :
         return str_sub(t, 0, width)
     }
     return t + str_repeat(` `, width - n)
+}
+
+// vt_is_named_key：导航/功能/控制键 → 1（不作为文本插入 n 新建命令的行输入）
+function vt_is_named_key(kn) :
+{
+    var string k = to_string(kn)
+    if (str_starts_with(k, `ctrl+`)) {
+        return 1
+    }
+    if (str_starts_with(k, `alt+`)) {
+        return 1
+    }
+    if (k == `up` || k == `down` || k == `left` || k == `right`) {
+        return 1
+    }
+    if (k == `home` || k == `end` || k == `pgup` || k == `pgdn`) {
+        return 1
+    }
+    if (k == `insert` || k == `delete` || k == `enter` || k == `backspace`) {
+        return 1
+    }
+    if (k == `tab` || k == `esc`) {
+        return 1
+    }
+    if (str_len(k) >= 2 && str_char_at(k, 0) == `f`) {
+        var string rest = str_sub(k, 1, str_len(k) - 1)
+        if (str_len(rest) > 0) {
+            var int alldig = 1
+            var int i = 0
+            while (i < str_len(rest)) {
+                var string c = str_char_at(rest, i)
+                if (c < `0` || c > `9`) {
+                    alldig = 0
+                }
+                i = i + 1
+            }
+            if (alldig == 1) {
+                return 1
+            }
+        }
+    }
+    return 0
 }
 
 // vt_window：给定光标/当前 top/可视行数/总数 → 调整后的 top（保证光标可见）
@@ -449,6 +499,42 @@ function vt_do_refresh() :
     return 0
 }
 
+// vt_open_new_cmd：n → 进 input 态收集完整命令行（经 agent 后台执行；agent 未就绪则提示）
+function vt_open_new_cmd() :
+{
+    var dict ast = ac.agent_state()
+    if (to_string(dict_get(ast, `state`)) != `ready`) {
+        vt_set(`msg`, `agent 未就绪，无法新建远端命令（见 Mirror/Command tab 一键部署）`)
+        return 0
+    }
+    vt_set(`view`, `input`)
+    vt_set(`inputprompt`, `新建远端命令（完整命令，经 agent 后台执行）`)
+    vt_set(`inputbuf`, ``)
+    vt_set(`inputpos`, 0)
+    vt_set(`msg`, ``)
+    return 0
+}
+
+// vt_submit_new_cmd：⏎ 提交 → agent_task_start 注册 type==remote 任务并后台执行（即时入本列表）
+function vt_submit_new_cmd() :
+{
+    var string buf = str_trim(to_string(vt_get(`inputbuf`, ``)))
+    vt_set(`view`, `browse`)
+    vt_set(`inputbuf`, ``)
+    vt_set(`inputpos`, 0)
+    if (buf == ``) {
+        vt_set(`msg`, `空命令，已取消`)
+        return 0
+    }
+    var int tid = ac.agent_task_start(buf, list_new())
+    if (tid < 0) {
+        vt_set(`msg`, `启动失败（agent 未就绪？）`)
+        return 0
+    }
+    vt_set(`msg`, `已启动远端命令 #` + to_string(tid))
+    return 0
+}
+
 // ==================== 键处理 ====================
 
 function vt_key_browse(kn) :
@@ -482,8 +568,77 @@ function vt_key_browse(kn) :
     if (kn == `k`) {
         return vt_open_kill_at(vt_get(`cursor`, 0))
     }
+    if (kn == `n`) {
+        return vt_open_new_cmd()
+    }
     if (kn == `r` || kn == `f5`) {
         return vt_do_refresh()
+    }
+    return 0
+}
+
+// vt_key_input：n 新建命令的 input 态行编辑（esc 取消 / ⏎ 提交 / ←→·home·end 移动 / backspace·delete 删）
+function vt_key_input(kn) :
+{
+    if (kn == `esc`) {
+        vt_set(`view`, `browse`)
+        vt_set(`msg`, `已取消输入`)
+        return 0
+    }
+    if (kn == `enter`) {
+        return vt_submit_new_cmd()
+    }
+    var string buf = to_string(vt_get(`inputbuf`, ``))
+    var int pos = to_int(vt_get(`inputpos`, 0))
+    var int blen = str_len(buf)
+    if (pos > blen) {
+        pos = blen
+    }
+    if (pos < 0) {
+        pos = 0
+    }
+    if (kn == `left`) {
+        if (pos > 0) {
+            pos = pos - 1
+        }
+        vt_set(`inputpos`, pos)
+        return 0
+    }
+    if (kn == `right`) {
+        if (pos < blen) {
+            pos = pos + 1
+        }
+        vt_set(`inputpos`, pos)
+        return 0
+    }
+    if (kn == `home`) {
+        vt_set(`inputpos`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        vt_set(`inputpos`, blen)
+        return 0
+    }
+    if (kn == `backspace`) {
+        if (pos > 0) {
+            buf = str_sub(buf, 0, pos - 1) + str_sub(buf, pos, blen - pos)
+            vt_set(`inputbuf`, buf)
+            vt_set(`inputpos`, pos - 1)
+        }
+        return 0
+    }
+    if (kn == `delete`) {
+        if (pos < blen) {
+            buf = str_sub(buf, 0, pos) + str_sub(buf, pos + 1, blen - pos - 1)
+            vt_set(`inputbuf`, buf)
+        }
+        return 0
+    }
+    if (vt_is_named_key(kn) == 0) {
+        buf = str_sub(buf, 0, pos) + kn + str_sub(buf, pos, blen - pos)
+        vt_set(`inputbuf`, buf)
+        vt_set(`inputpos`, pos + str_len(kn))
+        return 0
     }
     return 0
 }
@@ -651,6 +806,28 @@ function render() :
         return lines
     }
 
+    if (view == `input`) {
+        var int irows = crows - 5
+        if (irows < 1) {
+            irows = 1
+        }
+        var int itop = vt_window(cur, vt_get(`top`, 0), irows, total)
+        vt_set(`top`, itop)
+        vt_append_all(lines, vt_render_rows(snap, total, cur, itop, irows))
+        list_push(lines, to_string(vt_get(`inputprompt`, ``)) + `：`)
+        var string ibuf = to_string(vt_get(`inputbuf`, ``))
+        var int ipos = to_int(vt_get(`inputpos`, 0))
+        if (ipos > str_len(ibuf)) {
+            ipos = str_len(ibuf)
+        }
+        if (ipos < 0) {
+            ipos = 0
+        }
+        list_push(lines, `> ` + str_sub(ibuf, 0, ipos) + `▉` + str_sub(ibuf, ipos, str_len(ibuf) - ipos))
+        list_push(lines, ` ` + to_string(vt_get(`msg`, ``)))
+        return lines
+    }
+
     // browse：header(1) + colhead(1) + taskrows + loghead(1) + loglines + msg(1) == crows
     var int avail = crows - 4
     if (avail < 2) {
@@ -705,6 +882,9 @@ function on_key(keyname) :
     var string view = to_string(vt_get(`view`, `browse`))
     if (view == `log`) {
         return vt_key_log(keyname)
+    }
+    if (view == `input`) {
+        return vt_key_input(keyname)
     }
     if (view == `confirm`) {
         return vt_key_confirm(keyname)

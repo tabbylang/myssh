@@ -443,54 +443,6 @@ function va_family_ok(name) :
     return va_caps_legacy()
 }
 
-// va_visible_panels() → 有序 list[string]：caps 允许的子面板（sync/task/rpc 顺序）。
-function va_visible_panels() :
-{
-    var list out = list_new()
-    if (va_family_ok(`sync`) == 1) {
-        list_push(out, `sync`)
-    }
-    if (va_family_ok(`task`) == 1) {
-        list_push(out, `task`)
-    }
-    if (va_family_ok(`rpc`) == 1) {
-        list_push(out, `rpc`)
-    }
-    return out
-}
-
-// va_panel_tabs(active, visible)：子面板标签栏，仅渲染 visible（caps 允许）的面板，当前面板用 [..] 括起。
-function va_panel_tabs(active, visible) :
-{
-    var string a = to_string(active)
-    var string out = ``
-    var int i = 0
-    while (i < list_size(visible)) {
-        var string name = to_string(list_get(visible, i))
-        var string label = name
-        if (name == `sync`) {
-            label = `同步`
-        }
-        if (name == `task`) {
-            label = `任务`
-        }
-        if (name == `rpc`) {
-            label = `RPC`
-        }
-        if (name == a) {
-            label = `[` + label + `]`
-        } else {
-            label = ` ` + label + ` `
-        }
-        if (i > 0) {
-            out = out + ` `
-        }
-        out = out + label
-        i = i + 1
-    }
-    return ` ` + out
-}
-
 // va_title：标题行（就绪展示 agent/协议版本，否则展示状态标签）
 function va_title(ast) :
 {
@@ -529,16 +481,13 @@ function va_page_rows() :
 
 // ==================== 共享导航 / 数据访问 ====================
 
-// va_move_cursor：sync/task/rpc 面板共用的光标移动（各面板 total 来源不同；空列表 → no-op）
+// va_move_cursor：sync/rpc 面板共用的光标移动（各面板 total 来源不同；空列表 → no-op）
 function va_move_cursor(delta) :
 {
     var string panel = to_string(va_get(`panel`, `sync`))
     var int total = 0
     if (panel == `sync`) {
         total = list_size(va_diff_list())
-    }
-    if (panel == `task`) {
-        total = list_size(va_remote_tasks())
     }
     if (panel == `rpc`) {
         total = list_size(va_rpc_menu())
@@ -555,22 +504,6 @@ function va_move_cursor(delta) :
     }
     va_set(`cursor`, cur)
     return 0
-}
-
-// va_remote_tasks：tasks 同源快照中 type==remote 的条目（与 tasks tab 一致）
-function va_remote_tasks() :
-{
-    var list snap = tasks.tasks_snapshot()
-    var list out = list_new()
-    var int i = 0
-    while (i < list_size(snap)) {
-        var any t = list_get(snap, i)
-        if (to_string(dict_get(t, `type`)) == `remote`) {
-            list_push(out, t)
-        }
-        i = i + 1
-    }
-    return out
 }
 
 function va_diff_list() :
@@ -627,4 +560,153 @@ function va_append_rpc(text) :
     }
     va_set(`rpc_log`, rl)
     return 0
+}
+
+// ==================== 共享视图逻辑（原 view_agent 协调器下沉，Mirror/Command 共用）====================
+
+// va_reset_view：切换/进入某视图时重置 transient 键并固定 panel 身份（Mirror=sync / Command=rpc），
+//   使 va_move_cursor 按 panel 分支取正确 total；各视图独占的持久键（diff_list/rpc_log 等）不受影响。
+function va_reset_view(panel_name) :
+{
+    va_ensure()
+    va_set(`panel`, to_string(panel_name))
+    va_set(`view`, `browse`)
+    va_set(`cursor`, 0)
+    va_set(`top`, 0)
+    va_set(`inputbuf`, ``)
+    va_set(`inputpos`, 0)
+    va_set(`inputprompt`, ``)
+    va_set(`pending_action`, ``)
+    va_set(`pending_arg`, ``)
+    va_set(`confirm_text`, ``)
+    va_set(`msg`, ``)
+    return 0
+}
+
+// va_ensure_connect：仅当 ABSENT 时惰性发起部署（agent_connect 对非 absent 态幂等 no-op）
+function va_ensure_connect() :
+{
+    var dict ast = ac.agent_state()
+    if (to_string(dict_get(ast, `state`)) == `absent`) {
+        ac.agent_connect()
+    }
+    return 0
+}
+
+// va_force_connect：降级页 b/r——一键部署/重试
+function va_force_connect() :
+{
+    ac.agent_connect()
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state == `absent`) {
+        va_set(`msg`, `部署未启动：` + to_string(dict_get(ast, `error`)))
+    } else {
+        va_set(`msg`, `正在连接 agent（` + va_state_disp(state) + `）…`)
+    }
+    tui.tui_force_full()
+    return 0
+}
+
+// va_input_edit：input 态纯行编辑（left/right/home/end/backspace/delete/可打印字符插入）→ 1 已消费 / 0 未处理。
+//   esc/enter 由各视图自行处理（提交/取消语义视图相关），其余键委托本函数。
+function va_input_edit(kn) :
+{
+    var string buf = to_string(va_get(`inputbuf`, ``))
+    var int pos = to_int(va_get(`inputpos`, 0))
+    var int blen = str_len(buf)
+    if (pos > blen) {
+        pos = blen
+    }
+    if (pos < 0) {
+        pos = 0
+    }
+    if (kn == `left`) {
+        if (pos > 0) {
+            pos = pos - 1
+        }
+        va_set(`inputpos`, pos)
+        return 1
+    }
+    if (kn == `right`) {
+        if (pos < blen) {
+            pos = pos + 1
+        }
+        va_set(`inputpos`, pos)
+        return 1
+    }
+    if (kn == `home`) {
+        va_set(`inputpos`, 0)
+        return 1
+    }
+    if (kn == `end`) {
+        va_set(`inputpos`, blen)
+        return 1
+    }
+    if (kn == `backspace`) {
+        if (pos > 0) {
+            buf = str_sub(buf, 0, pos - 1) + str_sub(buf, pos, blen - pos)
+            va_set(`inputbuf`, buf)
+            va_set(`inputpos`, pos - 1)
+        }
+        return 1
+    }
+    if (kn == `delete`) {
+        if (pos < blen) {
+            buf = str_sub(buf, 0, pos) + str_sub(buf, pos + 1, blen - pos - 1)
+            va_set(`inputbuf`, buf)
+        }
+        return 1
+    }
+    if (va_is_named_key(kn) == 0) {
+        buf = str_sub(buf, 0, pos) + kn + str_sub(buf, pos, blen - pos)
+        va_set(`inputbuf`, buf)
+        va_set(`inputpos`, pos + str_len(kn))
+        return 1
+    }
+    return 0
+}
+
+// va_render_notready：非就绪态整页（标题 + 缺席降级指引/连接中 + msg），长度 == crows。Mirror/Command 共用。
+function va_render_notready(ast, crows) :
+{
+    var list lines = list_new()
+    var string state = to_string(dict_get(ast, `state`))
+    list_push(lines, va_title(ast))
+    var int bodyrows = crows - 2
+    if (bodyrows < 1) {
+        bodyrows = 1
+    }
+    var list body = list_new()
+    var string err = to_string(dict_get(ast, `error`))
+    if (state == `absent`) {
+        list_push(body, `  agent 扩展未就绪。`)
+        if (str_byte_len(err) > 0) {
+            list_push(body, `  原因：` + err)
+        }
+        list_push(body, ``)
+        list_push(body, `  以下功能不依赖 agent，全部可用：`)
+        list_push(body, `    · shell   交互终端`)
+        list_push(body, `    · files   SFTP 文件浏览 / 传输`)
+        list_push(body, `    · tasks   本地任务（上传 / 下载）`)
+        list_push(body, `    · ports   端口转发`)
+        list_push(body, ``)
+        list_push(body, `  agent 额外提供：远端命令（Tasks n）· 目录镜像（Mirror）· 白名单命令（Command）。`)
+        list_push(body, ``)
+        list_push(body, `  [b] 一键部署 agent.sh    [r] 重试连接`)
+    } else {
+        list_push(body, `  正在连接 agent（` + va_state_disp(state) + `）…`)
+        list_push(body, ``)
+        if (state == `deploying`) {
+            list_push(body, `  正在上传 agent.sh 到远端 ~/.myssh-agent/ …`)
+        }
+        if (state == `starting`) {
+            list_push(body, `  正在启动远端 agent 并等待握手（HELLO）…`)
+        }
+        list_push(body, ``)
+        list_push(body, `  请稍候；若长时间无响应将自动回退到缺席页。`)
+    }
+    va_emit_body(lines, body, bodyrows)
+    list_push(lines, ` ` + to_string(va_get(`msg`, ``)))
+    return lines
 }

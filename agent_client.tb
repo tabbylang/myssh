@@ -1153,8 +1153,9 @@ function agent_rpc(cmd_id, argv) :
     return out
 }
 
-// agent_ping() → 往返延迟 ms(int>=0) | -1（§7.1：PING{nonce}→PONG{nonce}，时间戳差分）
-function agent_ping() :
+// agent_ping_to(tmo) → 往返延迟 ms(int>=0) | -1（§7.1：PING{nonce}→PONG{nonce}，时间戳差分）
+//   tmo：请求超时 ms。周期探活（标题栏）用短超时（如 2000）限界阻塞，避免拖慢 UI 主循环。
+function agent_ping_to(tmo) :
 {
     if (to_string(dict_get(SESSION, `state`)) != `ready`) {
         return -1
@@ -1163,7 +1164,7 @@ function agent_ping() :
     var list fields = list_new()
     list_push(fields, proto.proto_field_u32(proto.TAG_NONCE, nonce))
     var int t0 = agent_now_ms()
-    var any resp = agent_request(proto.MSG_PING, fields, 5000)
+    var any resp = agent_request(proto.MSG_PING, fields, to_int(tmo))
     if (type_of(resp) == `notfound`) {
         return -1
     }
@@ -1175,6 +1176,12 @@ function agent_ping() :
     }
     var int t1 = agent_now_ms()
     return t1 - t0
+}
+
+// agent_ping() → 往返延迟 ms | -1（默认 5000ms 超时；供交互/live 测试用）
+function agent_ping() :
+{
+    return agent_ping_to(5000)
 }
 
 // ==================== §9 同步族 ====================

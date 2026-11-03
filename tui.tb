@@ -530,7 +530,7 @@ function tui_render_hint(text) :
     return tui_clip(text, COLS)
 }
 
-// tab 栏（行 1）：[Shell] [Files] [Tasks] [Ports] [Agent] … Ctrl+]
+// tab 栏（行 1）：[Shell] [Files] [Tasks] [Ports] [Mirror] [Command] … Ctrl+]
 function tui_render_tabs(active) :
 {
     var list names = list_new()
@@ -538,7 +538,8 @@ function tui_render_tabs(active) :
     list_push(names, `Files`)
     list_push(names, `Tasks`)
     list_push(names, `Ports`)
-    list_push(names, `Agent`)
+    list_push(names, `Mirror`)
+    list_push(names, `Command`)
     var string plain = ` `
     var string styled = ` `
     var int i = 0
@@ -563,7 +564,7 @@ function tui_render_tabs(active) :
     return styled + str_repeat(` `, pad) + rhint + ` `
 }
 
-// 逃逸态 tab 栏：正常视频菜单 [Shell][Files][Tasks][Ports][Agent][Quit]，仅各项首字母反色高亮供首字母选择
+// 逃逸态 tab 栏：正常视频菜单 [Shell][Files][Tasks][Ports][Mirror][Command][Quit]，仅各项首字母反色高亮供首字母选择
 function tui_render_tabs_esc() :
 {
     var list names = list_new()
@@ -571,7 +572,8 @@ function tui_render_tabs_esc() :
     list_push(names, `Files`)
     list_push(names, `Tasks`)
     list_push(names, `Ports`)
-    list_push(names, `Agent`)
+    list_push(names, `Mirror`)
+    list_push(names, `Command`)
     list_push(names, `Quit`)
     var string REV = tui_sgr1(7)          // 反显：仅高亮各项首字母
     var string RST = ansi.RESET_SGR
@@ -747,7 +749,7 @@ function tui_route_key(raw, mode, esc_state) :
     if (type_of(name) != `notfound`) {
         kn = to_string(name)
     }
-    // 首字母选菜单（大小写均可）：s/f/t/p/a 切对应 tab，q 退出（Quit）
+    // 首字母选菜单（大小写均可）：s/f/t/p/m/c 切对应 tab，q 退出（Quit）
     var string kl = str_lower(kn)
     if (kl == `s`) {
         list_push(actions, tui_act_tab(1))
@@ -765,8 +767,12 @@ function tui_route_key(raw, mode, esc_state) :
         list_push(actions, tui_act_tab(4))
         return tui_route_result(actions, 0)
     }
-    if (kl == `a`) {
+    if (kl == `m`) {
         list_push(actions, tui_act_tab(5))
+        return tui_route_result(actions, 0)
+    }
+    if (kl == `c`) {
+        list_push(actions, tui_act_tab(6))
         return tui_route_result(actions, 0)
     }
     if (kl == `q`) {

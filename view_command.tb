@@ -1,0 +1,377 @@
+// view_command.tb — L2 Command tab（docs/02 §6.6）：白名单远程命令控制台。
+//
+// 由原 agent「RPC」子面板（agent_panel_rpc）升为顶级 tab；agent 下沉为底层技术架构后，
+//   本视图经 agent_client（基础设施）访问 RPC 高层 op，不再经协调器 view_agent。
+// 职责：browse 态即「命令选择菜单」（↑↓ 选、⏎/x 执行）；无参命令选中即执行；需参命令进 input
+//   收集参数（disk_usage 可选路径、file_delete 必需路径）；file_delete 走 confirm 二次确认后执行。
+//   响应（code + stdout）尾随到环形日志（agent_ui.va_append_rpc）。命令菜单表（agent_ui.va_rpc_menu）
+//   与 caps 过滤在基座层。
+// 偏离记录（承原 RPC 面板）：①RPC 由「行输入自由命令」改为「白名单选择菜单」（选择比输入更直观、
+//   防 typo）；需参命令仍经 input 收集参数；②**移除 p 测延迟**——ping 已上移到标题栏（main.status_text，
+//   每 5 秒自动刷新），不再占用面板按键。
+//
+// 视图协议：render()→list[string]（纯文本内容行，无 SGR；光标 ▸ / 输入光标 ▉）；on_key(keyname)；
+//   on_focus/on_blur/on_event；hint()→当前视图态对应的底部按键说明（main.tab_hint 委托）。
+//   三态（browse|input|confirm）渲染长度恒等于 tui_content_rows()。
+// 依赖：tui（尺寸/强制全刷）、agent_ui（共享状态 ST + RPC 菜单表/日志助手 + 降级页 + 行编辑）、
+//   agent_client（RPC 高层 op + 会话快照）。
+// 状态：与 Mirror tab 共用 agent_ui.ST 单一真源；on_focus 经 va_reset_view(`rpc`) 重置 transient
+//   并固定 panel 身份（使 va_move_cursor 取 rpc_menu 的 total）。持久键 rpc_log 不在重置范围内。
+
+use tui
+use agent_ui as va
+use agent_client as ac
+
+// ==================== 动作 ====================
+
+// vc_do_rpc_id：按 cmd_id + argv 执行 RPC，响应尾随（`> 显示名` / `[code N]` / stdout）
+function vc_do_rpc_id(cid, argv, echo) :
+{
+    va.va_append_rpc(`> ` + to_string(echo))
+    var any resp = ac.agent_rpc(to_int(cid), argv)
+    if (type_of(resp) == `notfound`) {
+        va.va_append_rpc(`[无响应/超时]`)
+        va.va_set(`msg`, `RPC 无响应`)
+        return 0
+    }
+    va.va_append_rpc(`[code ` + to_string(dict_get(resp, `code`)) + `]`)
+    va.va_append_rpc(to_string(dict_get(resp, `stdout`)))
+    va.va_set(`msg`, `RPC 完成：` + to_string(echo))
+    return 0
+}
+
+// vc_open_arg_input：需参命令 → 置 input 态收集参数（pending_action 由 vc_input_submit 分派）
+function vc_open_arg_input(action, prompt) :
+{
+    va.va_set(`view`, `input`)
+    va.va_set(`inputprompt`, to_string(prompt))
+    va.va_set(`inputbuf`, ``)
+    va.va_set(`inputpos`, 0)
+    va.va_set(`pending_action`, to_string(action))
+    va.va_set(`msg`, ``)
+    return 0
+}
+
+// vc_run_selected：执行光标处命令——无参直接跑；可选/必需参数进 input 收集
+function vc_run_selected() :
+{
+    var list menu = va.va_rpc_menu()
+    var int cur = to_int(va.va_get(`cursor`, 0))
+    if (cur < 0 || cur >= list_size(menu)) {
+        va.va_set(`msg`, `无可用 RPC 命令`)
+        return 0
+    }
+    var dict item = list_get(menu, cur)
+    var string name = to_string(dict_get(item, `name`))
+    var int id = to_int(dict_get(item, `id`))
+    var string argmode = to_string(dict_get(item, `argmode`))
+    if (argmode == `optional`) {
+        return vc_open_arg_input(`rpc_disk`, `磁盘路径（回车=全盘 df -P）`)
+    }
+    if (argmode == `required`) {
+        return vc_open_arg_input(`rpc_del`, `删除远端文件路径（单文件，非目录）`)
+    }
+    return vc_do_rpc_id(id, list_new(), name)
+}
+
+// vc_do_disk：disk_usage（path 空=全盘）——rpc_disk input 提交时调用
+function vc_do_disk(path) :
+{
+    var string p = str_trim(to_string(path))
+    var list argv = list_new()
+    var string echo = `disk_usage`
+    if (p != ``) {
+        list_push(argv, p)
+        echo = `disk_usage ` + p
+    }
+    return vc_do_rpc_id(ac.RPC_DISK_USAGE, argv, echo)
+}
+
+// vc_do_file_delete：file_delete（必需路径，已经 confirm 二次确认）——rpc_del_confirm 时调用
+function vc_do_file_delete(path) :
+{
+    var string p = str_trim(to_string(path))
+    if (p == ``) {
+        va.va_set(`msg`, `路径不能为空`)
+        return 0
+    }
+    var list argv = list_new()
+    list_push(argv, p)
+    return vc_do_rpc_id(ac.RPC_FILE_DELETE, argv, `file_delete ` + p)
+}
+
+// ==================== 键处理 ====================
+
+function vc_key_browse(kn) :
+{
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state != `ready`) {
+        if (kn == `b` || kn == `r`) {
+            return va.va_force_connect()
+        }
+        return 0
+    }
+    if (kn == `up`) {
+        return va.va_move_cursor(-1)
+    }
+    if (kn == `down`) {
+        return va.va_move_cursor(1)
+    }
+    if (kn == `home`) {
+        va.va_set(`cursor`, 0)
+        return 0
+    }
+    if (kn == `end`) {
+        var list menu = va.va_rpc_menu()
+        if (list_size(menu) > 0) {
+            va.va_set(`cursor`, list_size(menu) - 1)
+        }
+        return 0
+    }
+    if (kn == `pgup`) {
+        return va.va_move_cursor(0 - va.va_page_rows())
+    }
+    if (kn == `pgdn`) {
+        return va.va_move_cursor(va.va_page_rows())
+    }
+    if (kn == `enter` || kn == `x`) {
+        return vc_run_selected()
+    }
+    return 0
+}
+
+// vc_input_submit：行输入 ⏎ 提交 → 按 pending_action 分派
+function vc_input_submit() :
+{
+    var string action = to_string(va.va_get(`pending_action`, ``))
+    var string buf = str_trim(to_string(va.va_get(`inputbuf`, ``)))
+    va.va_set(`view`, `browse`)
+    va.va_set(`inputbuf`, ``)
+    va.va_set(`inputpos`, 0)
+    // rpc_disk：disk_usage 可选路径，空 buf 合法（=全盘）
+    if (action == `rpc_disk`) {
+        return vc_do_disk(buf)
+    }
+    // rpc_del：file_delete 必需路径；非空 → 进 confirm 二次确认（破坏性操作）
+    if (action == `rpc_del`) {
+        if (buf == ``) {
+            va.va_set(`msg`, `路径不能为空`)
+            return 0
+        }
+        va.va_set(`view`, `confirm`)
+        va.va_set(`pending_action`, `rpc_del_confirm`)
+        va.va_set(`pending_arg`, buf)
+        va.va_set(`confirm_text`, `删除远端文件 ` + buf + `？`)
+        va.va_set(`msg`, ``)
+        return 0
+    }
+    return 0
+}
+
+function vc_key_input(kn) :
+{
+    if (kn == `esc`) {
+        va.va_set(`view`, `browse`)
+        va.va_set(`msg`, `已取消输入`)
+        return 0
+    }
+    if (kn == `enter`) {
+        return vc_input_submit()
+    }
+    return va.va_input_edit(kn)
+}
+
+// vc_key_confirm：确认框 y → 按 pending_action 分派（file_delete）；n/esc → 取消
+function vc_key_confirm(kn) :
+{
+    if (kn == `n` || kn == `esc`) {
+        va.va_set(`view`, `browse`)
+        va.va_set(`msg`, `已取消`)
+        return 0
+    }
+    if (kn == `y`) {
+        var string action = to_string(va.va_get(`pending_action`, ``))
+        va.va_set(`view`, `browse`)
+        if (action == `rpc_del_confirm`) {
+            var string p = to_string(va.va_get(`pending_arg`, ``))
+            va.va_set(`pending_arg`, ``)
+            return vc_do_file_delete(p)
+        }
+        return 0
+    }
+    return 0
+}
+
+// ==================== 面板渲染（返回 body 行；由 va_emit_body 补齐/裁剪）====================
+
+function vc_render_body(body, bodyrows) :
+{
+    var list menu = va.va_rpc_menu()
+    var int total = list_size(menu)
+    list_push(body, `RPC 白名单命令（↑↓ 选 · ⏎/x 执行）`)
+    if (total == 0) {
+        list_push(body, `  （agent 未提供 RPC 命令）`)
+    } else {
+        var int cur = to_int(va.va_get(`cursor`, 0))
+        if (cur >= total) {
+            cur = 0
+        }
+        if (cur < 0) {
+            cur = 0
+        }
+        va.va_set(`cursor`, cur)
+        var int i = 0
+        while (i < total) {
+            var dict item = list_get(menu, i)
+            var string marker = ` `
+            if (i == cur) {
+                marker = `▸`
+            }
+            var string label = to_string(dict_get(item, `label`))
+            var string name = to_string(dict_get(item, `name`))
+            var string argmode = to_string(dict_get(item, `argmode`))
+            var string arghint = ``
+            if (argmode == `optional`) {
+                arghint = `[路径可选]`
+            }
+            if (argmode == `required`) {
+                arghint = `[需路径]`
+            }
+            list_push(body, marker + ` ` + va.va_pad(label, 10) + va.va_pad(name, 13) + arghint)
+            i = i + 1
+        }
+    }
+    // 响应日志尾随：预留剩余行（保留 1 行分隔），只显示最新 logrows 条
+    var int logrows = bodyrows - list_size(body) - 1
+    if (logrows < 1) {
+        return 0
+    }
+    list_push(body, `  -- 响应 --`)
+    var any rlv = va.va_get(`rpc_log`, list_new())
+    var list rl = list_new()
+    if (type_of(rlv) == `list`) {
+        rl = rlv
+    }
+    var int logtotal = list_size(rl)
+    if (logtotal == 0) {
+        list_push(body, `  （无输出）`)
+        return 0
+    }
+    var int start = logtotal - logrows
+    if (start < 0) {
+        start = 0
+    }
+    var int j = start
+    while (j < logtotal) {
+        list_push(body, `  ` + to_string(list_get(rl, j)))
+        j = j + 1
+    }
+    return 0
+}
+
+// ==================== 视图协议 ====================
+
+function render() :
+{
+    va.va_ensure()
+    va.va_set(`panel`, `rpc`)
+    var int crows = tui.tui_content_rows()
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state != `ready`) {
+        return va.va_render_notready(ast, crows)
+    }
+    var list lines = list_new()
+    list_push(lines, va.va_title(ast))
+    var string view = to_string(va.va_get(`view`, `browse`))
+    var int extra = 0
+    if (view == `input`) {
+        extra = 2
+    }
+    if (view == `confirm`) {
+        extra = 2
+    }
+    // title(1) + body(bodyrows) + extra + msg(1) == crows
+    var int bodyrows = crows - 2 - extra
+    if (bodyrows < 1) {
+        bodyrows = 1
+    }
+    var list body = list_new()
+    vc_render_body(body, bodyrows)
+    va.va_emit_body(lines, body, bodyrows)
+    if (view == `input`) {
+        list_push(lines, to_string(va.va_get(`inputprompt`, ``)) + `：`)
+        var string buf = to_string(va.va_get(`inputbuf`, ``))
+        var int pos = to_int(va.va_get(`inputpos`, 0))
+        if (pos > str_len(buf)) {
+            pos = str_len(buf)
+        }
+        if (pos < 0) {
+            pos = 0
+        }
+        list_push(lines, `> ` + str_sub(buf, 0, pos) + `▉` + str_sub(buf, pos, str_len(buf) - pos))
+    }
+    if (view == `confirm`) {
+        list_push(lines, to_string(va.va_get(`confirm_text`, ``)))
+        list_push(lines, `  [y] 确认    [n]/[esc] 取消`)
+    }
+    list_push(lines, ` ` + to_string(va.va_get(`msg`, ``)))
+    return lines
+}
+
+// hint：底部按键说明，随当前视图态动态生成（main.tab_hint 对 tab 6 委托本函数）
+function hint() :
+{
+    va.va_ensure()
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state != `ready`) {
+        if (state == `absent`) {
+            return ` b 一键部署 r 重试`
+        }
+        return ``
+    }
+    var string view = to_string(va.va_get(`view`, `browse`))
+    if (view == `input`) {
+        return ` ⏎提交 esc取消 ←→/home/end 移动 backspace删`
+    }
+    if (view == `confirm`) {
+        return ` y确认 n/esc取消`
+    }
+    return ` ⏎执行 ↑↓选`
+}
+
+function on_key(keyname) :
+{
+    va.va_ensure()
+    va.va_set(`panel`, `rpc`)
+    var string view = to_string(va.va_get(`view`, `browse`))
+    if (view == `input`) {
+        return vc_key_input(keyname)
+    }
+    if (view == `confirm`) {
+        return vc_key_confirm(keyname)
+    }
+    return vc_key_browse(keyname)
+}
+
+// on_focus：重置 transient + 固定 panel 身份；惰性触发部署（仅 ABSENT 时）。
+function on_focus() :
+{
+    va.va_reset_view(`rpc`)
+    va.va_ensure_connect()
+    tui.tui_force_full()
+    return 1
+}
+
+function on_blur() :
+{
+    return 1
+}
+
+// 会话推进由 main.tick_timers 的 agent_poll 承担；视图每帧拉 agent_state 快照渲染，无需缓存事件。
+function on_event(ev) :
+{
+    return 0
+}

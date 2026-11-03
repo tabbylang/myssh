@@ -29,11 +29,9 @@ echo [2/3] Compiling modules...
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_files.tb"      || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_tasks.tb"      || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_ports.tb"      || goto :err
-"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_agent.tb"      || goto :err
+"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_mirror.tb"     || goto :err
+"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%view_command.tb"    || goto :err
 "%TABBY_BIN%\cl.exe" "%PROJECT_DIR%agent_ui.tb"        || goto :err
-"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%agent_panel_sync.tb" || goto :err
-"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%agent_panel_task.tb" || goto :err
-"%TABBY_BIN%\cl.exe" "%PROJECT_DIR%agent_panel_rpc.tb" || goto :err
 
 echo [3/3] Packaging...
 "%TABBY_BIN%\mk.exe" "%PROJECT_DIR%main.manifest"      || goto :err

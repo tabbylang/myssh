@@ -12,11 +12,14 @@
 //   8) on_key browse→confirm（k/y 终止置 stop_flag、n/esc 取消、已结束任务 guard）
 //   9) on_key r 刷新 + 清理历史（>100 条 done 才 prune）
 //  10) on_key ↑↓/home/end 选择 + 空表 l guard
+//  11) on_key n 新建远端命令（agent 未就绪提示 / ready→input 行编辑 / 空命令取消 / ⏎ 提交经 agent_task_start 入注册表）
 // 真实任务链路属 test_tasks.tb（注册表/日志/速度）+ 各传输/转发 live 脚本。
 
 use view_tasks as vt
 use tasks
 use tui
+use agent_client as ac
+use agent_proto as p
 
 var int __pass = 0
 var int __fail = 0
@@ -72,6 +75,59 @@ var dict __sz = dict_new()
 dict_set(__sz, `cols`, 80)
 dict_set(__sz, `rows`, 24)
 tui.tui_resize(__sz)
+
+// ==================== mock 驱动辅助（agent_client AGENT_MOCK seam；供 §11 n 新建命令）====================
+
+function join_lines(lines) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        s = s + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    return s
+}
+
+var int __FID = 900
+
+function next_fid() :
+{
+    __FID = __FID + 1
+    return __FID
+}
+
+function inject_frame(mt, mid, fields) :
+{
+    var stream fr = p.proto_build_frame(mt, mid, fields)
+    var list env = p.proto_encode_envelope(next_fid(), fr)
+    ac.agent_mock_inject(join_lines(env))
+    return 0
+}
+
+function inject_agent_hello() :
+{
+    var list caps = list_new()
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `base64`))
+    list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
+    var list hf = list_new()
+    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
+    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
+    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
+    inject_frame(p.MSG_HELLO, 0, hf)
+    return 0
+}
+
+function go_ready() :
+{
+    ac.agent_mock_enable()
+    ac.agent_connect()
+    ac.agent_mock_deploy_done()
+    ac.agent_poll()
+    inject_agent_hello()
+    ac.agent_poll()
+    return 0
+}
 
 // ==================== 1. 标签映射 ====================
 print(`== disp ==`)
@@ -327,6 +383,97 @@ check(`l empty → stays browse`, stv(`view`) == `browse`)
 check(`l empty msg 无任务`, str_contains(stv(`msg`), `无任务`) == 1)
 vt.on_key(`k`)
 check(`k empty msg 无任务`, str_contains(stv(`msg`), `无任务`) == 1)
+
+// ==================== 11. on_key n 新建远端命令 ====================
+print(`== on_key n new command ==`)
+// 11a. agent 未就绪 → n 提示，不进 input、不注册任务
+ac.agent_mock_enable()
+tasks.tasks_init()
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`n`)
+check(`n absent → stays browse`, stv(`view`) == `browse`)
+check(`n absent msg agent 未就绪`, str_contains(stv(`msg`), `agent 未就绪`) == 1)
+check(`n absent no task registered`, list_size(tasks.tasks_snapshot()) == 0)
+
+// 11b. ready → n 进 input + 行编辑 + esc 取消
+go_ready()
+tasks.tasks_init()
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+vt.on_key(`n`)
+check(`n ready → input`, stv(`view`) == `input`)
+check(`n prompt 新建远端命令`, str_contains(stv(`inputprompt`), `新建远端命令`) == 1)
+check(`n inputbuf empty`, stv(`inputbuf`) == ``)
+vt.on_key(`l`)
+vt.on_key(`s`)
+vt.on_key(` `)
+vt.on_key(`-`)
+vt.on_key(`l`)
+check(`typing builds ls -l`, stv(`inputbuf`) == `ls -l`)
+vt.on_key(`backspace`)
+check(`backspace → ls -`, stv(`inputbuf`) == `ls -`)
+vt.on_key(`home`)
+check(`home pos 0`, vt.vt_get(`inputpos`, -1) == 0)
+vt.on_key(`end`)
+check(`end pos 4`, vt.vt_get(`inputpos`, -1) == 4)
+var list ln_inp = vt.render()
+check(`input render len == rows`, list_size(ln_inp) == tui.tui_content_rows())
+check(`input render cursor ▉`, has_line(ln_inp, `▉`))
+check(`input render prompt`, has_line(ln_inp, `新建远端命令`))
+vt.on_key(`esc`)
+check(`esc → browse`, stv(`view`) == `browse`)
+check(`esc msg 已取消输入`, stv(`msg`) == `已取消输入`)
+
+// 11c. 空命令提交 → 取消，不注册任务
+go_ready()
+tasks.tasks_init()
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`msg`, ``)
+vt.on_key(`n`)
+vt.vt_set(`inputbuf`, ``)
+vt.on_key(`enter`)
+check(`empty submit → browse`, stv(`view`) == `browse`)
+check(`empty submit msg 空命令`, str_contains(stv(`msg`), `空命令`) == 1)
+check(`empty submit no task`, list_size(tasks.tasks_snapshot()) == 0)
+
+// 11d. ⏎ 提交（mock TASK_START）→ agent_task_start 注册 remote 任务并入列表
+go_ready()
+ac.agent_mock_take_sent()
+tasks.tasks_init()
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+var list tsf = list_new()
+list_push(tsf, p.proto_field_u32(p.TAG_PID, 4321))
+inject_frame(p.MSG_TASK_START, 1, tsf)
+vt.on_key(`n`)
+check(`n → input (submit)`, stv(`view`) == `input`)
+vt.vt_set(`inputbuf`, `make install`)
+vt.on_key(`enter`)
+check(`submit → browse`, stv(`view`) == `browse`)
+check(`submit msg 已启动远端命令`, str_contains(stv(`msg`), `已启动远端命令 #`) == 1)
+var list snapnc = tasks.tasks_snapshot()
+check(`registry size 1`, list_size(snapnc) == 1)
+var dict tnc = list_get(snapnc, 0)
+check(`registry type remote`, to_string(dict_get(tnc, `type`)) == `remote`)
+check(`registry title make install`, to_string(dict_get(tnc, `title`)) == `make install`)
+check(`registry state active`, to_string(dict_get(tnc, `state`)) == `active`)
+check(`registry pid 4321`, to_int(dict_get(tnc, `pid`)) == 4321)
+var list ln_nc = vt.render()
+check(`new cmd render len == rows`, list_size(ln_nc) == tui.tui_content_rows())
+check(`new cmd in list`, has_line(ln_nc, `make install`))
+check(`new cmd type 远端`, has_line(ln_nc, `远端`))
+check(`new cmd header 1 活动`, has_line(ln_nc, `1 活动`))
+
+// 清理 mock
+ac.agent_mock_disable()
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

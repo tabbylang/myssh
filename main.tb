@@ -18,18 +18,19 @@ use view_shell
 use view_files
 use view_tasks
 use view_ports
-use view_agent
+use view_mirror
+use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.0-m7`
+const string MYSSH_VERSION = `0.7.1-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
 // ==================== 全局运行态 ====================
 
 var dict CFG = dict_new()
-var int ACTIVE_TAB = 1          // 1=shell 2=files 3=tasks 4=ports 5=agent
+var int ACTIVE_TAB = 1          // 1=shell 2=files 3=tasks 4=ports 5=mirror 6=command
 var int ESC_STATE = 0           // 逃逸状态机：0 常态 / 1 前导待续
 var int RUNNING = 1
 var int OFFLINE = 0
@@ -37,6 +38,8 @@ var string OFFLINE_MSG = ``
 var string FWD_WARN = ``        // 转发规则建立失败提示（状态栏标注，不致命）
 var int LAST_COLS = 0
 var int LAST_ROWS = 0
+var int PING_MS = -1            // agent 往返延迟 ms（标题栏[已连接]后展示；<0=未就绪/失败，不显示）
+var int LAST_PING_MS = 0        // 上次周期 ping 的时间戳（timestamp_ms），每 5s 刷新一次
 
 // ==================== 视图分派（Tabby 无函数指针，if 链集中）====================
 
@@ -52,7 +55,10 @@ function view_render(tab) :
         return view_ports.render()
     }
     if (tab == 5) {
-        return view_agent.render()
+        return view_mirror.render()
+    }
+    if (tab == 6) {
+        return view_command.render()
     }
     return view_shell.render()
 }
@@ -69,7 +75,10 @@ function view_on_key(tab, keyname) :
         return view_ports.on_key(keyname)
     }
     if (tab == 5) {
-        return view_agent.on_key(keyname)
+        return view_mirror.on_key(keyname)
+    }
+    if (tab == 6) {
+        return view_command.on_key(keyname)
     }
     return view_shell.on_key(keyname)
 }
@@ -86,7 +95,10 @@ function view_on_focus(tab) :
         return view_ports.on_focus()
     }
     if (tab == 5) {
-        return view_agent.on_focus()
+        return view_mirror.on_focus()
+    }
+    if (tab == 6) {
+        return view_command.on_focus()
     }
     return view_shell.on_focus()
 }
@@ -103,7 +115,10 @@ function view_on_blur(tab) :
         return view_ports.on_blur()
     }
     if (tab == 5) {
-        return view_agent.on_blur()
+        return view_mirror.on_blur()
+    }
+    if (tab == 6) {
+        return view_command.on_blur()
     }
     return view_shell.on_blur()
 }
@@ -122,6 +137,9 @@ function status_text() :
         return s + `  [离线]`
     }
     s = s + `  [已连接]`
+    if (PING_MS >= 0) {
+        s = s + ` · ` + to_string(PING_MS) + `ms`
+    }
     if (FWD_WARN != ``) {
         s = s + `  ` + FWD_WARN
     }
@@ -134,14 +152,18 @@ function tab_hint() :
         return ` ⏎进入/选 空格多选 a全/n清 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验`
     }
     if (ACTIVE_TAB == 3) {
-        return ` ↑↓选 l/L日志 k终止 r刷新`
+        return ` ↑↓选 n新建 l/L日志 k终止 r刷新`
     }
     if (ACTIVE_TAB == 4) {
         return ` ↑↓选 a添加 e编辑 d删除 ⏎启停 r刷新`
     }
     if (ACTIVE_TAB == 5) {
-        // agent tab：提示栏随当前子面板/视图态动态生成（委托视图，docs/02 §6.0）
-        return view_agent.hint()
+        // Mirror tab：提示栏随当前视图态动态生成（委托视图，docs/02 §6.0）
+        return view_mirror.hint()
+    }
+    if (ACTIVE_TAB == 6) {
+        // Command tab：同上（docs/02 §6.0）
+        return view_command.hint()
     }
     return ``
 }
@@ -167,7 +189,7 @@ function offline_content() :
 
 function switch_tab(index) :
 {
-    if (index < 1 || index > 5) {
+    if (index < 1 || index > 6) {
         return 0
     }
     if (index == ACTIVE_TAB) {
@@ -227,6 +249,16 @@ function tick_timers() :
             tasks.tasks_tick(dict_get(tsk, `id`))
         }
         i = i + 1
+    }
+    // 标题栏 agent 延迟：每 5s 周期 ping 一次（就绪时；短超时 2s 限界阻塞，避免拖慢主循环）
+    var int now = timestamp_ms()
+    if (now - LAST_PING_MS >= 5000) {
+        LAST_PING_MS = now
+        if (to_string(dict_get(agent_client.agent_state(), `state`)) == `ready`) {
+            PING_MS = agent_client.agent_ping_to(2000)
+        } else {
+            PING_MS = -1
+        }
     }
     return 1
 }
@@ -516,7 +548,7 @@ function print_usage() :
     print(`  --version       打印版本`)
     print(`  -h, --help      显示本帮助`)
     print(``)
-    print(`  逃逸键默认 ctrl+]（config escape_key 可配）：其后按 1-5 切 tab、q 退出。`)
+    print(`  逃逸键默认 ctrl+]（config escape_key 可配）：其后按首字母 s/f/t/p/m/c 切 tab、q 退出。`)
     print(`  口令不经 CLI 传递；无私钥时启动交互提示（不回显）。`)
 }
 

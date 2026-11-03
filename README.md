@@ -1,6 +1,6 @@
 # myssh — 纯 Tabby 实现的 TUI SSH 客户端
 
-> **当前状态：M0–M7 全部里程碑已交付。** 客户端 100% 纯 Tabby（`.tb` 源码），经 `cl.exe → mk.exe → vm.exe` 三段式工具链构建为**单 `.t` 产物**（零 C 代码、零插件、零 extern、零二进制附件）。离线单测 19 套 1980 项全绿；真机 E2E 需在有凭据环境跑 `testcase/test_*_live.tb`。
+> **当前状态：M0–M7 全部里程碑已交付；agent 已下沉为底层技术架构（Mirror / Command / Tasks n 重构）。** 客户端 100% 纯 Tabby（`.tb` 源码），经 `cl.exe → mk.exe → vm.exe` 三段式工具链构建为**单 `.t` 产物**（零 C 代码、零插件、零 extern、零二进制附件）。离线单测 20 套 2026 项全绿；真机 E2E 需在有凭据环境跑 `testcase/test_*_live.tb`。
 
 myssh 是一个用自研语言 **Tabby** 编写的全屏 TUI SSH 客户端，命令行形态：
 
@@ -8,11 +8,11 @@ myssh 是一个用自研语言 **Tabby** 编写的全屏 TUI SSH 客户端，命
 myssh user@server
 ```
 
-连接后在终端内呈现五 tab 界面（`Ctrl+]` 前导逃逸键 + `1`–`5` 切换、`q` 退出）：
+连接后在终端内呈现六 tab 界面（`Ctrl+]` 前导逃逸键 + 首字母 `s`/`f`/`t`/`p`/`m`/`c` 切换、`q` 退出）：
 
 ```
 ┌──────────────────────────────────────────────┐
-│ server: ubuntu                                │
+│ server: ubuntu  [已连接] · 12ms               │
 ├──────────────────────────────────────────────┤
 │                                               │
 │ $ npm run build                               │
@@ -21,17 +21,20 @@ myssh user@server
 │ > webpack ...                                 │
 │                                               │
 ├──────────────────────────────────────────────┤
-│ [shell] [files] [tasks] [ports] [agent]       │
+│ [shell][files][tasks][ports][mirror][command]│
 └──────────────────────────────────────────────┘
 ```
 
-## 核心特性（对应五个 tab）
+## 核心特性（对应六个 tab）
 
 - **shell** — PTY 透传交互（pty-req + shell），完整支持 vim/htop 等全屏应用与 resize；`Ctrl+]` 前导键逃逸切 tab。
 - **files** — SFTPv3 远程文件浏览、上传/下载（64 路流水线传输、进度条、速度快照、取消、完成后整读 sha256 校验）。
-- **tasks** — 本地与远端后台任务统一注册表：任务列表、日志尾随查看、终止（本地传输/转发置 stop_flag，远端 agent 任务发 TASK_STOP）。
+- **tasks** — 本地与远端后台任务统一注册表：任务列表、日志尾随查看、终止（本地传输/转发置 stop_flag，远端 agent 任务发 TASK_STOP）；`n` 新建远端命令（经 agent 后台执行，即时入列表）。
 - **ports** — 端口转发规则管理：本地转发（-L）、远程转发（-R）、动态 SOCKS5 转发（-D），实时连接与字节统计。
-- **agent** — 经 SSH 会话承载的扩展协议层：零依赖 POSIX sh agent（`agent.sh`）、目录双向同步、远端后台任务、RPC 白名单命令菜单；agent 缺席时优雅降级为部署指引页，其余四 tab 不受影响。
+- **mirror** — 本地 ⇄ 远端目录镜像/同步：选目录、diff 预览（新增/修改/删除/冲突）、切模式（双向/镜像上传/镜像下载）、确认应用（分块传输 + 断点续传）。
+- **command** — RPC 白名单命令菜单：`↑↓` 选、`⏎`/`x` 执行（系统概览/磁盘/内存/监听/进程/删除文件），需参命令进行输入收集、破坏性命令二次确认，响应尾随显示。
+
+> **agent 已下沉为底层技术架构（非用户可见功能）**：`agent_client` / `agent_proto` / `agent.sh` 作为基础设施，为 Mirror（目录同步）、Command（RPC）、Tasks `n`（远端命令）三处提供能力；连接延迟（ping）常驻标题栏 `[已连接]` 后、每 5 秒自动刷新。agent 缺席时 Mirror/Command tab 优雅降级为部署指引页（`b` 一键部署 / `r` 重试），其余四 tab 完全不受影响。
 
 ## 实现边界声明
 
@@ -51,7 +54,7 @@ myssh user@server
 | Linux x86-64 | 构建路径就绪 | 提供 `build.sh`（WSL2）；纯 `.tb` 无平台分支，运行面 = Tabby VM；双平台 live E2E 为 M7 验收目标，待有凭据环境实跑 |
 | macOS | 待工具链就绪 | 加密障碍已随内置原语消失，仅待 Tabby 工具链在 macOS 就绪即可加入（见 [docs/05](docs/05-Tabby需求说明.md) macOS 条目） |
 
-> **agent 扩展协议**要求远端服务器具备 POSIX sh（`agent.sh` 为纯 POSIX sh 哑执行器）。Windows 服务器无 POSIX sh → agent tab 优雅降级为部署指引页，其余四 tab 完全可用。
+> **agent 扩展协议**要求远端服务器具备 POSIX sh（`agent.sh` 为纯 POSIX sh 哑执行器）。Windows 服务器无 POSIX sh → Mirror / Command tab 优雅降级为部署指引页，其余四 tab 完全可用。
 
 ## 构建与安装
 
@@ -74,7 +77,7 @@ build.bat
 ./build.sh
 ```
 
-两个脚本执行同一三段式流程：① 清理旧 `.tbc` → ② `cl.exe` 逐模块编译（26 个 `.tb`）→ ③ `mk.exe main.manifest` 打包，产出：
+两个脚本执行同一三段式流程：① 清理旧 `.tbc` → ② `cl.exe` 逐模块编译（24 个 `.tb`）→ ③ `mk.exe main.manifest` 打包，产出：
 
 ```
 myssh_com.tabbyprojects.myssh_1.0.t
@@ -116,7 +119,7 @@ myssh user@server --config ~/myconfig.json -v
 ```
 
 - **认证**：优先 publickey（`-i` 或 config `identity`，默认 `~/.ssh/id_ed25519`）；无私钥时启动交互口令提示（不回显）。口令不经 CLI 传递。
-- **逃逸键**：默认 `Ctrl+]`（config `escape_key` 可配 `ctrl+space` / `ctrl+^` / `ctrl+]` / `ctrl+\`），其后按 `1`–`5` 切 tab、`q` 退出。
+- **逃逸键**：默认 `Ctrl+]`（config `escape_key` 可配 `ctrl+space` / `ctrl+^` / `ctrl+]` / `ctrl+\`），其后按首字母 `s`/`f`/`t`/`p`/`m`/`c` 切 tab（Shell/Files/Tasks/Ports/Mirror/Command）、`q` 退出。
 
 ### 配置文件 `~/.myssh/config.json`
 
@@ -152,18 +155,18 @@ myssh user@server --config ~/myconfig.json -v
 |---|---|
 | [docs/00-总览与架构.md](docs/00-总览与架构.md) | 目标与非目标、可行性矩阵、三层架构、模块布局、算法套件、里程碑 M0–M7、测试策略、风险登记、被否决路线 |
 | [docs/01-SSH协议层设计.md](docs/01-SSH协议层设计.md) | L1 协议层：wire 编解码、传输/KEX/密钥推导、认证、channel 多路复用、SFTPv3、端口转发（函数签名级） |
-| [docs/02-终端交互层设计.md](docs/02-终端交互层设计.md) | L2 交互层：term_* 封装、帧缓冲与行级 diff 渲染、五 tab 视图、主循环架构、降级路径 |
+| [docs/02-终端交互层设计.md](docs/02-终端交互层设计.md) | L2 交互层：term_* 封装、帧缓冲与行级 diff 渲染、六 tab 视图、主循环架构、降级路径 |
 | [docs/03-扩展协议层设计.md](docs/03-扩展协议层设计.md) | L3 扩展协议：agent.sh、canonical TLV 帧与 b64lines 信封、文件同步、远端任务、RPC、能力协商、安全边界 |
 | [docs/04-插件规格.md](docs/04-插件规格.md) | **已归档**——原「系统库适配层（extern/crypto_shim）」整层废除，仅存顶部归档说明与退役存档 |
 | [docs/05-Tabby需求说明.md](docs/05-Tabby需求说明.md) | 提交给 Tabby 语言维护方的能力需求（P0/P1/P2 分级，四段式） |
 
 ## 里程碑
 
-M0 骨架与地基 → M1 传输层 → M2 认证与连接 → M3 TUI 框架与 shell tab → M4 SFTP 与 files tab → M5 端口转发与 ports tab → M6 扩展协议层与 agent tab → **M7 整合与分发（当前）**。各阶段验收标准与交付状态详见 [docs/00-总览与架构.md](docs/00-总览与架构.md) §7。
+M0 骨架与地基 → M1 传输层 → M2 认证与连接 → M3 TUI 框架与 shell tab → M4 SFTP 与 files tab → M5 端口转发与 ports tab → M6 扩展协议层与 agent tab → **M7 整合与分发（当前）**。M7 后将 agent 下沉为底层技术架构：原 agent tab 的同步/RPC 子面板升为顶级 **Mirror** / **Command** tab，远端「新建命令」并入 **Tasks** `n`，ping 移入标题栏（5 秒自刷）。各阶段验收标准与交付状态详见 [docs/00-总览与架构.md](docs/00-总览与架构.md) §7。
 
 ## 测试
 
-离线单测（19 套 1980 项，无需 sshd/网络，经 `AGENT_MOCK` / 内存 seam 覆盖）：
+离线单测（20 套 2026 项，无需 sshd/网络，经 `AGENT_MOCK` / 内存 seam 覆盖）：
 
 ```powershell
 # Windows PowerShell（语句分隔用 ; 而非 &&）
