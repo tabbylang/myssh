@@ -89,6 +89,21 @@ check(`拆分前半 hold`, stream_to_str(s1) == `abc`)
 var any s2 = vsh.vs_scan_mouse(str_to_stream(`00h body`))
 check(`拆分后半剥离`, stream_to_str(s2) == ` body`)
 
+// ==================== 5) 组合 DECSET → 远端鼠标模式门（htop 点列名无反应回归）====================
+// 根因：旧 tui_mouse_scan 只 str_find 精确单参串，htop/ncurses 一次性下发组合 DECSET `\x1b[?1000;1002;1006h`
+//   时漏检 → vs_remote_mouse_mode()==0 → view_shell_mouse_key 把内容区点击全部丢弃（点 htop 列名无反应）。
+print(`== vs_scan_mouse combined DECSET gate ==`)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000l\x1b[?1002l\x1b[?1003l`))     // 复位跟踪标志（承上节 m1000=1）
+check(`复位后远端模式 0`, vsh.vs_remote_mouse_mode() == 0)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1049h\x1b[?1000;1002;1006h\x1b[H\x1b[2J`))
+check(`htop 组合开场 → 远端模式 2`, vsh.vs_remote_mouse_mode() == 2)
+check(`组合 DECSET 被剥离（本地不泄漏）`, stream_to_str(vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000;1006hX`))) == `X`)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000;1002;1003l`))
+check(`组合 DECRST → 远端模式 0`, vsh.vs_remote_mouse_mode() == 0)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`))
+check(`分隔单参 burst → 远端模式 2`, vsh.vs_remote_mouse_mode() == 2)
+vsh.vs_scan_mouse(str_to_stream(`\x1b[?1000l\x1b[?1002l\x1b[?1003l`))     // 末态复位
+
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {
     process_exit(1)

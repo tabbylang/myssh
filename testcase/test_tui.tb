@@ -267,6 +267,45 @@ dict_set(mf2, `m1003`, 0)
 tui.tui_mouse_scan(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`, mf2)
 check(`htop burst mode2`, tui.tui_mouse_mode(mf2) == 2)
 
+// 组合参数 DECSET（htop/ncurses 常一次性下发 `\x1b[?1000;1002;1006h`）：旧 str_find 精确单参串会漏检 → mode 误判 0
+var dict mf3 = dict_new()
+dict_set(mf3, `m1000`, 0)
+dict_set(mf3, `m1002`, 0)
+dict_set(mf3, `m1003`, 0)
+tui.tui_mouse_scan(`\x1b[?1000;1002;1006h`, mf3)
+check(`combined 1000;1002;1006h → mode2`, tui.tui_mouse_mode(mf3) == 2)
+// 组合参数含 1003 → mode3
+var dict mf4 = dict_new()
+dict_set(mf4, `m1000`, 0)
+dict_set(mf4, `m1002`, 0)
+dict_set(mf4, `m1003`, 0)
+tui.tui_mouse_scan(`\x1b[?1000;1003;1006h`, mf4)
+check(`combined 1000;1003;1006h → mode3`, tui.tui_mouse_mode(mf4) == 3)
+// 组合参数 DECRST 一次性关闭
+tui.tui_mouse_scan(`\x1b[?1000;1002;1003l`, mf4)
+check(`combined DECRST → mode0`, tui.tui_mouse_mode(mf4) == 0)
+// 组合参数里的非鼠标码（25 光标 / 1049 备用屏 / 2004 括号粘贴）不改跟踪模式
+var dict mf6 = dict_new()
+dict_set(mf6, `m1000`, 0)
+dict_set(mf6, `m1002`, 0)
+dict_set(mf6, `m1003`, 0)
+tui.tui_mouse_scan(`\x1b[?25;1049;2004h`, mf6)
+check(`combined non-mouse → mode0`, tui.tui_mouse_mode(mf6) == 0)
+// 混合：文本中夹带组合 DECSET + 分隔的单参
+var dict mf7 = dict_new()
+dict_set(mf7, `m1000`, 0)
+dict_set(mf7, `m1002`, 0)
+dict_set(mf7, `m1003`, 0)
+tui.tui_mouse_scan(`abc\x1b[?1000;1006hdef\x1b[?1002h`, mf7)
+check(`mixed combined+single → mode2`, tui.tui_mouse_mode(mf7) == 2)
+// 末尾半截组合序列（无 h/l 终结）不误判，留给 carry 下轮重扫
+var dict mf8 = dict_new()
+dict_set(mf8, `m1000`, 0)
+dict_set(mf8, `m1002`, 0)
+dict_set(mf8, `m1003`, 0)
+tui.tui_mouse_scan(`\x1b[?1000;1002`, mf8)
+check(`partial combined no-fin → mode0`, tui.tui_mouse_mode(mf8) == 0)
+
 // ==================== 9. 鼠标 DECSET 剥离（透传前去除，term_mouse 独占本地鼠标）====================
 print(`== strip mouse ==`)
 // 参数码判定：鼠标相关 vs 非鼠标（备用屏 1049 / 光标 25 / 焦点 1004 / 括号粘贴 2004）

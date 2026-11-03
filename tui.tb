@@ -812,29 +812,59 @@ function tui_mouse_parse(raw) :
     return d
 }
 
-// tui_mouse_scan（纯）：在远端输出文本里探测 DECSET/DECRST 1000/1002/1003，就地更新 flags dict 并返回
-//   flags 键：m1000 / m1002 / m1003（0/1）。远端程序开鼠标时写 `\x1b[?1000h`（或 1002/1003），
+// tui_mouse_scan（纯）：在远端输出文本里探测 DECSET/DECRST 的鼠标跟踪开关（1000/1002/1003），就地更新
+//   flags dict（键 m1000 / m1002 / m1003，0/1）并返回。远端程序开鼠标时写 `\x1b[?1000h`（或 1002/1003），
 //   关时写对应 `...l`——本地据此决定 term_mouse 的模式（这正是终端模拟器所做的事）。
-//   注：设置幂等，跨 chunk 的进位重扫无副作用。
+//   解析方式与 tui_strip_mouse 一致：定位 `\x1b[?` 起点、就地收参数体（数字/分号）到终止字节 h/l，再按 `;`
+//   拆分逐码判定，故**单参数（`\x1b[?1000h`）与组合参数（`\x1b[?1000;1002;1006h`）都能识别**——旧实现只
+//   str_find 精确单参串，遇 htop/ncurses 等一次性下发的组合 DECSET 会漏检 → 远端鼠标模式误判为 0 → 内容区
+//   点击被 view_shell_mouse_key 全部丢弃（点 htop 列名无反应的根因）。编码类参数（1005/1006/1015）不改跟踪
+//   模式，忽略。按序列出现顺序处理，同段先 h 后 l 或反之均以最后出现者为准；设置幂等，跨 chunk 进位重扫无副作用。
 function tui_mouse_scan(text, flags) :
 {
-    if (str_find(text, `\x1b[?1000h`) >= 0) {
-        dict_set(flags, `m1000`, 1)
-    }
-    if (str_find(text, `\x1b[?1002h`) >= 0) {
-        dict_set(flags, `m1002`, 1)
-    }
-    if (str_find(text, `\x1b[?1003h`) >= 0) {
-        dict_set(flags, `m1003`, 1)
-    }
-    if (str_find(text, `\x1b[?1000l`) >= 0) {
-        dict_set(flags, `m1000`, 0)
-    }
-    if (str_find(text, `\x1b[?1002l`) >= 0) {
-        dict_set(flags, `m1002`, 0)
-    }
-    if (str_find(text, `\x1b[?1003l`) >= 0) {
-        dict_set(flags, `m1003`, 0)
+    var int n = str_len(text)
+    var int p = str_find(text, `\x1b[?`)
+    while (p >= 0) {
+        var int q = p + 3                     // 跳过 `\x1b[?`
+        var string params = ``
+        var string fin = ``
+        var int stop = 0
+        while (q < n && stop == 0) {
+            var string ch = str_char_at(text, q)
+            var int c = ord(ch)
+            if ((c >= 48 && c <= 57) || c == 59) {   // 0-9 或 ;
+                params = params + ch
+                q = q + 1
+            } else {
+                if (c == 104 || c == 108) {          // h（开）或 l（关）
+                    fin = ch
+                    q = q + 1
+                }
+                stop = 1
+            }
+        }
+        if (fin != ``) {                       // 完整终结的 DEC 私有序列才更新；末尾半截留给 carry 下轮重扫
+            var int on = 0
+            if (fin == `h`) {
+                on = 1
+            }
+            var list parts = str_split(params, `;`)
+            var int i = 0
+            while (i < list_size(parts)) {
+                var string code = to_string(list_get(parts, i))
+                if (code == `1000`) {
+                    dict_set(flags, `m1000`, on)
+                }
+                if (code == `1002`) {
+                    dict_set(flags, `m1002`, on)
+                }
+                if (code == `1003`) {
+                    dict_set(flags, `m1003`, on)
+                }
+                i = i + 1
+            }
+        }
+        p = str_find(text, `\x1b[?`, p + 1)
     }
     return flags
 }
