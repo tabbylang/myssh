@@ -82,6 +82,22 @@ check(`单行截断 400`, str_len(to_string(list_get(gt, 0))) == 400)
 tasks.tasks_log_append(g, `ab\x0d\x0a`)
 var list gt2 = tasks.tasks_log_tail(g, 1)
 check(`换行剥离`, to_string(list_get(gt2, 0)) == `ab`)
+// ANSI 转义剥离：远端 PTY / agent 命令输出的颜色/光标/清屏序列不得入库，
+//   否则 view_tasks 渲染日志行时终端会执行它们，冲掉标题栏与 tab 菜单
+tasks.tasks_log_append(g, `\x1b[31mred\x1b[0m`)
+check(`剥离 SGR 颜色`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `red`)
+tasks.tasks_log_append(g, `a\x1b[2Jb\x1b[Hc`)
+check(`剥离清屏+光标定位`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `abc`)
+tasks.tasks_log_append(g, `\x1b[?1049h\x1b[?25lhtop\x1b[?1000h`)
+check(`剥离 DEC 私有序列`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `htop`)
+tasks.tasks_log_append(g, `\x1b]0;user@host: ~\x07body`)
+check(`剥离 OSC 标题`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `body`)
+tasks.tasks_log_append(g, `pre\x1b[1;1H\x1b[2J\x1b[?1049hpost`)
+check(`剥离全屏开场组合`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `prepost`)
+tasks.tasks_log_append(g, `plain 纯文本 no esc`)
+check(`保留纯文本+CJK`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `plain 纯文本 no esc`)
+tasks.tasks_log_append(g, `tail\x1b`)
+check(`末尾裸 ESC 消费`, to_string(list_get(tasks.tasks_log_tail(g, 1), 0)) == `tail`)
 
 // ==================== 5. 速度快照 ====================
 print(`== speed ==`)

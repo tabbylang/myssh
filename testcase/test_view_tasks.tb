@@ -64,6 +64,19 @@ function has_line(lines, sub) :
     return 0
 }
 
+// 渲染行列表里是否有任一行含 ESC(\x1b)：内容行必须纯文本无转义，否则终端执行序列会冲掉标题栏/tab 菜单
+function has_esc(lines) :
+{
+    var int i = 0
+    while (i < list_size(lines)) {
+        if (str_contains(to_string(list_get(lines, i)), `\x1b`) == 1) {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
 // 取 ST 字段为字符串（缺省 `x` 防 notfound 干扰断言）
 function stv(key) :
 {
@@ -260,6 +273,28 @@ check(`log len == content rows`, list_size(lnl) == tui.tui_content_rows())
 check(`log header 任务 1`, has_line(lnl, `日志（任务 1`))
 check(`log shows chunk 1`, has_line(lnl, `chunk 1`))
 check(`log pos line esc/l 返回`, has_line(lnl, `esc/l 返回`))
+vt.vt_set(`view`, `browse`)
+
+// ==================== 6b. 日志含 ANSI 转义 → 渲染前净化（回归：切 Tasks 冲掉标题栏菜单）====================
+print(`== log ansi sanitized ==`)
+tasks.tasks_init()
+var int htask = tasks.tasks_register(`remote`, `htop`)
+// 模拟 htop/彩色输出写入日志：备用屏 + 光标定位 + 清屏 + SGR（历史上会被原样渲染，执行后冲掉标题栏/菜单）
+tasks.tasks_log_append(htask, `\x1b[?1049h\x1b[1;1H\x1b[2J\x1b[31mCPU\x1b[0m  42%\x1b[H`)
+vt.vt_ensure()
+vt.vt_set(`view`, `browse`)
+vt.vt_set(`cursor`, 0)
+vt.vt_set(`msg`, ``)
+var list lnb = vt.render()
+check(`sanitize browse len == content rows`, list_size(lnb) == tui.tui_content_rows())
+check(`sanitize browse 无 ESC 泄漏`, has_esc(lnb) == 0)
+check(`sanitize browse 保留 CPU`, has_line(lnb, `CPU`))
+check(`sanitize browse 保留 42%`, has_line(lnb, `42%`))
+vt.vt_set(`view`, `log`)
+vt.vt_set(`logtop`, 0)
+var list lne = vt.render()
+check(`sanitize log 无 ESC 泄漏`, has_esc(lne) == 0)
+check(`sanitize log 保留 CPU`, has_line(lne, `CPU`))
 vt.vt_set(`view`, `browse`)
 
 // ==================== 7. on_key browse↔log ====================

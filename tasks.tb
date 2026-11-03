@@ -12,6 +12,7 @@ var int MX_TASKS = mutex_create()
 
 const int LOG_CAP = 200            // 环形日志行数上限
 const int LOG_LINE_CAP = 400       // 单行截断字符数
+const int LOG_STRIP_CAP = 4000     // ANSI 净化前的码点粗截上界（防超长无换行输出被反复扫描）
 const int SPEED_WINDOW_MS = 200    // 速度快照最小窗口
 
 var dict __TASKS_NF_SRC = dict_new()
@@ -208,12 +209,90 @@ function tasks_prune_done(keep) :
 
 // ==================== §9.2 环形日志 ====================
 
-// tasks_trunc_line：单行截断 LOG_LINE_CAP 字符（去掉尾随 CR/LF）
+// tasks_esc_len：win 以 ESC(\x1b) 开头，返回这条转义序列占用的码点数（识别 CSI/OSC/ESC 单字符三类；
+//   窗口内未终结则整窗消费）。win 很短（≤ 64 码点），逐字符解析开销可忽略。
+function tasks_esc_len(win) :
+{
+    var int wn = str_len(win)
+    if (wn < 2) {
+        return wn                        // 仅一个 ESC（或空）
+    }
+    var int c2 = ord(str_char_at(win, 1))
+    if (c2 == 91) {                      // CSI：ESC [ 参数/中间字节… 终止字节 0x40-0x7E
+        var int j = 2
+        while (j < wn) {
+            var int cc = ord(str_char_at(win, j))
+            j = j + 1
+            if (cc >= 64 && cc <= 126) {
+                return j
+            }
+        }
+        return wn
+    }
+    if (c2 == 93) {                      // OSC：ESC ] … BEL(7) 或 ST(ESC \)
+        var int k = 2
+        while (k < wn) {
+            var int oc = ord(str_char_at(win, k))
+            if (oc == 7) {
+                return k + 1
+            }
+            if (oc == 27) {
+                if (k + 1 < wn && ord(str_char_at(win, k + 1)) == 92) {
+                    return k + 2
+                }
+                return k + 1
+            }
+            k = k + 1
+        }
+        return wn
+    }
+    return 2                             // ESC + 单字符（如 ESC c / ESC 7）
+}
+
+// tasks_strip_ansi：剥离一行内的 ANSI/VT 转义序列（CSI `\x1b[…X`、OSC `\x1b]…BEL/ST`、ESC 单字符），并去 CR/LF。
+//   远端 PTY（view_shell）与 agent 命令输出（agent_client）把光标定位 `\x1b[H`、清屏 `\x1b[2J`、
+//   备用屏 `\x1b[?1049h`、SGR 颜色等原样写进环形日志；view_tasks 再把日志行渲染进内容行时终端会执行这些
+//   序列（光标乱跳/清屏），冲掉标题栏与 tab 菜单（view_tasks 铁律：内容行必须纯文本、无转义）。故入库前统一净化。
+//   tasks 零依赖 → 仅用内置 strings；用 str_find 跳到各 ESC、str_sub 整段搬运纯文本（均 C 级），
+//   只对 ≤64 码点的窗口逐字符解析序列长度，避免对整行做 O(n^2) 的逐字符扫描（见 builtins/strings.md 性能提示）。
+function tasks_strip_ansi(t) :
+{
+    if (str_find(t, `\x1b`) < 0) {       // 快路径：无 ESC → 仅去 CR/LF（与历史行为一致）
+        var string r0 = str_replace_all(t, `\x0d`, ``)
+        return str_replace_all(r0, `\x0a`, ``)
+    }
+    var int n = str_len(t)
+    var string out = ``
+    var int pos = 0                      // 尚未搬运的纯文本起点
+    var int p = str_find(t, `\x1b`)
+    while (p >= 0) {
+        if (p > pos) {
+            out = out + str_sub(t, pos, p - pos)
+        }
+        var int wlen = 64
+        if (p + wlen > n) {
+            wlen = n - p
+        }
+        var int skip = tasks_esc_len(str_sub(t, p, wlen))
+        pos = p + skip
+        p = str_find(t, `\x1b`, pos)
+    }
+    if (pos < n) {
+        out = out + str_sub(t, pos, n - pos)
+    }
+    var string r1 = str_replace_all(out, `\x0d`, ``)
+    return str_replace_all(r1, `\x0a`, ``)
+}
+
+// tasks_trunc_line：单行净化 + 截断 —— 先剥离 ANSI 转义序列与控制字符（含 CR/LF），再截断 LOG_LINE_CAP 码点。
+//   净化前按 LOG_STRIP_CAP 粗截：超长无换行输出（如 cat 大文件）只保留开头一段即可，最终 400 码点结果不受影响。
 function tasks_trunc_line(s) :
 {
     var string t = to_string(s)
-    t = str_replace_all(t, `\x0d`, ``)
-    t = str_replace_all(t, `\x0a`, ``)
+    if (str_len(t) > LOG_STRIP_CAP) {
+        t = str_sub(t, 0, LOG_STRIP_CAP)
+    }
+    t = tasks_strip_ansi(t)
     if (str_len(t) > LOG_LINE_CAP) {
         return str_sub(t, 0, LOG_LINE_CAP)
     }
