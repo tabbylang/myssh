@@ -18,7 +18,7 @@
 10. `ssh_channel.tb` — channel 与窗口背压
 11. `ssh_conn.tb` — 连接生命周期与多路复用
 12. `sftp.tb` — SFTPv3
-13. `scp.tb`（可选低优先）
+13. `scp.tb`（可选低优先）/ §13.1 `shfs.tb`（shell 兜底后端）
 14. `fwd.tb` — 端口转发
 15. 性能预算表
 16. 测试要点
@@ -1097,6 +1097,24 @@ exec 式协议（OpenSSH 历史行为，SFTP 之外的兜底）：
 ```
 
 v1 里程碑原不排期；**按用户要求已纳入 M4 并实现**（`scp.tb`，依赖 ssh_channel/ssh_transport/tasks）。同步阻塞单传输（兜底路径，不做流水线；自有 SCP_RX 缓冲 + 单读者 transport_recv_msg）；发送按窗口预检分块避免半包。纯函数 `scp_build_c_header`/`scp_parse_c_header`（容错尾部 `\r`/`\n`、name 保留内部空格）+ `scp_parse_octal` + `scp_basename`；上传 mode 固定 `0644`（无本地权限 stat）；下载首块 `file_write_stream` 截断、后续 `file_append_stream`、失败 `file_delete`。离线单测 `test_scp` 40 项全绿（纯函数往返 + mock 确认时序 + 下载错误字节 `\1`）。**v1 单文件、不支持通配/递归**；真机 exec 传输属兜底可选跑。
+
+### 13.1 `shfs.tb` — shell 兜底文件后端（无 SFTP / 无 scp 二进制）
+
+**动机**：安卓 dropbear 既不带 `sftp-server` 子系统，其 `toybox`/`busybox` 通常也**没有 `scp` 二进制**，故 §12 的 SFTP 与 §13 的 scp 两条路径都失效。`shfs.tb` 只依赖远端 **POSIX-ish shell**（安卓 `/system/bin/sh`=mksh）的 `ls`/`cat`/`mkdir`/`rm`/`rmdir`/`mv` 与重定向、`cd&&pwd`——这些 dropbear shell 已验证可用。所有远端路径经 `shfs_quote`（POSIX 单引号包裹 + 内部 `'`→`'\''`）转义后拼进命令，**不经 pty**（exec 通道原始 stdout，字节透传，二进制安全）。
+
+```
+浏览：exec `ls -l -a '<dir>'`     → shfs_parse_ls 容错解析长格式
+规范路径：exec `cd '<dir>' 2>/dev/null && pwd`（失败回退原 dir）
+下载：exec `cat '<remote>'`        → 收原始 stdout，首块 file_write_stream 截断、后续 file_append_stream
+上传：exec `cat > '<remote>'`      → 按窗口背压流式发 → 文件发完 chan_send_eof → 收 exit-status
+建/删/移：exec `mkdir`/`rm`/`rmdir`/`mv '<a>' '<b>'`
+```
+
+**架构对齐**（严格套用单读者铁律）：同步 op（ls/mkdir/rm/mv/realpath）走 `chan_open_session + chan_request_exec + chan_send_eof + chan_collect` 短暂阻塞收集，与 sftp 同步 op 时序一致（协作式单线程互斥读取）；异步传输**不自己读 socket**，只由 `main.tb` 的 `tick_timers` 每帧调 `shfs_poll()` 排空自己 channel 的 `rxq`（与 `sftp_poll()` 同构，不冻结 TUI）。上传发送镜像 `scp_send_data` 的窗口预检分块（`n=min(total-off, SHFS_CHUNK)`，`win<n` 时截到 `win`）避免半包。
+
+**ls -l 长格式解析**（`shfs_parse_ls_line`）：锚点 `field[0]`=权限串（首字符 `d`/`l`/`-` 判类型）、`field[4]`=size；日期兼容两种：GNU/OpenSSH 三 token（`Mon DD HH:MM`，name 从 `field[8]`）与 toybox 两 token（`YYYY-MM-DD HH:MM`，判据 `field[5]` 含 `-`，name 从 `field[7]`）；name 取剩余 token 拼接（保留空格）并剥去符号链接尾部 ` -> target`。**不复用 `sftp_parse_longname`**——其硬编码 3-token 日期，遇 toybox 2-token 会 `ok=0` 丢 size。
+
+**传输收尾**：下载 `exit==0`→done（空文件也创建本地文件），否则 error + `file_delete` 半成品；上传 `exit==0`→done，否则 error（best-effort `rm -f` 远端半成品）。`shfs_cancel` 关 channel + 删下载半成品 + task 置 cancelled。**cat 单流不支持暂停/校验**（`shfs_set_paused` 恒返回 -1，files tab 给提示）；进度经同一 `tasks` 呈现。离线单测 `test_shfs` 全绿（quote / parse_ls_line GNU+toybox+symlink+空格名+噪声 / parse_ls total 跳过+点文件 / 命令构造 mock 捕获 / 下载多块+错误删半成品+空文件 / 上传分块+EOF / cancel）。**v1 单文件、不递归目录、上传 mode 由远端 umask 决定**。
 
 ## 14. `fwd.tb` — 端口转发
 

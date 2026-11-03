@@ -818,11 +818,13 @@ function run(argv) :
         return 1
     }
 
-    // 无私钥 → 交互提示口令（不回显）
+    // 无私钥且无已保存口令 → 交互提示口令（不回显）
     if (file_exists(to_string(dict_get(CFG, `identity`))) == 0) {
-        var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
-        var string pw = prompt_password(lbl)
-        dict_set(CFG, `password`, pw)
+        if (dict_has(CFG, `password`) == false) {
+            var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
+            var string pw = prompt_password(lbl)
+            dict_set(CFG, `password`, pw)
+        }
     }
 
     // 3. ansi 初始化 + 4. tui.init
