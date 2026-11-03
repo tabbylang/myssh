@@ -14,8 +14,11 @@ use ssh_conn as conn
 const int PENDING_CAP = 4194304      // pending 缓冲上限 4MB
 const int REPLAY_CAP = 131072        // 回放上限 128KB（避免切 tab 时写入过多）
 const int LOG_LINES_PER_CHUNK = 200  // 单 chunk 最多写日志行数
+const int MOUSE_ROW_OFFSET = 3       // 内容区顶部偏移：本地 1-based 行 4 = 远端行 1（状态/tab/分隔共 3 行）
+const int MOUSE_CARRY = 16           // DECSET 序列跨 chunk 拆分时保留的进位尾字节数
+const int ALT_CARRY = 16             // alt-screen 切换序列（如 \x1b[?1049h，8 字节）跨 chunk 拆分时保留的进位尾字节数
 
-var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned
+var dict ST = dict_new()             // direct/task_id/pending(list)/pending_bytes/warned/mouse_flags/mouse_applied/mouse_carry/fullscreen/alt_carry
 
 function vs_get(key, dflt) :
 {
@@ -32,6 +35,11 @@ function view_shell_init() :
     dict_set(ST, `pending`, list_new())
     dict_set(ST, `pending_bytes`, 0)
     dict_set(ST, `warned`, 0)
+    dict_set(ST, `mouse_flags`, vs_new_mouse_flags())
+    dict_set(ST, `mouse_applied`, -1)
+    dict_set(ST, `mouse_carry`, ``)
+    dict_set(ST, `fullscreen`, 0)
+    dict_set(ST, `alt_carry`, ``)
     if (vs_get(`task_id`, 0) == 0) {
         dict_set(ST, `task_id`, tasks.tasks_register(`remote`, `shell`))
     }
@@ -103,6 +111,178 @@ function view_shell_log_chunk(data) :
     return wrote
 }
 
+// ==================== 鼠标上报（term_mouse）开关与点击转发 ====================
+//
+// 远端 TUI（htop/vim…）开鼠标时往输出写 `\x1b[?1000h`（或 1002/1003），关时写 `...l`。
+// 本地据 flags 调 term_mouse 开对应模式；Windows 由 VM 把 MOUSE_EVENT 翻成 SGR 序列从
+// term_read_key 读出，透传模式再平移掉顶部 3 行栏后原样上发远端（正是终端模拟器做的事）。
+
+// vs_new_mouse_flags：新建 DECSET 标志位（1000/1002/1003 全关）
+function vs_new_mouse_flags() :
+{
+    var dict f = dict_new()
+    dict_set(f, `m1000`, 0)
+    dict_set(f, `m1002`, 0)
+    dict_set(f, `m1003`, 0)
+    return f
+}
+
+// vs_apply_mouse：按「shell 是否聚焦(direct) × 远端是否请求鼠标(flags)」算有效模式，变化才调 term_mouse。
+//   离开 shell（direct=0）或远端关闭 → term_mouse(0)，避免框架 tab 收到点击灌入乱码。
+function vs_apply_mouse() :
+{
+    var int mode = 0
+    if (vs_get(`direct`, 0) == 1) {
+        mode = tui.tui_mouse_mode(vs_get(`mouse_flags`, vs_new_mouse_flags()))
+    }
+    if (mode != vs_get(`mouse_applied`, -1)) {
+        term_mouse(mode)
+        dict_set(ST, `mouse_applied`, mode)
+    }
+    return mode
+}
+
+// vs_scan_mouse：在远端输出 chunk 里探测鼠标 DECSET/DECRST，更新 flags + 进位（处理跨 chunk 拆分），再 apply
+function vs_scan_mouse(data) :
+{
+    var string cs = stream_to_str(data)
+    var dict flags = vs_get(`mouse_flags`, vs_new_mouse_flags())
+    var int cl = str_len(cs)
+    var string carry = to_string(vs_get(`mouse_carry`, ``))
+    var string head = cs
+    if (cl > MOUSE_CARRY) {
+        head = str_sub(cs, 0, MOUSE_CARRY)
+    }
+    // 先扫本 chunk 内完整序列，再扫「上尾 + 本头」以捕获被拆分的序列
+    tui.tui_mouse_scan(cs, flags)
+    tui.tui_mouse_scan(carry + head, flags)
+    dict_set(ST, `mouse_flags`, flags)
+    if (cl > MOUSE_CARRY) {
+        dict_set(ST, `mouse_carry`, str_sub(cs, cl - MOUSE_CARRY, MOUSE_CARRY))
+    } else {
+        dict_set(ST, `mouse_carry`, cs)
+    }
+    vs_apply_mouse()
+    return 1
+}
+
+// view_shell_mouse_key：透传模式下 main 交来的一条 raw。若是鼠标 SGR 报告，平移坐标后转发远端，
+//   返回 1（已消费，无论转发还是因点在栏上/越界而丢弃）；非鼠标报告返回 0，交回 main 走常规 route_key。
+function view_shell_mouse_key(raw) :
+{
+    if (str_sub(raw, 0, 3) != `\x1b[<`) {
+        return 0
+    }
+    // 全屏应用持有整屏时坐标不平移（应用行 1 = 本地行 1）；否则平移掉顶部 3 行栏
+    var int off = MOUSE_ROW_OFFSET
+    var int maxrow = tui.tui_rows() - 4
+    if (vs_get(`fullscreen`, 0) == 1) {
+        off = 0
+        maxrow = tui.tui_rows()
+    }
+    var any out = tui.tui_mouse_translate(raw, off, maxrow)
+    if (type_of(out) == `notfound`) {
+        return 1
+    }
+    conn.conn_send_data(to_string(out))
+    return 1
+}
+
+// ==================== 全屏应用（alternate screen）检测与整屏交还 ====================
+//
+// 纯透传保留顶部 3 行栏 + 底部 1 行提示，靠 pty 尺寸（rows-4）+ DECSTBM 滚动区两级防护。
+// 但 vim/htop 等进备用屏（`\x1b[?1049h`）后用**绝对光标定位**（`\x1b[1;1H` 等），DECSTBM
+// 不重映射绝对定位 → 应用画面从真实行 1 铺开、覆盖本地栏，叠加 render_frame 周期重绘 bars →
+// 「标题栏/菜单栏挡住输出」。纯透传无终端模拟器，唯一正解：探测 alt-screen 切换，进入全屏时把
+// 整个终端交还应用（撤栏 + pty 交还全高 + 解除滚动区 + 鼠标坐标不再平移），退出时恢复。
+
+// vs_find_max：三个候选序列在 text 中首次出现位置的最大者（均缺席返回 -1）
+function vs_find_max(text, a, b, c) :
+{
+    var int m = str_find(text, a)
+    var int x = str_find(text, b)
+    if (x > m) {
+        m = x
+    }
+    x = str_find(text, c)
+    if (x > m) {
+        m = x
+    }
+    return m
+}
+
+// vs_alt_state（纯）：扫描 text 里的 alt-screen 开/关序列，返回新的全屏态（1/0）；无序列则原样返回 cur。
+//   兼容 1049/1047/47 三种变体；同段内取「最后出现者」为准（比较首现下标，开/关不会同址）。
+function vs_alt_state(text, cur) :
+{
+    var int on = vs_find_max(text, `\x1b[?1049h`, `\x1b[?1047h`, `\x1b[?47h`)
+    var int off = vs_find_max(text, `\x1b[?1049l`, `\x1b[?1047l`, `\x1b[?47l`)
+    if (on < 0 && off < 0) {
+        return cur
+    }
+    if (on > off) {
+        return 1
+    }
+    return 0
+}
+
+// vs_set_fullscreen：切换全屏态并（仅在 shell 聚焦 direct=1 时）做几何交还/恢复。
+//   进全屏：解除滚动区 + 清屏（抹掉本地栏残影，处于备用屏故不伤主屏）+ pty 交还全高（SIGWINCH → 应用整屏重绘）；
+//   退全屏：pty 恢复 rows-4 + 重设滚动区(4,rows-1) + 光标归内容区首行。两路均 bars_invalidate 令 main 重绘/停绘栏。
+function vs_set_fullscreen(fs) :
+{
+    dict_set(ST, `fullscreen`, fs)
+    tui.tui_bars_invalidate()
+    if (vs_get(`direct`, 0) != 1) {
+        return fs                       // 未聚焦：仅记状态，on_focus 时按 fullscreen 决定几何
+    }
+    var int cols = tui.tui_cols()
+    var int rows = tui.tui_rows()
+    if (fs == 1) {
+        tui.io_write(ansi.scroll_region(1, rows))
+        tui.io_write(ansi.CLEAR_SCREEN)
+        conn.conn_window_change(cols, rows)
+    } else {
+        if (rows >= 6) {
+            tui.io_write(ansi.scroll_region(4, rows - 1))
+        }
+        conn.conn_window_change(cols, rows - 4)
+        tui.io_write(ansi.cursor_to(3, 0))
+    }
+    return fs
+}
+
+// vs_scan_alt：在远端输出 chunk 里探测 alt-screen 开/关（处理跨 chunk 拆分），态变才做几何交还。
+//   时序：先处理「上尾+本头」跨界（较早），再处理本 chunk 完整序列（较新、覆盖）；跨界序列不完整于本 chunk，故不会被误覆盖。
+function vs_scan_alt(data) :
+{
+    var string cs = stream_to_str(data)
+    var int cl = str_len(cs)
+    var string carry = to_string(vs_get(`alt_carry`, ``))
+    var string head = cs
+    if (cl > ALT_CARRY) {
+        head = str_sub(cs, 0, ALT_CARRY)
+    }
+    var int cur = vs_get(`fullscreen`, 0)
+    var int s = vs_alt_state(carry + head, cur)
+    s = vs_alt_state(cs, s)
+    if (cl > ALT_CARRY) {
+        dict_set(ST, `alt_carry`, str_sub(cs, cl - ALT_CARRY, ALT_CARRY))
+    } else {
+        dict_set(ST, `alt_carry`, cs)
+    }
+    if (s != cur) {
+        vs_set_fullscreen(s)
+    }
+    return s
+}
+
+// vs_is_fullscreen：当前是否处于远端全屏应用持有整屏的状态（main 据此抑制透传模式的栏绘制）
+function vs_is_fullscreen() :
+{
+    return vs_get(`fullscreen`, 0)
+}
+
 // ==================== 视图协议（§6.0）====================
 
 // render：透传视图不用帧缓冲，返回空列表（main 在透传模式不调用）
@@ -118,18 +298,29 @@ function on_key(keyname) :
 }
 
 // on_focus：清屏 + 设 DECSTBM 内容区（二级防护）+ 回放 pending + 恢复直写
-// 布局：行 0 状态栏、行 1 tab 栏、行 2 分隔线、行 3..rows-2 内容区、行 rows-1 提示栏
+// 布局（非全屏）：行 0 状态栏、行 1 tab 栏、行 2 分隔线、行 3..rows-2 内容区、行 rows-1 提示栏
 // scroll_region(4, rows-1)：1-based，保护顶部 3 行和底部 1 行
+// 全屏态（vim/htop 持有整屏）：解除滚动区 + pty 交还全高 + 光标归零，main 不绘栏
 function on_focus() :
 {
     var int rows = tui.tui_rows()
+    var int cols = tui.tui_cols()
     tui.io_write(ansi.CLEAR_SCREEN)
-    if (rows >= 6) {
-        tui.io_write(ansi.scroll_region(4, rows - 1))
+    if (vs_get(`fullscreen`, 0) == 1) {
+        tui.io_write(ansi.scroll_region(1, rows))
+        conn.conn_window_change(cols, rows)
+        tui.io_write(ansi.cursor_to(0, 0))
+    } else {
+        if (rows >= 6) {
+            tui.io_write(ansi.scroll_region(4, rows - 1))
+        }
+        conn.conn_window_change(cols, rows - 4)
+        tui.io_write(ansi.cursor_to(3, 0))
     }
-    tui.io_write(ansi.cursor_to(3, 0))
     view_shell_replay_pending()
     dict_set(ST, `direct`, 1)
+    vs_apply_mouse()
+    tui.tui_bars_invalidate()
     return 1
 }
 
@@ -138,6 +329,7 @@ function on_blur() :
 {
     dict_set(ST, `direct`, 0)
     tui.io_write(ansi.scroll_region(1, tui.tui_rows()))
+    vs_apply_mouse()
     return 1
 }
 
@@ -154,6 +346,8 @@ function on_event(ev) :
             // 始终缓冲，保证切回 shell 时可回放重建屏幕
             view_shell_buffer_pending(data)
             view_shell_log_chunk(data)
+            vs_scan_mouse(data)
+            vs_scan_alt(data)
         }
         return 1
     }

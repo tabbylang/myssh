@@ -23,7 +23,7 @@ use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.2-m7`
+const string MYSSH_VERSION = `0.7.3-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -278,8 +278,14 @@ function check_resize() :
     LAST_ROWS = rows
     tui.tui_resize(sz)
     tui.io_write(ansi.CLEAR_SCREEN)
-    if (conn.conn_is_connected() == 1) {
-        conn.conn_window_change(cols, rows - 4)
+    if (conn.conn_is_connected() == 1 && ACTIVE_TAB != 1) {
+        // tab1（shell）的 pty 尺寸由随后的 view_shell.on_focus 按全屏态设置（避免重复 window-change）；
+        // 此处仅处理后台 shell（其他 tab 前台时）：全屏应用持有整屏则交还全高，否则内容区高
+        var int crows = rows - 4
+        if (view_shell.vs_is_fullscreen() == 1) {
+            crows = rows
+        }
+        conn.conn_window_change(cols, crows)
     }
     view_on_focus(ACTIVE_TAB)
     if (ACTIVE_TAB != 1) {
@@ -297,7 +303,10 @@ function render_frame() :
     }
     if (ACTIVE_TAB == 1) {
         // shell 透传模式：直写三栏（不经帧缓冲），逃逸态时 tab 栏变为菜单
-        tui.tui_draw_bars(ACTIVE_TAB, status_text(), tab_hint(), ESC_STATE)
+        // 全屏应用（vim/htop）持有整屏时抑制栏绘制（避免遮挡输出），仅逃逸态临时叠加菜单供切 tab
+        if (view_shell.vs_is_fullscreen() == 0 || ESC_STATE == 1) {
+            tui.tui_draw_bars(ACTIVE_TAB, status_text(), tab_hint(), ESC_STATE)
+        }
         return 1
     }
     var list content = view_render(ACTIVE_TAB)
@@ -313,6 +322,14 @@ function handle_key(raw) :
     var string mode = `framework`
     if (ACTIVE_TAB == 1 && OFFLINE == 0) {
         mode = `passthrough`
+    }
+    if (mode == `passthrough`) {
+        // 鼠标 SGR 报告（term_mouse 开启后从 term_read_key 整段读出）：交 view_shell 平移坐标后
+        // 转发远端（htop/vim 等），绕过常规按键路由；非鼠标报告返回 0，继续走 route_key。
+        // 逃逸菜单挂起（ESC_STATE≠0）时不拦截，让点击走常规路由（取消菜单）而非误发远端。
+        if (ESC_STATE == 0 && view_shell.view_shell_mouse_key(raw) == 1) {
+            return 1
+        }
     }
     var dict r = tui.tui_route_key(raw, mode, ESC_STATE)
     ESC_STATE = dict_get(r, `state`)

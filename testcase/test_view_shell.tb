@@ -1,0 +1,79 @@
+// test_view_shell.tb — shell 透传视图（view_shell.tb）离线单测（docs/02 §6.1）。
+// 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_shell.tb
+//
+// 聚焦「全屏应用（alternate screen）检测与整屏交还」的纯逻辑：vim/htop 进备用屏后用绝对光标定位，
+//   DECSTBM 不重映射 → 会覆盖本地保留栏。修复靠探测 alt-screen 切换序列（1049/1047/47）后把整屏交还应用。
+// 覆盖（纯离线；direct 默认 0，故 vs_scan_alt/vs_set_fullscreen 只记状态、不触发 io_write/conn）：
+//   1) vs_find_max：三候选序列首现下标取最大 / 全缺席 -1
+//   2) vs_alt_state：1049h·1047h·47h → 1；对应 l → 0；无序列原样返回 cur；同段开/关取最后出现者
+//   3) vs_scan_alt：态变检测 + is_fullscreen 一致；跨 chunk 拆分序列经 carry 拼接捕获
+// 真实透传直写/pty 尺寸属 live 套件（需真实 sshd），此处仅验纯函数与状态机。
+
+use view_shell as vsh
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ==================== 1) vs_find_max ====================
+print(`== vs_find_max ==`)
+check(`全缺席 → -1`, vsh.vs_find_max(`hello world`, `\x1b[?1049h`, `\x1b[?1047h`, `\x1b[?47h`) == -1)
+check(`取最大下标`, vsh.vs_find_max(`aXbYcZ`, `X`, `Y`, `Z`) == 5)
+check(`缺席不干扰最大值`, vsh.vs_find_max(`aXbYc`, `X`, `Y`, `Zz`) == 3)
+check(`单命中 47h`, vsh.vs_find_max(`ab\x1b[?47hcd`, `\x1b[?1049h`, `\x1b[?1047h`, `\x1b[?47h`) == 2)
+
+// ==================== 2) vs_alt_state ====================
+print(`== vs_alt_state ==`)
+check(`1049h → 1`, vsh.vs_alt_state(`\x1b[?1049h`, 0) == 1)
+check(`1047h → 1`, vsh.vs_alt_state(`\x1b[?1047h`, 0) == 1)
+check(`47h → 1`, vsh.vs_alt_state(`\x1b[?47h`, 0) == 1)
+check(`1049l → 0`, vsh.vs_alt_state(`\x1b[?1049l`, 1) == 0)
+check(`1047l → 0`, vsh.vs_alt_state(`\x1b[?1047l`, 1) == 0)
+check(`47l → 0`, vsh.vs_alt_state(`\x1b[?47l`, 1) == 0)
+check(`无序列保持 cur=0`, vsh.vs_alt_state(`plain shell output`, 0) == 0)
+check(`无序列保持 cur=1`, vsh.vs_alt_state(`plain shell output`, 1) == 1)
+check(`先 off 后 on → 1`, vsh.vs_alt_state(`\x1b[?1049l\x1b[?1049h`, 0) == 1)
+check(`先 on 后 off → 0`, vsh.vs_alt_state(`\x1b[?1049h\x1b[?1049l`, 1) == 0)
+check(`真实 vim 进入序列`, vsh.vs_alt_state(`\x1b[?1049h\x1b[22;0;0t\x1b[1;1H\x1b[2J`, 0) == 1)
+check(`普通光标定位不误判`, vsh.vs_alt_state(`\x1b[1;1H\x1b[2J\x1b[H`, 0) == 0)
+check(`47h 不误配 1047h 尾`, vsh.vs_alt_state(`\x1b[?1047h`, 0) == 1)
+
+// ==================== 3) vs_scan_alt（direct=0，仅记状态 + carry 跨界）====================
+print(`== vs_scan_alt ==`)
+// 复位到非全屏
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))
+check(`复位后 is_fullscreen=0`, vsh.vs_is_fullscreen() == 0)
+check(`喂 1049h 返回 1`, vsh.vs_scan_alt(str_to_stream(`\x1b[?1049h`)) == 1)
+check(`进入后 is_fullscreen=1`, vsh.vs_is_fullscreen() == 1)
+check(`喂 1049l 返回 0`, vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`)) == 0)
+check(`退出后 is_fullscreen=0`, vsh.vs_is_fullscreen() == 0)
+// 跨 chunk 拆分：前半结尾为半截序列，后半补全 → carry 拼接捕获
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))
+check(`拆分前复位=0`, vsh.vs_is_fullscreen() == 0)
+vsh.vs_scan_alt(str_to_stream(`ab\x1b[?10`))
+check(`半截序列不触发`, vsh.vs_is_fullscreen() == 0)
+vsh.vs_scan_alt(str_to_stream(`49h\x1b[1;1Hvim body`))
+check(`跨界拼接触发全屏=1`, vsh.vs_is_fullscreen() == 1)
+// 长 chunk（> ALT_CARRY）内的完整序列仍可检出
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))
+check(`长 chunk 前复位=0`, vsh.vs_is_fullscreen() == 0)
+vsh.vs_scan_alt(str_to_stream(`0123456789ABCDEFGHIJ\x1b[?1049h`))
+check(`长 chunk 尾部序列检出=1`, vsh.vs_is_fullscreen() == 1)
+// 末态复位
+vsh.vs_scan_alt(str_to_stream(`\x1b[?1049l`))
+check(`末尾复位=0`, vsh.vs_is_fullscreen() == 0)
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

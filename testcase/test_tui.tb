@@ -225,6 +225,48 @@ check(`菜单无数字项`, str_contains(escbar, `1:Shell`) == 0)
 check(`菜单无 esc:取消`, str_contains(escbar, `取消`) == 0)
 check(`菜单首字母反色高亮`, str_contains(escbar, `\x1b[7m`) == 1)
 
+// ==================== 8. 鼠标 SGR 平移 + 上报模式扫描（§7.3）====================
+print(`== mouse ==`)
+// 平移：按下/松开/滚轮/移动，行号减 offset，列与 Cb 原样保留
+check(`translate press`, to_string(tui.tui_mouse_translate(`\x1b[<0;12;5M`, 3, 40)) == `\x1b[<0;12;2M`)
+check(`translate release m`, to_string(tui.tui_mouse_translate(`\x1b[<0;12;5m`, 3, 40)) == `\x1b[<0;12;2m`)
+check(`translate wheel cb64`, to_string(tui.tui_mouse_translate(`\x1b[<64;3;8M`, 3, 40)) == `\x1b[<64;3;5M`)
+check(`translate motion cb32`, to_string(tui.tui_mouse_translate(`\x1b[<32;1;4M`, 3, 40)) == `\x1b[<32;1;1M`)
+check(`translate shift cb4`, to_string(tui.tui_mouse_translate(`\x1b[<4;10;10M`, 3, 40)) == `\x1b[<4;10;7M`)
+// 边界：内容区顶行 local 4 → remote 1；底行 local max_row+3 → remote max_row
+check(`translate top row`, to_string(tui.tui_mouse_translate(`\x1b[<0;5;4M`, 3, 40)) == `\x1b[<0;5;1M`)
+check(`translate bottom row`, to_string(tui.tui_mouse_translate(`\x1b[<0;1;43M`, 3, 40)) == `\x1b[<0;1;40M`)
+// 丢弃：栏上点击（remote_row < 1）、越界（> max_row）、非鼠标序列
+check(`drop chrome row2`, is_nf(tui.tui_mouse_translate(`\x1b[<0;3;2M`, 3, 40)))
+check(`drop chrome row3`, is_nf(tui.tui_mouse_translate(`\x1b[<0;3;3M`, 3, 40)))
+check(`drop over maxrow`, is_nf(tui.tui_mouse_translate(`\x1b[<0;1;44M`, 3, 40)))
+check(`drop arrow key`, is_nf(tui.tui_mouse_translate(`\x1b[A`, 3, 40)))
+check(`drop plain char`, is_nf(tui.tui_mouse_translate(`a`, 3, 40)))
+
+// 模式扫描：flags 累积，1003>1002>1000；l 关闭；1006 不改模式
+var dict mf = dict_new()
+dict_set(mf, `m1000`, 0)
+dict_set(mf, `m1002`, 0)
+dict_set(mf, `m1003`, 0)
+check(`mode empty 0`, tui.tui_mouse_mode(mf) == 0)
+tui.tui_mouse_scan(`abc\x1b[?1006hdef`, mf)
+check(`1006h alone mode0`, tui.tui_mouse_mode(mf) == 0)
+tui.tui_mouse_scan(`\x1b[?1000h`, mf)
+check(`1000h mode1`, tui.tui_mouse_mode(mf) == 1)
+tui.tui_mouse_scan(`\x1b[?1002h`, mf)
+check(`1002h mode2`, tui.tui_mouse_mode(mf) == 2)
+tui.tui_mouse_scan(`\x1b[?1003h`, mf)
+check(`1003h mode3`, tui.tui_mouse_mode(mf) == 3)
+tui.tui_mouse_scan(`\x1b[?1000l\x1b[?1002l\x1b[?1003l`, mf)
+check(`all l mode0`, tui.tui_mouse_mode(mf) == 0)
+// htop 式一次性开启（1000h+1002h+1006h）→ 拖动模式 2
+var dict mf2 = dict_new()
+dict_set(mf2, `m1000`, 0)
+dict_set(mf2, `m1002`, 0)
+dict_set(mf2, `m1003`, 0)
+tui.tui_mouse_scan(`\x1b[?1000h\x1b[?1002h\x1b[?1006h`, mf2)
+check(`htop burst mode2`, tui.tui_mouse_mode(mf2) == 2)
+
 // ==================== 汇总 ====================
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail > 0) {

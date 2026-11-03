@@ -717,6 +717,87 @@ function tui_route_result(actions, state) :
     return r
 }
 
+// ==================== §7.3 鼠标 SGR 报告：坐标平移 + 上报模式扫描（纯函数）====================
+//
+// 内置 term_mouse(mode) 开启后，点击/滚轮/拖动以 xterm SGR 1006 序列从 term_read_key 整体读出：
+//   `\x1b[<Cb;列;行M`（按下/移动/滚轮）或 `\x1b[<Cb;列;行m`（松开），列行均 1-based、相对整个视口。
+// shell tab 只在内容区（本地 1-based 行 4..rows-1）透传远端，故转发前须把行号平移掉顶部 3 行
+// 状态/tab/分隔栏（remote_row = local_row - row_offset），落在栏上或越界的点击直接丢弃（notfound）。
+
+// tui_mouse_translate（纯）：把一条鼠标 SGR 报告的行号平移 row_offset；非鼠标序列或越界 → notfound
+//   raw：term_read_key 返回的整段序列；row_offset：内容区顶部偏移（shell = 3）；
+//   max_row：远端 PTY 行数（内容区高度），仅 remote_row ∈ [1, max_row] 才平移返回，否则丢弃。
+function tui_mouse_translate(raw, row_offset, max_row) :
+{
+    // 前缀必须是 `\x1b[<`（ESC [ <，SGR 1006 专有）；短于 3 字符时 str_sub 自动 clamp，比对必失配
+    if (str_sub(raw, 0, 3) != `\x1b[<`) {
+        return tui_nf()
+    }
+    var int n = str_len(raw)
+    var string seq = str_sub(raw, 3, n - 3)     // 去掉 `\x1b[<`，如 `0;12;5M`
+    var int sl = str_len(seq)
+    if (sl < 4) {                                // 至少 `0;0;0M` 四字符
+        return tui_nf()
+    }
+    var string fin = str_sub(seq, sl - 1, 1)     // 结尾 `M`（按下/移动/滚轮）或 `m`（松开）
+    if (fin != `M` && fin != `m`) {
+        return tui_nf()
+    }
+    var list parts = str_split(str_sub(seq, 0, sl - 1), `;`)
+    if (list_size(parts) < 3) {
+        return tui_nf()
+    }
+    var int cb = to_int(list_get(parts, 0))
+    var int col = to_int(list_get(parts, 1))
+    var int rrow = to_int(list_get(parts, 2)) - row_offset
+    if (rrow < 1 || rrow > max_row) {
+        return tui_nf()                          // 点在状态/tab/分隔/提示栏上，或超出内容区
+    }
+    return `\x1b[<` + to_string(cb) + `;` + to_string(col) + `;` + to_string(rrow) + fin
+}
+
+// tui_mouse_scan（纯）：在远端输出文本里探测 DECSET/DECRST 1000/1002/1003，就地更新 flags dict 并返回
+//   flags 键：m1000 / m1002 / m1003（0/1）。远端程序开鼠标时写 `\x1b[?1000h`（或 1002/1003），
+//   关时写对应 `...l`——本地据此决定 term_mouse 的模式（这正是终端模拟器所做的事）。
+//   注：设置幂等，跨 chunk 的进位重扫无副作用。
+function tui_mouse_scan(text, flags) :
+{
+    if (str_find(text, `\x1b[?1000h`) >= 0) {
+        dict_set(flags, `m1000`, 1)
+    }
+    if (str_find(text, `\x1b[?1002h`) >= 0) {
+        dict_set(flags, `m1002`, 1)
+    }
+    if (str_find(text, `\x1b[?1003h`) >= 0) {
+        dict_set(flags, `m1003`, 1)
+    }
+    if (str_find(text, `\x1b[?1000l`) >= 0) {
+        dict_set(flags, `m1000`, 0)
+    }
+    if (str_find(text, `\x1b[?1002l`) >= 0) {
+        dict_set(flags, `m1002`, 0)
+    }
+    if (str_find(text, `\x1b[?1003l`) >= 0) {
+        dict_set(flags, `m1003`, 0)
+    }
+    return flags
+}
+
+// tui_mouse_mode（纯）：由 flags 算 term_mouse 模式——1003→3（全部移动）>1002→2（拖动）>1000→1（点击+滚轮）>0（关）
+function tui_mouse_mode(flags) :
+{
+    if (dict_has(flags, `m1003`) && to_int(dict_get(flags, `m1003`)) == 1) {
+        return 3
+    }
+    if (dict_has(flags, `m1002`) && to_int(dict_get(flags, `m1002`)) == 1) {
+        return 2
+    }
+    if (dict_has(flags, `m1000`) && to_int(dict_get(flags, `m1000`)) == 1) {
+        return 1
+    }
+    return 0
+}
+
 // tui_route_key（纯）：(raw, mode, esc_state) → dict {actions:list, state:int}
 //   mode = `passthrough` | `framework`；esc_state = 0 常态 | 1 前导待续。
 //   actions op：`send`{data} 上发远端 / `key`{keyname} 交焦点视图 / `tab`{index} 切 tab / `exit` 退出。
