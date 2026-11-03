@@ -3,14 +3,17 @@
 // 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
 //   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_focus/on_blur/on_event。
 // 依赖：tui（尺寸/强制全刷）、tasks（传输快照/速度格式）、sftp（浏览同步 op + 传输流水线）、
-//   ssh_conn（连接判定）。懒连接：on_focus 首次且 conn_is_connected==1 时 sftp_connect。
-// 状态：ST dict（cwd/entries/cursor/top/selected/view/inputbuf/inputpos/pending_action/msg/loaded）。
+//   shfs（SFTP 不可用时的 shell 兜底后端：exec ls/cat）、ssh_conn（连接判定）。
+//   懒连接：on_focus 首次且 conn_is_connected==1 时决定后端（试 SFTP，失败回退 shell）。
+// 状态：ST dict（cwd/entries/cursor/top/selected/view/inputbuf/inputpos/pending_action/msg/loaded/backend）。
 // 偏离记录：①行输入渲染在内容区底部（非 docs §6.2 说的提示栏——提示栏由 main.tab_hint 拥有）；
-//   ②upload v1 单文件、不支持通配/递归；③download 跳过目录（v1 不递归）。
+//   ②upload v1 单文件、不支持通配/递归；③download 跳过目录（v1 不递归）；
+//   ④后端可选 sftp/shell：dropbear 等无 SFTP 子系统时自动回退 shell(ls/cat)，此后端不支持暂停/校验。
 
 use tui
 use tasks
 use sftp as s
+use shfs as hf
 use ssh_conn as conn
 
 const int VF_TIMEOUT = 15000
@@ -57,6 +60,7 @@ function vf_ensure() :
     vf_set(`rename_from`, ``)
     vf_set(`msg`, ``)
     vf_set(`loaded`, 0)
+    vf_set(`backend`, ``)
     return 0
 }
 
@@ -482,6 +486,38 @@ function vf_targets() :
     return out
 }
 
+// ==================== 后端选择（SFTP 优先，失败回退 shell(ls/cat)）====================
+
+// vf_backend：当前后端 ``（未定）/ `sftp` / `shell`
+function vf_backend() :
+{
+    return to_string(vf_get(`backend`, ``))
+}
+
+// vf_ensure_backend：首次决定后端——试 SFTP 子系统，失败则回退 shell（dropbear 等无 sftp-server）。
+//   决定后缓存，不重复尝试。未连接 → ``。
+function vf_ensure_backend() :
+{
+    var string b = vf_backend()
+    if (b != ``) {
+        return b
+    }
+    if (conn.conn_is_connected() != 1) {
+        return ``
+    }
+    if (s.sftp_is_connected() == 1) {
+        vf_set(`backend`, `sftp`)
+        return `sftp`
+    }
+    if (s.sftp_connect(VF_TIMEOUT) >= 0) {
+        vf_set(`backend`, `sftp`)
+        return `sftp`
+    }
+    vf_set(`backend`, `shell`)
+    vf_set(`msg`, `SFTP 不可用，已回退 shell(ls/cat)：` + s.sftp_last_error())
+    return `shell`
+}
+
 // ==================== 目录加载 ====================
 
 function vf_load_dir(path) :
@@ -490,12 +526,18 @@ function vf_load_dir(path) :
         vf_set(`msg`, `未连接，无法浏览`)
         return 0
     }
-    if (s.sftp_is_connected() != 1) {
-        if (s.sftp_connect(VF_TIMEOUT) < 0) {
-            vf_set(`msg`, `SFTP 连接失败：` + s.sftp_last_error())
-            return 0
-        }
+    var string backend = vf_ensure_backend()
+    if (backend == `shell`) {
+        return vf_load_dir_shell(path)
     }
+    if (backend != `sftp`) {
+        return 0
+    }
+    return vf_load_dir_sftp(path)
+}
+
+function vf_load_dir_sftp(path) :
+{
     var any rp = s.sftp_realpath(path, VF_TIMEOUT)
     var string rpath = to_string(path)
     if (type_of(rp) != `notfound`) {
@@ -532,6 +574,34 @@ function vf_load_dir(path) :
     return 1
 }
 
+// shell 后端：exec `ls -l -a` 解析（shfs_ls 已产出视图条目形状 {name,size,is_dir,perms,date}）
+function vf_load_dir_shell(path) :
+{
+    var string rpath = to_string(hf.shfs_realpath(path, VF_TIMEOUT))
+    var any ents = hf.shfs_ls(rpath, VF_TIMEOUT)
+    if (type_of(ents) == `notfound`) {
+        vf_set(`msg`, `列目录失败：` + hf.shfs_last_error())
+        return 0
+    }
+    var list built = list_new()
+    var int i = 0
+    while (i < list_size(ents)) {
+        var dict e = list_get(ents, i)
+        if (to_string(dict_get(e, `name`)) != `.`) {
+            list_push(built, e)
+        }
+        i = i + 1
+    }
+    vf_set(`entries`, vf_sort_entries(built))
+    vf_set(`cwd`, rpath)
+    vf_set(`cursor`, 0)
+    vf_set(`top`, 0)
+    vf_set(`selected`, dict_new())
+    vf_set(`msg`, `shell 后端（无 SFTP）`)
+    vf_set(`loaded`, 1)
+    return 1
+}
+
 function vf_reload() :
 {
     var string cwd = to_string(vf_get(`cwd`, ``))
@@ -563,6 +633,7 @@ function vf_do_download(localdir) :
         return 0
     }
     var string cwd = to_string(vf_get(`cwd`, ``))
+    var string backend = vf_backend()
     var int started = 0
     var int skipped = 0
     var int i = 0
@@ -574,10 +645,19 @@ function vf_do_download(localdir) :
         } else {
             var string remote = vf_remote_join(cwd, nm)
             var string local = vf_local_join(localdir, nm)
-            var any tid = s.sftp_start_download(remote, local)
-            if (type_of(tid) == `notfound`) {
-                vf_set(`msg`, `启动下载失败：` + s.sftp_last_error())
-                return 0
+            var any tid = 0
+            if (backend == `shell`) {
+                tid = hf.shfs_start_download(remote, local, dict_get(e, `size`), VF_TIMEOUT)
+                if (type_of(tid) == `notfound`) {
+                    vf_set(`msg`, `启动下载失败：` + hf.shfs_last_error())
+                    return 0
+                }
+            } else {
+                tid = s.sftp_start_download(remote, local)
+                if (type_of(tid) == `notfound`) {
+                    vf_set(`msg`, `启动下载失败：` + s.sftp_last_error())
+                    return 0
+                }
             }
             started = started + 1
         }
@@ -600,10 +680,19 @@ function vf_do_upload(localpath) :
     }
     var string cwd = to_string(vf_get(`cwd`, ``))
     var string remote = vf_remote_join(cwd, vf_basename(localpath))
-    var any tid = s.sftp_start_upload(localpath, remote)
-    if (type_of(tid) == `notfound`) {
-        vf_set(`msg`, `启动上传失败：` + s.sftp_last_error())
-        return 0
+    var any tid = 0
+    if (vf_backend() == `shell`) {
+        tid = hf.shfs_start_upload(localpath, remote, VF_TIMEOUT)
+        if (type_of(tid) == `notfound`) {
+            vf_set(`msg`, `启动上传失败：` + hf.shfs_last_error())
+            return 0
+        }
+    } else {
+        tid = s.sftp_start_upload(localpath, remote)
+        if (type_of(tid) == `notfound`) {
+            vf_set(`msg`, `启动上传失败：` + s.sftp_last_error())
+            return 0
+        }
     }
     vf_set(`msg`, `已启动上传 ` + vf_basename(localpath))
     return 0
@@ -617,9 +706,18 @@ function vf_do_rename(newname) :
         return 0
     }
     var string cwd = to_string(vf_get(`cwd`, ``))
-    var any r = s.sftp_rename(vf_remote_join(cwd, from), vf_remote_join(cwd, newname), VF_TIMEOUT)
+    var any r = 0
+    if (vf_backend() == `shell`) {
+        r = hf.shfs_mv(vf_remote_join(cwd, from), vf_remote_join(cwd, newname), VF_TIMEOUT)
+    } else {
+        r = s.sftp_rename(vf_remote_join(cwd, from), vf_remote_join(cwd, newname), VF_TIMEOUT)
+    }
     if (type_of(r) == `notfound`) {
-        vf_set(`msg`, `重命名失败：` + s.sftp_last_error())
+        if (vf_backend() == `shell`) {
+            vf_set(`msg`, `重命名失败：` + hf.shfs_last_error())
+        } else {
+            vf_set(`msg`, `重命名失败：` + s.sftp_last_error())
+        }
         return 0
     }
     vf_set(`msg`, `已重命名 ` + from + ` → ` + newname)
@@ -630,9 +728,18 @@ function vf_do_rename(newname) :
 function vf_do_mkdir(name) :
 {
     var string cwd = to_string(vf_get(`cwd`, ``))
-    var any r = s.sftp_mkdir(vf_remote_join(cwd, name), VF_TIMEOUT)
+    var any r = 0
+    if (vf_backend() == `shell`) {
+        r = hf.shfs_mkdir(vf_remote_join(cwd, name), VF_TIMEOUT)
+    } else {
+        r = s.sftp_mkdir(vf_remote_join(cwd, name), VF_TIMEOUT)
+    }
     if (type_of(r) == `notfound`) {
-        vf_set(`msg`, `新建目录失败：` + s.sftp_last_error())
+        if (vf_backend() == `shell`) {
+            vf_set(`msg`, `新建目录失败：` + hf.shfs_last_error())
+        } else {
+            vf_set(`msg`, `新建目录失败：` + s.sftp_last_error())
+        }
         return 0
     }
     vf_set(`msg`, `已新建目录 ` + name)
@@ -652,10 +759,18 @@ function vf_do_delete() :
         var string nm = to_string(dict_get(e, `name`))
         var string remote = vf_remote_join(cwd, nm)
         var any r = 0
-        if (dict_get(e, `is_dir`) == 1) {
-            r = s.sftp_rmdir(remote, VF_TIMEOUT)
+        if (vf_backend() == `shell`) {
+            if (dict_get(e, `is_dir`) == 1) {
+                r = hf.shfs_rmdir(remote, VF_TIMEOUT)
+            } else {
+                r = hf.shfs_rm(remote, VF_TIMEOUT)
+            }
         } else {
-            r = s.sftp_remove(remote, VF_TIMEOUT)
+            if (dict_get(e, `is_dir`) == 1) {
+                r = s.sftp_rmdir(remote, VF_TIMEOUT)
+            } else {
+                r = s.sftp_remove(remote, VF_TIMEOUT)
+            }
         }
         if (type_of(r) == `notfound`) {
             fail = fail + 1
@@ -695,6 +810,10 @@ function vf_do_pause() :
         vf_set(`msg`, `无活动传输`)
         return 0
     }
+    if (vf_backend() == `shell`) {
+        vf_set(`msg`, `shell 传输不支持暂停`)
+        return 0
+    }
     var any trv = s.sftp_get_transfer(id)
     if (type_of(trv) == `dict`) {
         if (dict_get(trv, `paused`) == 1) {
@@ -715,13 +834,21 @@ function vf_do_cancel() :
         vf_set(`msg`, `无活动传输`)
         return 0
     }
-    s.sftp_cancel(id)
+    if (vf_backend() == `shell`) {
+        hf.shfs_cancel(id)
+    } else {
+        s.sftp_cancel(id)
+    }
     vf_set(`msg`, `已取消传输 #` + to_string(id))
     return 0
 }
 
 function vf_do_rehash() :
 {
+    if (vf_backend() == `shell`) {
+        vf_set(`msg`, `shell 后端不支持校验`)
+        return 0
+    }
     var list snap = tasks.tasks_snapshot()
     var int i = 0
     while (i < list_size(snap)) {
@@ -1023,10 +1150,12 @@ function vf_xfer_line(task) :
     if (state == `cancelled`) {
         flag = ` 已取消`
     }
-    var any trv = s.sftp_get_transfer(dict_get(task, `id`))
-    if (type_of(trv) == `dict`) {
-        if (dict_get(trv, `paused`) == 1) {
-            flag = ` ⏸`
+    if (vf_backend() == `sftp`) {
+        var any trv = s.sftp_get_transfer(dict_get(task, `id`))
+        if (type_of(trv) == `dict`) {
+            if (dict_get(trv, `paused`) == 1) {
+                flag = ` ⏸`
+            }
         }
     }
     return arrow + vf_pad(nm, 16) + vf_bar(bytes, total, 12) + ` ` + vf_pad(vf_pct(bytes, total), 5) + ` ` + vf_pad(spd, 9) + flag

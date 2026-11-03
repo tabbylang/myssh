@@ -1,0 +1,228 @@
+// test_shfs.tb — shfs.tb 离线单测（shell 文件系统兜底后端）
+// 运行（项目根）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_shfs.tb
+//
+// 覆盖（纯离线，mock channel/socket）：
+//   1) 纯函数：shfs_quote（含单引号转义）、shfs_parse_ls_line（GNU 3-token / toybox 2-token 日期、
+//      符号链接 -> target、含空格名、total/噪声行）、shfs_parse_ls（整段）
+//   2) 命令构造：shfs_ls / shfs_realpath / shfs_mkdir 经 mock 捕获的命令串
+//   3) 下载（mock）：多块 data 落盘 + exit0 + close → task done、字节正确
+//   4) 下载错误：exit!=0 → task error、半成品删除
+//   5) 下载空文件：无 data、exit0 → 创建空本地文件、done
+//   6) 上传（mock）：分块发送 + EOF + exit0 → 发送序列拼接 == 原文、task done
+//   7) 取消下载：部分落盘后 cancel → 本地删除、task cancelled
+// 真实 exec 传输属端到端现场验证（test_conn_live 隧道）。
+
+use shfs as hf
+use tasks
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// 拼接 mock 上传输出（list[stream]）→ string
+function join_streams(lst) :
+{
+    var stream acc = stream_new()
+    var int i = 0
+    while (i < list_size(lst)) {
+        list_extend(acc, list_get(lst, i))
+        i = i + 1
+    }
+    return stream_to_str(acc)
+}
+
+// ==================== 1. shfs_quote ====================
+print(`== quote ==`)
+check(`quote plain`, hf.shfs_quote(`abc`) == `'abc'`)
+check(`quote empty`, hf.shfs_quote(``) == `''`)
+check(`quote space`, hf.shfs_quote(`a b`) == `'a b'`)
+check(`quote single`, hf.shfs_quote(`a'b`) == `'a'\\''b'`)
+check(`quote path`, hf.shfs_quote(`/sdcard/x y/z.txt`) == `'/sdcard/x y/z.txt'`)
+
+// ==================== 2. shfs_parse_ls_line ====================
+print(`== parse line ==`)
+// GNU/OpenSSH 长格式：日期 3 token（Mon DD HH:MM）
+var dict g1 = hf.shfs_parse_ls_line(`-rw-r--r-- 1 root root 1234 Jan  5 12:30 file.txt`)
+check(`gnu ok`, dict_get(g1, `ok`) == 1)
+check(`gnu size`, dict_get(g1, `size`) == 1234)
+check(`gnu name`, dict_get(g1, `name`) == `file.txt`)
+check(`gnu is_dir`, dict_get(g1, `is_dir`) == 0)
+check(`gnu perms`, dict_get(g1, `perms`) == `-rw-r--r--`)
+check(`gnu date`, dict_get(g1, `date`) == `Jan 5 12:30`)
+
+var dict g2 = hf.shfs_parse_ls_line(`drwxr-xr-x 2 root root 4096 Feb 10 08:00 subdir`)
+check(`gnu dir`, dict_get(g2, `is_dir`) == 1)
+check(`gnu dir name`, dict_get(g2, `name`) == `subdir`)
+
+// toybox（安卓）：日期 2 token（YYYY-MM-DD HH:MM）
+var dict t1 = hf.shfs_parse_ls_line(`-rw-rw---- 1 root sdcard_rw 99 2024-03-04 05:06 a.bin`)
+check(`toybox ok`, dict_get(t1, `ok`) == 1)
+check(`toybox size`, dict_get(t1, `size`) == 99)
+check(`toybox name`, dict_get(t1, `name`) == `a.bin`)
+check(`toybox date`, dict_get(t1, `date`) == `2024-03-04 05:06`)
+
+var dict t2 = hf.shfs_parse_ls_line(`drwxrwx--x 2 root root 3456 2024-03-04 05:06 dcim`)
+check(`toybox dir`, dict_get(t2, `is_dir`) == 1)
+check(`toybox dir name`, dict_get(t2, `name`) == `dcim`)
+
+// 含空格文件名（GNU）
+var dict sp = hf.shfs_parse_ls_line(`-rw-r--r-- 1 root root 7 Jan  5 12:30 my file name.txt`)
+check(`space name`, dict_get(sp, `name`) == `my file name.txt`)
+check(`space size`, dict_get(sp, `size`) == 7)
+
+// 符号链接：剥去 -> target
+var dict sl = hf.shfs_parse_ls_line(`lrwxrwxrwx 1 root root 11 2024-03-04 05:06 link -> /system/x`)
+check(`link name`, dict_get(sl, `name`) == `link`)
+check(`link is_link`, dict_get(sl, `is_link`) == 1)
+check(`link is_dir`, dict_get(sl, `is_dir`) == 0)
+
+// 噪声/非法行 → ok=0
+check(`total ok=0`, dict_get(hf.shfs_parse_ls_line(`total 8`), `ok`) == 0)
+check(`garbage ok=0`, dict_get(hf.shfs_parse_ls_line(`some random noise`), `ok`) == 0)
+check(`short ok=0`, dict_get(hf.shfs_parse_ls_line(`-rw-r--r-- 1 root root`), `ok`) == 0)
+
+// ==================== 3. shfs_parse_ls（整段）====================
+print(`== parse ls ==`)
+var string out = `total 12\n`
+out = out + `drwxr-xr-x 2 root root 4096 2024-03-04 05:06 dir\n`
+out = out + `-rw-r--r-- 1 root root 100 2024-03-04 05:07 f.txt\n`
+out = out + `drwxr-xr-x 2 root root 4096 2024-03-04 05:06 .\n`
+out = out + `drwxr-xr-x 2 root root 4096 2024-03-04 05:06 ..\n`
+var list ents = hf.shfs_parse_ls(out)
+check(`ls count`, list_size(ents) == 4)
+check(`ls e0 dir`, dict_get(list_get(ents, 0), `is_dir`) == 1)
+check(`ls e0 name`, dict_get(list_get(ents, 0), `name`) == `dir`)
+check(`ls e1 file`, dict_get(list_get(ents, 1), `name`) == `f.txt`)
+check(`ls e1 size`, dict_get(list_get(ents, 1), `size`) == 100)
+check(`ls dotdot`, dict_get(list_get(ents, 3), `name`) == `..`)
+
+// ==================== 4. 命令构造（mock 捕获）====================
+print(`== commands ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+hf.shfs_mock_set_exit(0)
+hf.shfs_mock_set_stdout(``)
+hf.shfs_ls(`/sdcard/Download`, 5000)
+check(`cmd ls`, hf.shfs_mock_lastcmd() == `ls -l -a '/sdcard/Download'`)
+hf.shfs_realpath(`/sdcard/x`, 5000)
+check(`cmd realpath`, hf.shfs_mock_lastcmd() == `cd '/sdcard/x' 2>/dev/null && pwd`)
+hf.shfs_mkdir(`/sdcard/new dir`, 5000)
+check(`cmd mkdir`, hf.shfs_mock_lastcmd() == `mkdir '/sdcard/new dir'`)
+hf.shfs_mv(`/a/x`, `/a/y`, 5000)
+check(`cmd mv`, hf.shfs_mock_lastcmd() == `mv '/a/x' '/a/y'`)
+// ls 解析走 mock stdout
+hf.shfs_mock_set_stdout(`-rw-r--r-- 1 root root 5 2024-03-04 05:07 z.bin\n`)
+var list lsr = hf.shfs_ls(`/d`, 5000)
+check(`cmd ls parse`, list_size(lsr) == 1 && dict_get(list_get(lsr, 0), `name`) == `z.bin`)
+hf.shfs_mock_disable()
+
+// ==================== 5. 下载（mock，多块）====================
+print(`== download ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+var any dt = hf.shfs_start_download(`/remote/d.bin`, `__shfs_dl.bin`, 10, 5000)
+check(`dl task`, type_of(dt) != `notfound`)
+hf.shfs_mock_feed_data(str_to_stream(`hello`))
+hf.shfs_mock_feed_data(str_to_stream(`world`))
+hf.shfs_mock_feed_exit(0)
+hf.shfs_mock_feed_close()
+hf.shfs_poll()
+check(`dl file exists`, file_exists(`__shfs_dl.bin`) == 1)
+check(`dl content`, stream_to_str(file_read_stream(`__shfs_dl.bin`)) == `helloworld`)
+var any dts = tasks.tasks_get(dt)
+check(`dl task done`, dict_get(dts, `state`) == `done`)
+check(`dl task bytes`, dict_get(dts, `bytes`) == 10)
+file_delete(`__shfs_dl.bin`)
+hf.shfs_mock_disable()
+
+// ==================== 6. 下载错误 → 删半成品 ====================
+print(`== download error ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+var any et = hf.shfs_start_download(`/remote/secret`, `__shfs_err.bin`, 3, 5000)
+hf.shfs_mock_feed_data(str_to_stream(`abc`))
+hf.shfs_mock_feed_exit(1)
+hf.shfs_mock_feed_close()
+hf.shfs_poll()
+check(`dl err not exists`, file_exists(`__shfs_err.bin`) == 0)
+var any ets = tasks.tasks_get(et)
+check(`dl err task error`, dict_get(ets, `state`) == `error`)
+hf.shfs_mock_disable()
+
+// ==================== 7. 下载空文件 ====================
+print(`== download empty ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+var any zt = hf.shfs_start_download(`/remote/empty`, `__shfs_empty.bin`, 0, 5000)
+hf.shfs_mock_feed_exit(0)
+hf.shfs_mock_feed_close()
+hf.shfs_poll()
+check(`dl empty exists`, file_exists(`__shfs_empty.bin`) == 1)
+check(`dl empty size`, file_size(`__shfs_empty.bin`) == 0)
+check(`dl empty done`, dict_get(tasks.tasks_get(zt), `state`) == `done`)
+file_delete(`__shfs_empty.bin`)
+hf.shfs_mock_disable()
+
+// ==================== 8. 上传（mock，分块 + EOF）====================
+print(`== upload ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+// 造一个 70000 字节文件，验证跨 SHFS_CHUNK(32768) 分块
+var stream big = str_to_stream(str_repeat(`A`, 70000))
+file_write_stream(`__shfs_up.bin`, big)
+var any ut = hf.shfs_start_upload(`__shfs_up.bin`, `/remote/u.bin`, 5000)
+check(`up task`, type_of(ut) != `notfound`)
+hf.shfs_poll()   // 发送全部数据 + EOF
+check(`up eof sent`, hf.shfs_mock_eof_sent() == 1)
+var list uout = hf.shfs_mock_take()
+check(`up chunks>=3`, list_size(uout) >= 3)
+check(`up total bytes`, str_len(join_streams(uout)) == 70000)
+hf.shfs_mock_feed_exit(0)
+hf.shfs_mock_feed_close()
+hf.shfs_poll()
+var any uts = tasks.tasks_get(ut)
+check(`up task done`, dict_get(uts, `state`) == `done`)
+check(`up task bytes`, dict_get(uts, `bytes`) == 70000)
+file_delete(`__shfs_up.bin`)
+hf.shfs_mock_disable()
+
+// ==================== 9. 上传命令构造（小文件）====================
+print(`== upload cmd ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+file_write_stream(`__shfs_up2.bin`, str_to_stream(`hi`))
+hf.shfs_start_upload(`__shfs_up2.bin`, `/remote/dir x/u.bin`, 5000)
+// 上传不经 shfs_run，命令在 exec 里；此处仅验证 EOF/发送。命令构造由下载路径的 quote 覆盖。
+hf.shfs_poll()
+check(`up2 eof`, hf.shfs_mock_eof_sent() == 1)
+check(`up2 data`, join_streams(hf.shfs_mock_take()) == `hi`)
+file_delete(`__shfs_up2.bin`)
+hf.shfs_mock_disable()
+
+// ==================== 10. 取消下载 ====================
+print(`== cancel ==`)
+hf.shfs_reset()
+hf.shfs_mock_enable()
+var any ct = hf.shfs_start_download(`/remote/big`, `__shfs_cancel.bin`, 100, 5000)
+hf.shfs_mock_feed_data(str_to_stream(`partial`))
+hf.shfs_poll()   // 写入部分，但未结束
+check(`cancel partial exists`, file_exists(`__shfs_cancel.bin`) == 1)
+hf.shfs_cancel(ct)
+check(`cancel file removed`, file_exists(`__shfs_cancel.bin`) == 0)
+check(`cancel task state`, dict_get(tasks.tasks_get(ct), `state`) == `cancelled`)
+hf.shfs_mock_disable()
+
+print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
+if (__fail != 0) {
+    process_exit(1)
+}

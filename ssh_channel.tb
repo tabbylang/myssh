@@ -282,6 +282,7 @@ function chan_alloc(type) :
     dict_set(ch, `win_out_max`, CHAN_MAXPKT)
     dict_set(ch, `win_in`, CHAN_WINDOW)
     dict_set(ch, `consumed_acc`, 0)
+    dict_set(ch, `eof_sent`, 0)
     dict_set(ch, `rxq`, list_new())
     dict_set(ch, `meta`, dict_new())
     chan_put(id, ch)
@@ -733,6 +734,29 @@ function chan_collect(id, timeout_ms) :
     dict_set(out, `stderr`, se)
     dict_set(out, `exit_status`, exit)
     return out
+}
+
+// 发送 CHANNEL_EOF(96)：告知对端本端不再发数据（上传收尾 / exec 无 stdin 时促其结束）。
+//   幂等：已发过直接返回 0。→ 0 成功 | nf（通道不存在/传输错误）
+function chan_send_eof(id) :
+{
+    var any chv = chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return chan_nf()
+    }
+    if (dict_get(chv, `eof_sent`) == 1) {
+        return 0
+    }
+    var int remote = dict_get(chv, `remote`)
+    if (remote < 0) {
+        return chan_nf()
+    }
+    var int rc = t.transport_send_packet(chan_build_eof(remote))
+    if (rc < 0) {
+        return chan_nf()
+    }
+    dict_set(chv, `eof_sent`, 1)
+    return 0
 }
 
 // 关闭 channel（发 CLOSE，置 closed）

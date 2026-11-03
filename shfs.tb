@@ -1,0 +1,862 @@
+// shfs.tb — L1 shell 文件系统兜底后端（docs/01 §13.1、docs/02 §6.2）。
+//
+// 用途：服务器无 SFTP 子系统（如安卓 dropbear）时的 Files 页浏览 + 传输兜底。经 exec 通道：
+//   浏览：`ls -l -a '<dir>'` → 容错解析长格式（GNU 三 token 日期 / toybox 两 token 日期）。
+//   下载：`cat '<remote>'`（无 pty、字节透传，二进制安全）→ 排空 channel rxq 落盘。
+//   上传：`cat > '<remote>'`（远端 shell 重定向）→ 按窗口背压流式发数据 → 发 EOF。
+//   其它：mkdir/rm/rmdir/mv、cd&&pwd（realpath）。
+// 不依赖远端 scp/sftp 二进制，只需一个 POSIX-ish shell。
+//
+// 模型：同步 op（shfs_run 短暂阻塞收集，同 sftp 同步 op）+ 异步传输（shfs_poll 每帧排空 rxq，
+//   与 sftp_poll 同构；单读者铁律下 rxq 由主循环 conn_drain_events→chan_dispatch 填充）。
+// 依赖：ssh_channel（open/exec/send/eof/collect/close/consumed）、tasks（进度）。
+
+use ssh_channel as ch
+use tasks
+
+const int SHFS_CHUNK = 32768
+const int SHFS_MOCK_WIN = 1073741824
+
+var string LAST_ERROR = ``
+var dict SHFS_XFER = dict_new()
+var dict __SHFS_NF_SRC = dict_new()
+
+// 测试钩子：SHFS_MOCK==1 时不经 channel/socket——下载从 SHFS_MOCK_EVENTS 取事件、
+//   上传字节进 SHFS_MOCK_OUT、EOF 记 SHFS_MOCK_EOF、发送窗口视为充足。
+var int SHFS_MOCK = 0
+var list SHFS_MOCK_EVENTS = list_new()
+var list SHFS_MOCK_OUT = list_new()
+var int SHFS_MOCK_EOF = 0
+var string SHFS_MOCK_STDOUT = ``
+var int SHFS_MOCK_EXIT = 0
+var string SHFS_MOCK_LASTCMD = ``
+
+function shfs_nf() :
+{
+    return dict_get(__SHFS_NF_SRC, `__shfs_missing__`)
+}
+
+function shfs_last_error() :
+{
+    return LAST_ERROR
+}
+
+function shfs_reset() :
+{
+    LAST_ERROR = ``
+    SHFS_XFER = dict_new()
+    SHFS_MOCK = 0
+    SHFS_MOCK_EVENTS = list_new()
+    SHFS_MOCK_OUT = list_new()
+    SHFS_MOCK_EOF = 0
+    SHFS_MOCK_STDOUT = ``
+    SHFS_MOCK_EXIT = 0
+    SHFS_MOCK_LASTCMD = ``
+    return 0
+}
+
+function shfs_mock_enable() :
+{
+    SHFS_MOCK = 1
+    SHFS_MOCK_EVENTS = list_new()
+    SHFS_MOCK_OUT = list_new()
+    SHFS_MOCK_EOF = 0
+    SHFS_MOCK_STDOUT = ``
+    SHFS_MOCK_EXIT = 0
+    SHFS_MOCK_LASTCMD = ``
+    SHFS_XFER = dict_new()
+    LAST_ERROR = ``
+    return 0
+}
+
+function shfs_mock_disable() :
+{
+    SHFS_MOCK = 0
+    return 0
+}
+
+// 注入一个下载 rxq 事件（mock）
+function shfs_mock_feed_data(data) :
+{
+    var dict e = dict_new()
+    dict_set(e, `kind`, `data`)
+    dict_set(e, `data`, data)
+    list_push(SHFS_MOCK_EVENTS, e)
+    return 0
+}
+
+function shfs_mock_feed_exit(code) :
+{
+    var dict e = dict_new()
+    dict_set(e, `kind`, `exit_status`)
+    dict_set(e, `code`, code)
+    list_push(SHFS_MOCK_EVENTS, e)
+    return 0
+}
+
+function shfs_mock_feed_close() :
+{
+    var dict e = dict_new()
+    dict_set(e, `kind`, `close`)
+    list_push(SHFS_MOCK_EVENTS, e)
+    return 0
+}
+
+// 取回上传已发字节流列表（mock）
+function shfs_mock_take() :
+{
+    var list out = SHFS_MOCK_OUT
+    SHFS_MOCK_OUT = list_new()
+    return out
+}
+
+function shfs_mock_eof_sent() :
+{
+    return SHFS_MOCK_EOF
+}
+
+// 设定 mock 下 shfs_run 的返回（同步 op 测试用）
+function shfs_mock_set_stdout(s) :
+{
+    SHFS_MOCK_STDOUT = to_string(s)
+    return 0
+}
+
+function shfs_mock_set_exit(code) :
+{
+    SHFS_MOCK_EXIT = code
+    return 0
+}
+
+function shfs_mock_lastcmd() :
+{
+    return SHFS_MOCK_LASTCMD
+}
+
+// ==================== 纯函数（离线可测）====================
+
+// shfs_quote：POSIX 单引号包裹 + 内部单引号转义为 `'\''`（backtick 中 `\\` → 一个反斜杠）
+function shfs_quote(p) :
+{
+    var string s = to_string(p)
+    var string out = `'`
+    var int i = 0
+    while (i < str_len(s)) {
+        var string c = str_char_at(s, i)
+        if (c == `'`) {
+            out = out + `'\\''`
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out + `'`
+}
+
+// shfs_strip_cr：剥去尾部 \r / \n
+function shfs_strip_cr(s) :
+{
+    var string t2 = to_string(s)
+    while (str_len(t2) > 0) {
+        var string lc = str_char_at(t2, str_len(t2) - 1)
+        if (lc == `\n` || lc == `\r`) {
+            t2 = str_sub(t2, 0, str_len(t2) - 1)
+        } else {
+            break
+        }
+    }
+    return t2
+}
+
+// shfs_tokens：按空格切分为非空 token 列表
+function shfs_tokens(line) :
+{
+    var list raw = str_split(to_string(line), ` `)
+    var list f = list_new()
+    var int i = 0
+    while (i < list_size(raw)) {
+        var string seg = to_string(list_get(raw, i))
+        if (seg != ``) {
+            list_push(f, seg)
+        }
+        i = i + 1
+    }
+    return f
+}
+
+// shfs_is_perm_str：首字符为文件类型符（d/l/c/b/p/s/-）且长度 >= 10
+function shfs_is_perm_str(s) :
+{
+    var string t2 = to_string(s)
+    if (str_len(t2) < 10) {
+        return 0
+    }
+    var string c = str_char_at(t2, 0)
+    if (c == `d` || c == `l` || c == `-` || c == `c` || c == `b` || c == `p` || c == `s`) {
+        return 1
+    }
+    return 0
+}
+
+// shfs_is_iso_date：toybox 日期 `YYYY-MM-DD`（第 5、8 位为 `-`）
+function shfs_is_iso_date(s) :
+{
+    var string t2 = to_string(s)
+    if (str_len(t2) < 10) {
+        return 0
+    }
+    if (str_char_at(t2, 4) == `-` && str_char_at(t2, 7) == `-`) {
+        return 1
+    }
+    return 0
+}
+
+// shfs_all_digits：全为 0-9
+function shfs_all_digits(s) :
+{
+    var string t2 = to_string(s)
+    if (str_len(t2) == 0) {
+        return 0
+    }
+    var int i = 0
+    while (i < str_len(t2)) {
+        var string c = str_char_at(t2, i)
+        if (c < `0` || c > `9`) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// shfs_parse_ls_line：解析一行 `ls -l` → dict{ok,is_dir,is_link,size,perms,date,name}
+//   兼容 GNU/OpenSSH（perms links owner group size Mon DD HH:MM name，日期 3 token）
+//   与 toybox（perms links owner group size YYYY-MM-DD HH:MM name，日期 2 token）。
+//   符号链接剥去尾部 ` -> target`；name 取剩余 token 拼接（保留内部空格）。
+function shfs_parse_ls_line(line) :
+{
+    var dict res = dict_new()
+    dict_set(res, `ok`, 0)
+    var string s = shfs_strip_cr(line)
+    var list f = shfs_tokens(s)
+    var int nf = list_size(f)
+    if (nf < 8) {
+        return res
+    }
+    var string perms = to_string(list_get(f, 0))
+    if (shfs_is_perm_str(perms) != 1) {
+        return res
+    }
+    var string sizestr = to_string(list_get(f, 4))
+    if (shfs_all_digits(sizestr) != 1) {
+        return res
+    }
+    // 日期 token 数：toybox ISO 日期为 2，GNU 月份日期为 3
+    var int namestart = 8
+    if (shfs_is_iso_date(to_string(list_get(f, 5))) == 1) {
+        namestart = 7
+    }
+    if (nf <= namestart) {
+        return res
+    }
+    // date = f[5 .. namestart-1]
+    var string date = ``
+    var int d = 5
+    while (d < namestart) {
+        if (d > 5) {
+            date = date + ` `
+        }
+        date = date + to_string(list_get(f, d))
+        d = d + 1
+    }
+    // name = f[namestart .. end] 拼接
+    var string name = ``
+    var int j = namestart
+    while (j < nf) {
+        if (j > namestart) {
+            name = name + ` `
+        }
+        name = name + to_string(list_get(f, j))
+        j = j + 1
+    }
+    // 符号链接：剥去 ` -> target`
+    var int arrow = str_find(name, ` -> `, 0)
+    if (arrow >= 0) {
+        name = str_sub(name, 0, arrow)
+    }
+    dict_set(res, `ok`, 1)
+    dict_set(res, `perms`, perms)
+    dict_set(res, `size`, str_to_int(sizestr))
+    dict_set(res, `date`, date)
+    dict_set(res, `name`, name)
+    var int isdir = 0
+    if (str_char_at(perms, 0) == `d`) {
+        isdir = 1
+    }
+    dict_set(res, `is_dir`, isdir)
+    var int islink = 0
+    if (str_char_at(perms, 0) == `l`) {
+        islink = 1
+    }
+    dict_set(res, `is_link`, islink)
+    return res
+}
+
+// shfs_parse_ls：整段 `ls -l -a` 输出 → list[dict{name,size,is_dir,perms,date}]（视图直接消费的形状）
+//   跳过空行、`total ...` 首行、解析失败（ok=0）的行（避免把噪声当条目）。
+function shfs_parse_ls(output) :
+{
+    var list out = list_new()
+    var string body = to_string(output)
+    var list lines = str_split(body, `\n`)
+    var int i = 0
+    while (i < list_size(lines)) {
+        var string line = shfs_strip_cr(to_string(list_get(lines, i)))
+        i = i + 1
+        if (line != `` && str_starts_with(line, `total`) != 1) {
+            var dict p = shfs_parse_ls_line(line)
+            if (dict_get(p, `ok`) == 1) {
+                var dict e = dict_new()
+                dict_set(e, `name`, dict_get(p, `name`))
+                dict_set(e, `size`, dict_get(p, `size`))
+                dict_set(e, `is_dir`, dict_get(p, `is_dir`))
+                dict_set(e, `perms`, dict_get(p, `perms`))
+                dict_set(e, `date`, dict_get(p, `date`))
+                list_push(out, e)
+            }
+        }
+    }
+    return out
+}
+
+// ==================== 收发底层抽象（mock / 真实）====================
+
+// 排空一个 channel 的 rxq 事件（不读 socket；真实模式下 rxq 由主循环 conn_drain_events 填充）
+function shfs_drain_events(id) :
+{
+    if (SHFS_MOCK == 1) {
+        var list ev = SHFS_MOCK_EVENTS
+        SHFS_MOCK_EVENTS = list_new()
+        return ev
+    }
+    var any chv = ch.chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return list_new()
+    }
+    var list q = dict_get(chv, `rxq`)
+    if (list_size(q) > 0) {
+        dict_set(chv, `rxq`, list_new())
+    }
+    return q
+}
+
+function shfs_win(id) :
+{
+    if (SHFS_MOCK == 1) {
+        return SHFS_MOCK_WIN
+    }
+    var any chv = ch.chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 0
+    }
+    return dict_get(chv, `win_out`)
+}
+
+// 发送数据 → 已发字节(int) | 其它(失败)
+function shfs_send(id, data) :
+{
+    if (SHFS_MOCK == 1) {
+        list_push(SHFS_MOCK_OUT, data)
+        return stream_size(data)
+    }
+    return ch.chan_send_data(id, data)
+}
+
+function shfs_send_eof(id) :
+{
+    if (SHFS_MOCK == 1) {
+        SHFS_MOCK_EOF = 1
+        return 0
+    }
+    return ch.chan_send_eof(id)
+}
+
+function shfs_consumed(id, n) :
+{
+    if (SHFS_MOCK == 1) {
+        return 0
+    }
+    return ch.chan_consumed(id, n)
+}
+
+function shfs_chan_gone(id) :
+{
+    if (SHFS_MOCK == 1) {
+        return 0
+    }
+    var any chv = ch.chan_get(id)
+    if (type_of(chv) == `notfound`) {
+        return 1
+    }
+    return 0
+}
+
+// ==================== 同步 op ====================
+
+// shfs_run：exec 一条命令，短暂阻塞收集 → dict{stdout,stderr,exit_status[,error]} | nf
+function shfs_run(cmd, timeout_ms) :
+{
+    if (SHFS_MOCK == 1) {
+        SHFS_MOCK_LASTCMD = to_string(cmd)
+        var dict m = dict_new()
+        dict_set(m, `stdout`, str_to_stream(to_string(SHFS_MOCK_STDOUT)))
+        dict_set(m, `stderr`, stream_new())
+        dict_set(m, `exit_status`, SHFS_MOCK_EXIT)
+        return m
+    }
+    var any cid = ch.chan_open_session(timeout_ms)
+    if (type_of(cid) == `notfound`) {
+        LAST_ERROR = `无法打开 session channel`
+        return shfs_nf()
+    }
+    var int id = cid
+    var any er = ch.chan_request_exec(id, to_string(cmd), timeout_ms)
+    if (type_of(er) == `notfound`) {
+        ch.chan_close(id)
+        LAST_ERROR = `exec 失败：` + to_string(cmd)
+        return shfs_nf()
+    }
+    ch.chan_send_eof(id)
+    var dict r = ch.chan_collect(id, timeout_ms)
+    ch.chan_close(id)
+    return r
+}
+
+// shfs_ls：列目录 → list[entry] | nf
+function shfs_ls(dir, timeout_ms) :
+{
+    var string cmd = `ls -l -a ` + shfs_quote(dir)
+    var any r = shfs_run(cmd, timeout_ms)
+    if (type_of(r) == `notfound`) {
+        return shfs_nf()
+    }
+    if (dict_has(r, `error`)) {
+        LAST_ERROR = `列目录超时`
+        return shfs_nf()
+    }
+    var int exit = dict_get(r, `exit_status`)
+    if (exit != 0) {
+        LAST_ERROR = `列目录失败：` + stream_to_str(dict_get(r, `stderr`))
+        return shfs_nf()
+    }
+    return shfs_parse_ls(stream_to_str(dict_get(r, `stdout`)))
+}
+
+// shfs_realpath：cd&&pwd 规范化路径；失败回退原 dir → string
+function shfs_realpath(dir, timeout_ms) :
+{
+    var string cmd = `cd ` + shfs_quote(dir) + ` 2>/dev/null && pwd`
+    var any r = shfs_run(cmd, timeout_ms)
+    if (type_of(r) == `notfound`) {
+        return to_string(dir)
+    }
+    if (dict_has(r, `error`)) {
+        return to_string(dir)
+    }
+    if (dict_get(r, `exit_status`) != 0) {
+        return to_string(dir)
+    }
+    var string out = stream_to_str(dict_get(r, `stdout`))
+    var list lines = str_split(out, `\n`)
+    if (list_size(lines) == 0) {
+        return to_string(dir)
+    }
+    var string first = shfs_strip_cr(to_string(list_get(lines, 0)))
+    if (first == ``) {
+        return to_string(dir)
+    }
+    return first
+}
+
+// shfs_simple：执行一条命令，exit==0 → 0 | nf（记 LAST_ERROR）
+function shfs_simple(cmd, errlabel, timeout_ms) :
+{
+    var any r = shfs_run(cmd, timeout_ms)
+    if (type_of(r) == `notfound`) {
+        return shfs_nf()
+    }
+    if (dict_has(r, `error`)) {
+        LAST_ERROR = to_string(errlabel) + `超时`
+        return shfs_nf()
+    }
+    if (dict_get(r, `exit_status`) != 0) {
+        LAST_ERROR = to_string(errlabel) + `失败：` + stream_to_str(dict_get(r, `stderr`))
+        return shfs_nf()
+    }
+    return 0
+}
+
+function shfs_mkdir(path, timeout_ms) :
+{
+    return shfs_simple(`mkdir ` + shfs_quote(path), `新建目录`, timeout_ms)
+}
+
+function shfs_rm(path, timeout_ms) :
+{
+    return shfs_simple(`rm ` + shfs_quote(path), `删除`, timeout_ms)
+}
+
+function shfs_rmdir(path, timeout_ms) :
+{
+    return shfs_simple(`rmdir ` + shfs_quote(path), `删除目录`, timeout_ms)
+}
+
+function shfs_mv(from, to, timeout_ms) :
+{
+    return shfs_simple(`mv ` + shfs_quote(from) + ` ` + shfs_quote(to), `重命名`, timeout_ms)
+}
+
+// ==================== 异步传输 ====================
+
+// 上传本地文件到远端路径 → task_id(int) | nf
+function shfs_start_download(remote, local, size, timeout_ms) :
+{
+    var int total = to_int(size)
+    if (total < 0) {
+        total = 0
+    }
+    var int task = tasks.tasks_register(`download`, to_string(local))
+    tasks.tasks_set_state(task, `active`)
+    tasks.tasks_set_total(task, total)
+    var int id = -1
+    if (SHFS_MOCK != 1) {
+        var any cid = ch.chan_open_session(timeout_ms)
+        if (type_of(cid) == `notfound`) {
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `无法打开 session channel`)
+            LAST_ERROR = `无法打开 session channel`
+            return shfs_nf()
+        }
+        id = cid
+        var any er = ch.chan_request_exec(id, `cat ` + shfs_quote(remote), timeout_ms)
+        if (type_of(er) == `notfound`) {
+            ch.chan_close(id)
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `exec cat 失败`)
+            LAST_ERROR = `exec cat 失败`
+            return shfs_nf()
+        }
+    }
+    var dict x = dict_new()
+    dict_set(x, `dir`, `down`)
+    dict_set(x, `chan`, id)
+    dict_set(x, `local`, to_string(local))
+    dict_set(x, `remote`, to_string(remote))
+    dict_set(x, `total`, total)
+    dict_set(x, `exit`, -1)
+    dict_set(x, `first`, 1)
+    dict_set(SHFS_XFER, to_string(task), x)
+    return task
+}
+
+// 上传本地文件到远端路径 → task_id(int) | nf
+function shfs_start_upload(local, remote, timeout_ms) :
+{
+    if (file_exists(local) != 1) {
+        LAST_ERROR = `本地文件不存在`
+        return shfs_nf()
+    }
+    var int total = file_size(local)
+    if (total < 0) {
+        total = 0
+    }
+    var int task = tasks.tasks_register(`upload`, to_string(local))
+    tasks.tasks_set_state(task, `active`)
+    tasks.tasks_set_total(task, total)
+    var int id = -1
+    if (SHFS_MOCK != 1) {
+        var any cid = ch.chan_open_session(timeout_ms)
+        if (type_of(cid) == `notfound`) {
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `无法打开 session channel`)
+            LAST_ERROR = `无法打开 session channel`
+            return shfs_nf()
+        }
+        id = cid
+        var any er = ch.chan_request_exec(id, `cat > ` + shfs_quote(remote), timeout_ms)
+        if (type_of(er) == `notfound`) {
+            ch.chan_close(id)
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `exec cat > 失败`)
+            LAST_ERROR = `exec cat > 失败`
+            return shfs_nf()
+        }
+    }
+    var int fh = -1
+    if (total > 0) {
+        fh = file_open(local, `rb`)
+        if (fh <= 0) {
+            if (SHFS_MOCK != 1 && id >= 0) {
+                ch.chan_close(id)
+            }
+            tasks.tasks_set_state(task, `error`)
+            tasks.tasks_set_error(task, `打开本地文件失败`)
+            LAST_ERROR = `打开本地文件失败`
+            return shfs_nf()
+        }
+    }
+    var dict x = dict_new()
+    dict_set(x, `dir`, `up`)
+    dict_set(x, `chan`, id)
+    dict_set(x, `local`, to_string(local))
+    dict_set(x, `remote`, to_string(remote))
+    dict_set(x, `total`, total)
+    dict_set(x, `off`, 0)
+    dict_set(x, `fh`, fh)
+    dict_set(x, `eof_sent`, 0)
+    dict_set(x, `exit`, -1)
+    dict_set(SHFS_XFER, to_string(task), x)
+    return task
+}
+
+// 收尾下载：exit==0 → done；否则 error + 删半成品
+function shfs_finish_down(key, x) :
+{
+    var int tid = str_to_int(key)
+    var int id = dict_get(x, `chan`)
+    var string local = to_string(dict_get(x, `local`))
+    var int ex = dict_get(x, `exit`)
+    if (SHFS_MOCK != 1 && id >= 0) {
+        ch.chan_close(id)
+    }
+    if (ex == 0) {
+        // 空的远端文件：从未收到 data（first 仍为 1）→ 创建空本地文件
+        if (dict_get(x, `first`) == 1) {
+            file_write_stream(local, stream_new())
+        }
+        tasks.tasks_set_state(tid, `done`)
+    } else {
+        if (file_exists(local) == 1) {
+            file_delete(local)
+        }
+        tasks.tasks_set_state(tid, `error`)
+        tasks.tasks_set_error(tid, `下载失败（远端退出码 ` + to_string(ex) + `）`)
+    }
+    dict_remove(SHFS_XFER, key)
+    return 0
+}
+
+// 收尾上传：exit==0 → done；否则 error（若确有退出码，best-effort 删远端半成品）
+function shfs_finish_up(key, x) :
+{
+    var int tid = str_to_int(key)
+    var int id = dict_get(x, `chan`)
+    var string remote = to_string(dict_get(x, `remote`))
+    var int ex = dict_get(x, `exit`)
+    var int fh = dict_get(x, `fh`)
+    if (fh > 0) {
+        file_close(fh)
+        dict_set(x, `fh`, -1)
+    }
+    if (SHFS_MOCK != 1 && id >= 0) {
+        ch.chan_close(id)
+    }
+    if (ex == 0) {
+        tasks.tasks_set_state(tid, `done`)
+    } else {
+        tasks.tasks_set_state(tid, `error`)
+        tasks.tasks_set_error(tid, `上传失败（远端退出码 ` + to_string(ex) + `）`)
+        // ex>0 表示 cat 确曾运行并失败（连接仍在），best-effort 清理半成品
+        if (ex > 0 && SHFS_MOCK != 1) {
+            shfs_run(`rm -f ` + shfs_quote(remote), 5000)
+        }
+    }
+    dict_remove(SHFS_XFER, key)
+    return 0
+}
+
+function shfs_poll_down(key, x) :
+{
+    var int tid = str_to_int(key)
+    var int id = dict_get(x, `chan`)
+    var string local = to_string(dict_get(x, `local`))
+    var list evs = shfs_drain_events(id)
+    var int i = 0
+    var int closed = 0
+    while (i < list_size(evs)) {
+        var dict e = list_get(evs, i)
+        var string kind = to_string(dict_get(e, `kind`))
+        if (kind == `data`) {
+            var stream dd = dict_get(e, `data`)
+            var int n = stream_size(dd)
+            if (dict_get(x, `first`) == 1) {
+                file_write_stream(local, dd)
+                dict_set(x, `first`, 0)
+            } else {
+                file_append_stream(local, dd)
+            }
+            shfs_consumed(id, n)
+            tasks.tasks_add_bytes(tid, n)
+        }
+        if (kind == `exit_status`) {
+            dict_set(x, `exit`, dict_get(e, `code`))
+        }
+        if (kind == `close`) {
+            closed = 1
+        }
+        i = i + 1
+    }
+    if (closed == 1 || dict_get(x, `exit`) >= 0 || shfs_chan_gone(id) == 1) {
+        shfs_finish_down(key, x)
+    }
+    return 0
+}
+
+function shfs_poll_up(key, x) :
+{
+    var int tid = str_to_int(key)
+    var int id = dict_get(x, `chan`)
+    // 1. 发送阶段：按窗口背压流式发送，直至文件发完 → EOF
+    if (dict_get(x, `eof_sent`) == 0) {
+        var int total = dict_get(x, `total`)
+        var int off = dict_get(x, `off`)
+        var int fh = dict_get(x, `fh`)
+        var int ferr = 0
+        var int blocked = 0
+        while (off < total && ferr == 0 && blocked == 0) {
+            var int win = shfs_win(id)
+            var int n = total - off
+            if (n > SHFS_CHUNK) {
+                n = SHFS_CHUNK
+            }
+            if (win > 0 && win < n) {
+                n = win
+            }
+            if (win >= n && n > 0) {
+                var stream chunk = file_read_chunk(fh, n)
+                var int cn = stream_size(chunk)
+                if (cn <= 0) {
+                    off = total
+                } else {
+                    var any rc = shfs_send(id, chunk)
+                    if (type_of(rc) == `notfound` || type_of(rc) == `string`) {
+                        ferr = 1
+                    } else {
+                        off = off + cn
+                        tasks.tasks_add_bytes(tid, cn)
+                    }
+                }
+            } else {
+                blocked = 1
+            }
+        }
+        dict_set(x, `off`, off)
+        if (ferr == 1) {
+            dict_set(x, `exit`, -2)
+            shfs_finish_up(key, x)
+            return 0
+        }
+        if (off >= total) {
+            var int fh2 = dict_get(x, `fh`)
+            if (fh2 > 0) {
+                file_close(fh2)
+                dict_set(x, `fh`, -1)
+            }
+            shfs_send_eof(id)
+            dict_set(x, `eof_sent`, 1)
+        }
+    }
+    // 2. 收尾阶段：排空 rxq 取 exit_status/close
+    var list evs = shfs_drain_events(id)
+    var int i = 0
+    var int closed = 0
+    while (i < list_size(evs)) {
+        var dict e = list_get(evs, i)
+        var string kind = to_string(dict_get(e, `kind`))
+        if (kind == `exit_status`) {
+            dict_set(x, `exit`, dict_get(e, `code`))
+        }
+        if (kind == `close`) {
+            closed = 1
+        }
+        i = i + 1
+    }
+    if (closed == 1 || dict_get(x, `exit`) >= 0 || shfs_chan_gone(id) == 1) {
+        shfs_finish_up(key, x)
+    }
+    return 0
+}
+
+// 每帧轮询接入点（main.tick_timers 调用）：推进所有活动 shell 传输
+function shfs_poll() :
+{
+    var list keys = list_new()
+    for each (k in SHFS_XFER) {
+        list_push(keys, to_string(k))
+    }
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string key = to_string(list_get(keys, i))
+        i = i + 1
+        if (dict_has(SHFS_XFER, key)) {
+            var dict x = dict_get(SHFS_XFER, key)
+            if (to_string(dict_get(x, `dir`)) == `down`) {
+                shfs_poll_down(key, x)
+            } else {
+                shfs_poll_up(key, x)
+            }
+        }
+    }
+    return 0
+}
+
+// 取消传输：关通道 + 下载删本地半成品 + task 置 cancelled
+function shfs_cancel(task_id) :
+{
+    var string key = to_string(task_id)
+    if (dict_has(SHFS_XFER, key) != 1) {
+        return 0
+    }
+    var dict x = dict_get(SHFS_XFER, key)
+    var int id = dict_get(x, `chan`)
+    if (dict_has(x, `fh`)) {
+        var int fh = dict_get(x, `fh`)
+        if (fh > 0) {
+            file_close(fh)
+        }
+    }
+    if (SHFS_MOCK != 1 && id >= 0) {
+        ch.chan_close(id)
+    }
+    if (to_string(dict_get(x, `dir`)) == `down`) {
+        var string local = to_string(dict_get(x, `local`))
+        if (file_exists(local) == 1) {
+            file_delete(local)
+        }
+    }
+    tasks.tasks_set_state(str_to_int(key), `cancelled`)
+    dict_remove(SHFS_XFER, key)
+    return 0
+}
+
+// 取传输状态（视图用）→ dict{paused,dir,local,remote} | nf
+function shfs_get_transfer(task_id) :
+{
+    var string key = to_string(task_id)
+    if (dict_has(SHFS_XFER, key) != 1) {
+        return shfs_nf()
+    }
+    var dict x = dict_get(SHFS_XFER, key)
+    var dict out = dict_new()
+    dict_set(out, `paused`, 0)
+    dict_set(out, `dir`, dict_get(x, `dir`))
+    dict_set(out, `local`, dict_get(x, `local`))
+    dict_set(out, `remote`, dict_get(x, `remote`))
+    return out
+}
+
+// cat 单流不可暂停 → 恒返回 -1（视图据此提示）
+function shfs_set_paused(task_id, flag) :
+{
+    return -1
+}
