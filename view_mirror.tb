@@ -293,7 +293,7 @@ function vm_render_body(body, bodyrows) :
     var string mode = va.va_mode_disp(va.va_get(`sync_mode`, 0))
     list_push(body, `本地 ` + ldir + ` ⇄ 远端 ` + rdir + `   模式 ` + mode)
     if (va.va_get(`diff_ready`, 0) != 1) {
-        list_push(body, `  （未预览）s 选目录 · d 生成差异预览 · m 切模式 · ⏎ 应用`)
+        list_push(body, `  （未预览）`)
         return 0
     }
     var list dl = va.va_diff_list()
