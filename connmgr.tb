@@ -17,7 +17,9 @@ const int CM_F_HOST = 1
 const int CM_F_PORT = 2
 const int CM_F_USER = 3
 const int CM_F_PASS = 4
-const int CM_FIELD_N = 5
+const int CM_F_KEY = 5
+const int CM_F_KEYPASS = 6
+const int CM_FIELD_N = 7
 
 var dict ST = dict_new()
 var dict __CM_NF_SRC = dict_new()
@@ -53,6 +55,8 @@ function cm_empty_fields() :
     list_push(f, `22`)      // 端口（默认）
     list_push(f, ``)        // 账号
     list_push(f, ``)        // 密码
+    list_push(f, ``)        // 私钥路径（填写即用密钥登录）
+    list_push(f, ``)        // 私钥口令（加密私钥才需）
     return f
 }
 
@@ -70,7 +74,36 @@ function cm_field_label(idx) :
     if (idx == CM_F_USER) {
         return `账号`
     }
-    return `密码`
+    if (idx == CM_F_PASS) {
+        return `密码`
+    }
+    if (idx == CM_F_KEY) {
+        return `私钥`
+    }
+    return `私钥口令`
+}
+
+// cm_auth_label：由条目的 has_key/has_pw 得出认证方式展示串
+function cm_auth_label(e) :
+{
+    var int hk = 0
+    if (dict_has(e, `has_key`) && dict_get(e, `has_key`) == 1) {
+        hk = 1
+    }
+    var int hp = 0
+    if (dict_has(e, `has_pw`) && dict_get(e, `has_pw`) == 1) {
+        hp = 1
+    }
+    if (hk == 1 && hp == 1) {
+        return `密钥+口令`
+    }
+    if (hk == 1) {
+        return `密钥`
+    }
+    if (hp == 1) {
+        return `口令`
+    }
+    return `无`
 }
 
 function cm_all_digits(str) :
@@ -292,6 +325,8 @@ function cm_submit_form() :
     var string ports = str_trim(to_string(list_get(f, CM_F_PORT)))
     var string user = str_trim(to_string(list_get(f, CM_F_USER)))
     var string pass = to_string(list_get(f, CM_F_PASS))
+    var string identity = str_trim(to_string(list_get(f, CM_F_KEY)))
+    var string kpass = to_string(list_get(f, CM_F_KEYPASS))
     if (host == ``) {
         cm_set(`msg`, `IP/主机不能为空`)
         return 0
@@ -311,7 +346,7 @@ function cm_submit_form() :
     if (name == ``) {
         name = host
     }
-    config.config_save_server(cm_get(`cfg_path`, ``), name, host, user, port, pass)
+    config.config_save_server(cm_get(`cfg_path`, ``), name, host, user, port, pass, identity, kpass)
     cm_set(`chosen`, name)
     return 1
 }
@@ -523,7 +558,7 @@ function cm_render_list() :
     var list servers = cm_get(`servers`, list_new())
     var int total = list_size(servers)
     list_push(lines, `已保存的连接（` + to_string(total) + `）`)
-    list_push(lines, `  ` + tui.tui_clip(`名字`, 18) + ` ` + tui.tui_clip(`主机/IP`, 22) + ` ` + tui.tui_clip(`端口`, 6) + ` ` + tui.tui_clip(`账号`, 12) + `口令`)
+    list_push(lines, `  ` + tui.tui_clip(`名字`, 18) + ` ` + tui.tui_clip(`主机/IP`, 22) + ` ` + tui.tui_clip(`端口`, 6) + ` ` + tui.tui_clip(`账号`, 12) + `认证`)
     var int rows = cm_page_rows()
     var int cur = cm_get(`cursor`, 0)
     if (cur >= total) {
@@ -535,7 +570,7 @@ function cm_render_list() :
     var int top = cm_window(cur, cm_get(`top`, 0), rows, total)
     cm_set(`top`, top)
     if (total == 0) {
-        list_push(lines, `  （无已保存连接）按 a 新增：名字 / IP / 端口 / 账号 / 密码`)
+        list_push(lines, `  （无已保存连接）按 a 新增：名字 / IP / 端口 / 账号 / 密码 / 私钥`)
         var int b = 1
         while (b < rows) {
             list_push(lines, ``)
@@ -556,11 +591,7 @@ function cm_render_list() :
                 line = line + tui.tui_clip(to_string(dict_get(e, `host`)), 22) + ` `
                 line = line + tui.tui_clip(to_string(dict_get(e, `port`)), 6) + ` `
                 line = line + tui.tui_clip(to_string(dict_get(e, `user`)), 12)
-                if (dict_get(e, `has_pw`) == 1) {
-                    line = line + `已存`
-                } else {
-                    line = line + `无`
-                }
+                line = line + cm_auth_label(e)
                 list_push(lines, line)
             } else {
                 list_push(lines, ``)
@@ -581,7 +612,7 @@ function cm_field_display(idx) :
     }
     var string val = to_string(list_get(f, idx))
     var string shown = val
-    if (idx == CM_F_PASS) {
+    if (idx == CM_F_PASS || idx == CM_F_KEYPASS) {
         shown = str_repeat(`*`, str_len(val))
     }
     if (idx != cm_get(`fidx`, 0)) {
@@ -602,7 +633,7 @@ function cm_render_form() :
 {
     var list lines = list_new()
     list_push(lines, `新增连接`)
-    list_push(lines, `  名字留空则自动使用 IP；密码将明文保存到 config.json`)
+    list_push(lines, `  名字留空则用 IP；填私钥路径即用密钥登录（私钥口令仅加密私钥需）；密码/口令明文保存`)
     list_push(lines, ``)
     var int i = 0
     while (i < CM_FIELD_N) {

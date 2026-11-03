@@ -710,6 +710,8 @@ function kdf_derive(k_mpint, h, session_id, cipher_name) :
 
 > 历史：旧版本曾因无 `bcrypt_pbkdf`（CNG 无 Blowfish、OpenSSL 3.x legacy provider 默认禁用）而拒绝有口令私钥；现 Tabby v1.0.0 已内置 `bcrypt_pbkdf`（`testcase/probe.tb` 实测 OK），该限制已解除（[05](05-Tabby需求说明.md) 第 18 条已解决）。
 
+> **口令来源（M7）**：`ssh_conn.conn_connect` 载入 `-i`/identity 私钥时，把 `cfg.key_passphrase` 传给 `keys_load_private(path, passphrase)` 解密加密私钥（原写死空口令，无法解密 aes256-ctr 私钥）；`key_passphrase` 来自 config.json `servers` 条目的可选字段，由连接管理器（[02](02-终端交互层设计.md) §11.4）新建/编辑时写入（明文落盘，用户选定策略）。无私钥或 publickey 失败时回退交互口令提示（§9.3）。
+
 任何一步解析失败 → 明确错误码（格式损坏 / 不支持类型 / 口令错误），**不静默跳过**。加载成功的密钥在内存中保留原始材料（string）；不落盘缓存任何派生材料。
 
 ### 8.3 known_hosts 行格式与 TOFU（RFC 4251 §4.3 之外的 OpenSSH 惯例）
@@ -855,7 +857,7 @@ boolean FALSE                    // 不请求改密
 string password
 ```
 
-失败重试策略：publickey 全部失败后，若 `none`/`publickey` 的 FAILURE name-list 含 `password` 且配置提供了口令（交互提示收集，经内置 term_* 行模式收集——**不设 `-W` 类命令行参数**，OpenSSH 的 `-W` 是 stdio 转发语义，不得挪用；口令仅走交互提示，与 [02](02-终端交互层设计.md) §10.2 CLI 参数表对齐）→ password 尝试一次；再失败进入总次数计数。口令不落盘、不进日志（日志记录一律脱敏为 `***`）。
+失败重试策略：publickey 全部失败后，若 `none`/`publickey` 的 FAILURE name-list 含 `password` 且配置提供了口令（来源二选一：① 交互提示收集，经内置 term_* 行模式收集——**不设 `-W` 类命令行参数**，OpenSSH 的 `-W` 是 stdio 转发语义，不得挪用；② config.json `servers` 条目的 `password` 字段，由连接管理器（[02](02-终端交互层设计.md) §11.4）保存——**明文落盘**，用户选定策略）→ password 尝试一次；再失败进入总次数计数。交互提示收集的口令不落盘；日志记录一律脱敏为 `***`。
 
 ## 10. `ssh_channel.tb` — channel 与窗口背压（RFC 4254）
 

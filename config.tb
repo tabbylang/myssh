@@ -256,8 +256,8 @@ function config_parse_cli(argv) :
 // ==================== cfg 组装（config_load / config_load_named 共用）====================
 
 // config_build_cfg：由已解析的连接要素组装 cfg dict（escape_key 校验 + 全字段）。
-//   password 为空串则不写入 cfg（conn 侧据 dict_has(`password`) 判定是否交互提示）。
-function config_build_cfg(host, user, port, identity, alias, forwards, dfl, cfg_path, verbose, servers, password) :
+//   password / key_passphrase 为空串则不写入 cfg（conn 侧据 dict_has 判定是否使用）。
+function config_build_cfg(host, user, port, identity, alias, forwards, dfl, cfg_path, verbose, servers, password, key_passphrase) :
 {
     // escape_key 校验
     var string esc = to_string(dict_get(dfl, `escape_key`))
@@ -285,6 +285,9 @@ function config_build_cfg(host, user, port, identity, alias, forwards, dfl, cfg_
     dict_set(cfg, `servers`, servers)
     if (str_byte_len(to_string(password)) > 0) {
         dict_set(cfg, `password`, to_string(password))
+    }
+    if (str_byte_len(to_string(key_passphrase)) > 0) {
+        dict_set(cfg, `key_passphrase`, to_string(key_passphrase))
     }
     return cfg
 }
@@ -329,6 +332,7 @@ function config_load(argv) :
     var int port = dict_get(dfl, `port`)
     var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
     var string password = ``
+    var string key_passphrase = ``
     // 别名解析（CLI > 别名条目 > defaults）
     var string alias = ``
     if (host != `` && dict_has(servers, host)) {
@@ -354,6 +358,9 @@ function config_load(argv) :
         if (dict_has(entry, `password`)) {
             password = to_string(dict_get(entry, `password`))
         }
+        if (dict_has(entry, `key_passphrase`)) {
+            key_passphrase = to_string(dict_get(entry, `key_passphrase`))
+        }
     }
     // CLI 显式覆盖
     if (dict_has(cli, `port`)) {
@@ -376,7 +383,7 @@ function config_load(argv) :
     if (dict_has(cli, `verbose`)) {
         verbose = dict_get(cli, `verbose`)
     }
-    return config_build_cfg(host, user, port, identity, alias, dict_get(cli, `forwards`), dfl, cfg_path, verbose, servers, password)
+    return config_build_cfg(host, user, port, identity, alias, dict_get(cli, `forwards`), dfl, cfg_path, verbose, servers, password, key_passphrase)
 }
 
 // ==================== servers 表读写（连接管理器用）====================
@@ -476,7 +483,7 @@ function config_sort_names(names) :
     return out
 }
 
-// config_servers_list：servers 表 → 按名稳定排序的连接列表 list[dict{name,host,user,port,has_pw}]
+// config_servers_list：servers 表 → 按名稳定排序的连接列表 list[dict{name,host,user,port,has_pw,identity,has_key}]
 function config_servers_list(path) :
 {
     var dict root = config_read_root(path)
@@ -506,6 +513,16 @@ function config_servers_list(path) :
                 hp = 1
             }
             dict_set(e, `has_pw`, hp)
+            var string idn = ``
+            if (dict_has(ev, `identity`)) {
+                idn = to_string(dict_get(ev, `identity`))
+            }
+            dict_set(e, `identity`, idn)
+            var int hk = 0
+            if (str_byte_len(idn) > 0) {
+                hk = 1
+            }
+            dict_set(e, `has_key`, hk)
             list_push(out, e)
         }
         i = i + 1
@@ -513,8 +530,9 @@ function config_servers_list(path) :
     return out
 }
 
-// config_save_server：写入/覆盖一条 servers.<name>（host/user/port/password）并落盘
-function config_save_server(path, name, host, user, port, password) :
+// config_save_server：写入/覆盖一条 servers.<name>（host/user/port/password/identity/key_passphrase）并落盘。
+//   identity / password / key_passphrase 为空则不写入对应键（避免落空字段）。
+function config_save_server(path, name, host, user, port, password, identity, key_passphrase) :
 {
     var dict root = config_read_root(path)
     var dict servers = config_ensure_servers(root)
@@ -526,6 +544,12 @@ function config_save_server(path, name, host, user, port, password) :
     dict_set(entry, `port`, to_int(port))
     if (str_byte_len(to_string(password)) > 0) {
         dict_set(entry, `password`, to_string(password))
+    }
+    if (str_byte_len(to_string(identity)) > 0) {
+        dict_set(entry, `identity`, to_string(identity))
+    }
+    if (str_byte_len(to_string(key_passphrase)) > 0) {
+        dict_set(entry, `key_passphrase`, to_string(key_passphrase))
     }
     dict_set(servers, to_string(name), entry)
     return config_write_root(path, root)
@@ -588,5 +612,9 @@ function config_load_named(path, name) :
     if (dict_has(entry, `password`)) {
         password = to_string(dict_get(entry, `password`))
     }
-    return config_build_cfg(host, user, port, identity, to_string(name), list_new(), dfl, path, 0, servers, password)
+    var string key_passphrase = ``
+    if (dict_has(entry, `key_passphrase`)) {
+        key_passphrase = to_string(dict_get(entry, `key_passphrase`))
+    }
+    return config_build_cfg(host, user, port, identity, to_string(name), list_new(), dfl, path, 0, servers, password, key_passphrase)
 }

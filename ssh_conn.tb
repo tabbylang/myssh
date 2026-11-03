@@ -43,7 +43,7 @@ function conn_shell_id() :
 // ==================== 连接建立 ====================
 
 // conn_connect(cfg) → dict {ok:1, channel:id} | {ok:0, error:msg}
-//   cfg: host/user/port/identity/password?/cols/rows/ssh_keepalive_sec?/timeout?
+//   cfg: host/user/port/identity/password?/key_passphrase?/cols/rows/ssh_keepalive_sec?/timeout?
 function conn_connect(cfg) :
 {
     var dict res = dict_new()
@@ -62,12 +62,16 @@ function conn_connect(cfg) :
         dict_set(res, `error`, `连接失败: ` + to_string(e))
         return res
     }
-    // 2. 私钥（-i 存在才载入；失败退回无密钥）
+    // 2. 私钥（-i 存在才载入；加密私钥用 cfg.key_passphrase 解密；失败退回无密钥）
     var any key = a.auth_nokey()
     var string idpath = to_string(dict_get(cfg, `identity`))
+    var string kpass = ``
+    if (dict_has(cfg, `key_passphrase`)) {
+        kpass = to_string(dict_get(cfg, `key_passphrase`))
+    }
     if (idpath != `` && file_exists(idpath) == 1) {
         try {
-            var any loaded = k.keys_load_private(idpath, ``)
+            var any loaded = k.keys_load_private(idpath, kpass)
             if (type_of(loaded) == `dict`) {
                 key = loaded
             }
