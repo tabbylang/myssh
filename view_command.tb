@@ -2,17 +2,17 @@
 //
 // 由原 agent「RPC」子面板（agent_panel_rpc）升为顶级 tab；agent 下沉为底层技术架构后，
 //   本视图经 agent_client（基础设施）访问 RPC 高层 op，不再经协调器 view_agent。
-// 职责：browse 态即「命令选择菜单」（↑↓ 选、⏎/x 执行）；无参命令选中即执行；需参命令进 input
-//   收集参数（disk_usage 可选路径、file_delete 必需路径）；file_delete 走 confirm 二次确认后执行。
-//   响应（code + stdout）尾随到环形日志（agent_ui.va_append_rpc）。命令菜单表（agent_ui.va_rpc_menu）
-//   与 caps 过滤在基座层。
+// 职责：browse 态即「命令选择菜单」（↑↓ 选、⏎/x 执行）；无参命令选中即执行；可选参数命令进 input
+//   收集参数（disk_usage 可选路径）。响应（code + stdout）尾随到环形日志（agent_ui.va_append_rpc）。
+//   命令菜单表（agent_ui.va_rpc_menu）与 caps 过滤在基座层。
 // 偏离记录（承原 RPC 面板）：①RPC 由「行输入自由命令」改为「白名单选择菜单」（选择比输入更直观、
-//   防 typo）；需参命令仍经 input 收集参数；②**移除 p 测延迟**——ping 已上移到标题栏（main.status_text，
-//   每 5 秒自动刷新），不再占用面板按键。
+//   防 typo）；可选参数命令仍经 input 收集参数；②**移除 p 测延迟**——ping 已上移到标题栏（main.status_text，
+//   每 5 秒自动刷新），不再占用面板按键；③**移除 file_delete「删除文件」命令**（M7.2）——原需 confirm
+//   二次确认的破坏性命令不再经 Command tab 暴露，故 confirm 态一并移除，视图收敛为 browse/input 两态。
 //
 // 视图协议：render()→list[string]（纯文本内容行，无 SGR；光标 ▸ / 输入光标 ▉）；on_key(keyname)；
 //   on_focus/on_blur/on_event；hint()→当前视图态对应的底部按键说明（main.tab_hint 委托）。
-//   三态（browse|input|confirm）渲染长度恒等于 tui_content_rows()。
+//   两态（browse|input）渲染长度恒等于 tui_content_rows()。
 // 依赖：tui（尺寸/强制全刷）、agent_ui（共享状态 ST + RPC 菜单表/日志助手 + 降级页 + 行编辑）、
 //   agent_client（RPC 高层 op + 会话快照）。
 // 状态：与 Mirror tab 共用 agent_ui.ST 单一真源；on_focus 经 va_reset_view(`rpc`) 重置 transient
@@ -52,7 +52,7 @@ function vc_open_arg_input(action, prompt) :
     return 0
 }
 
-// vc_run_selected：执行光标处命令——无参直接跑；可选/必需参数进 input 收集
+// vc_run_selected：执行光标处命令——无参直接跑；可选参数进 input 收集
 function vc_run_selected() :
 {
     var list menu = va.va_rpc_menu()
@@ -68,9 +68,6 @@ function vc_run_selected() :
     if (argmode == `optional`) {
         return vc_open_arg_input(`rpc_disk`, `磁盘路径（回车=全盘 df -P）`)
     }
-    if (argmode == `required`) {
-        return vc_open_arg_input(`rpc_del`, `删除远端文件路径（单文件，非目录）`)
-    }
     return vc_do_rpc_id(id, list_new(), name)
 }
 
@@ -85,19 +82,6 @@ function vc_do_disk(path) :
         echo = `disk_usage ` + p
     }
     return vc_do_rpc_id(ac.RPC_DISK_USAGE, argv, echo)
-}
-
-// vc_do_file_delete：file_delete（必需路径，已经 confirm 二次确认）——rpc_del_confirm 时调用
-function vc_do_file_delete(path) :
-{
-    var string p = str_trim(to_string(path))
-    if (p == ``) {
-        va.va_set(`msg`, `路径不能为空`)
-        return 0
-    }
-    var list argv = list_new()
-    list_push(argv, p)
-    return vc_do_rpc_id(ac.RPC_FILE_DELETE, argv, `file_delete ` + p)
 }
 
 // ==================== 键处理 ====================
@@ -153,19 +137,6 @@ function vc_input_submit() :
     if (action == `rpc_disk`) {
         return vc_do_disk(buf)
     }
-    // rpc_del：file_delete 必需路径；非空 → 进 confirm 二次确认（破坏性操作）
-    if (action == `rpc_del`) {
-        if (buf == ``) {
-            va.va_set(`msg`, `路径不能为空`)
-            return 0
-        }
-        va.va_set(`view`, `confirm`)
-        va.va_set(`pending_action`, `rpc_del_confirm`)
-        va.va_set(`pending_arg`, buf)
-        va.va_set(`confirm_text`, `删除远端文件 ` + buf + `？`)
-        va.va_set(`msg`, ``)
-        return 0
-    }
     return 0
 }
 
@@ -180,27 +151,6 @@ function vc_key_input(kn) :
         return vc_input_submit()
     }
     return va.va_input_edit(kn)
-}
-
-// vc_key_confirm：确认框 y → 按 pending_action 分派（file_delete）；n/esc → 取消
-function vc_key_confirm(kn) :
-{
-    if (kn == `n` || kn == `esc`) {
-        va.va_set(`view`, `browse`)
-        va.va_set(`msg`, `已取消`)
-        return 0
-    }
-    if (kn == `y`) {
-        var string action = to_string(va.va_get(`pending_action`, ``))
-        va.va_set(`view`, `browse`)
-        if (action == `rpc_del_confirm`) {
-            var string p = to_string(va.va_get(`pending_arg`, ``))
-            va.va_set(`pending_arg`, ``)
-            return vc_do_file_delete(p)
-        }
-        return 0
-    }
-    return 0
 }
 
 // ==================== 面板渲染（返回 body 行；由 va_emit_body 补齐/裁剪）====================
@@ -234,9 +184,6 @@ function vc_render_body(body, bodyrows) :
             var string arghint = ``
             if (argmode == `optional`) {
                 arghint = `[路径可选]`
-            }
-            if (argmode == `required`) {
-                arghint = `[需路径]`
             }
             list_push(body, marker + ` ` + va.va_pad(label, 10) + va.va_pad(name, 13) + arghint)
             i = i + 1
@@ -289,9 +236,6 @@ function render() :
     if (view == `input`) {
         extra = 2
     }
-    if (view == `confirm`) {
-        extra = 2
-    }
     // title(1) + body(bodyrows) + extra + msg(1) == crows
     var int bodyrows = crows - 2 - extra
     if (bodyrows < 1) {
@@ -311,10 +255,6 @@ function render() :
             pos = 0
         }
         list_push(lines, `> ` + str_sub(buf, 0, pos) + `▉` + str_sub(buf, pos, str_len(buf) - pos))
-    }
-    if (view == `confirm`) {
-        list_push(lines, to_string(va.va_get(`confirm_text`, ``)))
-        list_push(lines, `  [y] 确认    [n]/[esc] 取消`)
     }
     list_push(lines, ` ` + to_string(va.va_get(`msg`, ``)))
     return lines
@@ -336,9 +276,6 @@ function hint() :
     if (view == `input`) {
         return ` ⏎提交 esc取消 ←→/home/end 移动 backspace删`
     }
-    if (view == `confirm`) {
-        return ` y确认 n/esc取消`
-    }
     return ` ⏎执行 ↑↓选`
 }
 
@@ -349,9 +286,6 @@ function on_key(keyname) :
     var string view = to_string(va.va_get(`view`, `browse`))
     if (view == `input`) {
         return vc_key_input(keyname)
-    }
-    if (view == `confirm`) {
-        return vc_key_confirm(keyname)
     }
     return vc_key_browse(keyname)
 }

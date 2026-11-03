@@ -23,7 +23,7 @@ use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.1-m7`
+const string MYSSH_VERSION = `0.7.2-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -360,6 +360,7 @@ function main_retry() :
         ACTIVE_TAB = 1
         tui.tui_force_full()
         view_shell.on_focus()
+        agent_client.agent_connect()
     } else {
         OFFLINE = 1
         OFFLINE_MSG = `重试失败：` + to_string(dict_get(res, `error`))
@@ -685,6 +686,9 @@ function run(argv) :
         ACTIVE_TAB = 1
         view_shell.on_focus()
         main_apply_forwards()
+        // 连接建立即触发 agent 后台部署/连接（agent_connect 幂等：state≠absent 直接返回）；
+        // agent_poll 在 tick_timers 中非阻塞推进至 ready，标题栏 ping 无需打开 Mirror/Command 即激活
+        agent_client.agent_connect()
     }
 
     // 主循环

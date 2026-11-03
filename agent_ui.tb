@@ -380,8 +380,9 @@ function va_rpc_item(name, id, label, argmode) :
 }
 
 // va_rpc_menu() → list[dict{name,id,label,argmode}]：按 caps 过滤的白名单命令菜单（展示顺序）。
-//   argmode：none（无参，选中即执行）| optional（可选路径，如 disk_usage）| required（必需路径，破坏性，如 file_delete）。
-//   下沉到基座层供 agent_panel_rpc 与 va_move_cursor 共用，避免 agent_ui ↔ panel 循环依赖。
+//   argmode：none（无参，选中即执行）| optional（可选路径，如 disk_usage）。
+//   （file_delete「删除文件」自 M7.2 起不再经 Command tab 暴露；协议层 RPC_FILE_DELETE 与 va_rpc_lookup 映射保留。）
+//   下沉到基座层供 view_command 与 va_move_cursor 共用，避免 agent_ui ↔ view 循环依赖。
 function va_rpc_menu() :
 {
     var list out = list_new()
@@ -399,9 +400,6 @@ function va_rpc_menu() :
     }
     if (va_rpc_supported(`process_top`) == 1) {
         list_push(out, va_rpc_item(`process_top`, ac.RPC_PROCESS_TOP, `进程 Top`, `none`))
-    }
-    if (va_rpc_supported(`file_delete`) == 1) {
-        list_push(out, va_rpc_item(`file_delete`, ac.RPC_FILE_DELETE, `删除文件`, `required`))
     }
     return out
 }

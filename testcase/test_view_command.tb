@@ -5,14 +5,13 @@
 //   agent_ui 纯助手 + Mirror（原同步子面板）视图断言归 test_view_mirror.tb。
 // 覆盖（纯离线；agent_client 走 AGENT_MOCK seam，无连接/无真实 channel/sftp）：
 //   1) 缺席降级页 render（指引 + b/r）+ 长度 == 内容区行 + b 部署 → deploying 页 + 非 b/r 键无副作用
-//   2) RPC 白名单命令菜单 render（label/name/参数提示/光标）+ 表头去「p 测延迟」+ ↑↓/home/end 导航 + x 执行
+//   2) RPC 白名单命令菜单 render（label/name/参数提示/光标）+ 表头去「p 测延迟」+ 无「删除文件」+ ↑↓/home/end 导航 + x 执行
 //   3) ⏎ 无参命令（sys_info）直接执行 → mock RPC 响应尾随（echo/code/stdout）
 //   4) disk_usage（可选路径）→ input；空 buf 提交 = 全盘；带路径 echo
-//   5) file_delete（必需路径）→ input；空报错；非空 → confirm；n 取消 / y 执行
-//   6) **p 测延迟已移除**：p 键 no-op（不进 input、不产生 PING msg）；hint/render 均无「p延迟」
-//   7) 三态（browse/input/confirm）+ 缺席 render 长度 == 内容区行
-//   8) hint() 随视图态动态生成（browse=⏎执行…；无「切面板」「s选目录」）
-//   9) caps gate：精确 rpc.* caps → 菜单过滤；legacy fallback 全命令；rpc 族不可用 → 空菜单提示
+//   5) **p 测延迟已移除**：p 键 no-op（不进 input、不产生 PING msg）；hint/render 均无「p延迟」
+//   6) 两态（browse/input）+ 缺席 render 长度 == 内容区行
+//   7) hint() 随视图态动态生成（browse=⏎执行…；无「切面板」「s选目录」）
+//   8) caps gate：精确 rpc.* caps → 菜单过滤；legacy fallback 全命令（5 项，无 file_delete）；rpc 族不可用 → 空菜单提示
 // 真实 agent 链路属 test_agent_client.tb（mock）+ test_agent_live.tb（真机）。
 
 use view_command as vcmd
@@ -193,12 +192,12 @@ check(`rpc header ⏎/x 执行`, has_line(ln_menu, `⏎/x 执行`))
 check(`rpc header 无 p 测延迟`, has_line(ln_menu, `p 测延迟`) == 0)
 check(`rpc menu 系统概览`, has_line(ln_menu, `系统概览`))
 check(`rpc menu 磁盘占用`, has_line(ln_menu, `磁盘占用`))
-check(`rpc menu 删除文件`, has_line(ln_menu, `删除文件`))
+check(`rpc menu 无 删除文件`, has_line(ln_menu, `删除文件`) == 0)
 check(`rpc menu sys_info`, has_line(ln_menu, `sys_info`))
 check(`rpc menu disk arghint`, has_line(ln_menu, `[路径可选]`))
-check(`rpc menu del arghint`, has_line(ln_menu, `[需路径]`))
+check(`rpc menu 无 需路径`, has_line(ln_menu, `[需路径]`) == 0)
 check(`rpc menu cursor ▸`, has_line(ln_menu, `▸`))
-// ↑↓/home/end 导航（legacy caps → 6 条命令，cursor 0..5）
+// ↑↓/home/end 导航（legacy caps → 5 条命令，cursor 0..4）
 vcmd.on_key(`down`)
 check(`down → cursor 1`, va.va_get(`cursor`, -1) == 1)
 vcmd.on_key(`down`)
@@ -208,7 +207,7 @@ check(`up → cursor 1`, va.va_get(`cursor`, -1) == 1)
 vcmd.on_key(`home`)
 check(`home → cursor 0`, va.va_get(`cursor`, -1) == 0)
 vcmd.on_key(`end`)
-check(`end → cursor 5`, va.va_get(`cursor`, -1) == 5)
+check(`end → cursor 4`, va.va_get(`cursor`, -1) == 4)
 
 // ==================== 3. ⏎ 无参命令（sys_info）执行 ====================
 print(`== 3. sys_info exec ==`)
@@ -288,52 +287,8 @@ var list ln_dk2 = vcmd.render()
 check(`disk path echo`, has_line(ln_dk2, `> disk_usage /var`))
 check(`disk path stdout`, has_line(ln_dk2, `df var`))
 
-// ==================== 5. file_delete（必需路径）input→confirm ====================
-print(`== 5. file_delete required path ==`)
-go_ready()
-ac.agent_mock_take_sent()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`cursor`, 5)
-va.va_set(`rpc_log`, list_new())
-var list rf4 = list_new()
-list_push(rf4, p.proto_field_u32(p.TAG_CODE, 0))
-list_push(rf4, p.proto_field_str(p.TAG_STDOUT, base64_encode(`deleted`)))
-inject_frame(p.MSG_RPC, 1, rf4)
-vcmd.on_key(`enter`)
-check(`file_delete → input`, stv(`view`) == `input`)
-check(`file_delete pending rpc_del`, stv(`pending_action`) == `rpc_del`)
-va.va_set(`inputbuf`, ``)
-vcmd.on_key(`enter`)
-check(`file_delete empty → browse`, stv(`view`) == `browse`)
-check(`file_delete empty msg`, str_contains(stv(`msg`), `路径不能为空`) == 1)
-vcmd.on_key(`enter`)
-va.va_set(`inputbuf`, `/remote/junk.txt`)
-vcmd.on_key(`enter`)
-check(`file_delete → confirm`, stv(`view`) == `confirm`)
-check(`file_delete pending rpc_del_confirm`, stv(`pending_action`) == `rpc_del_confirm`)
-check(`file_delete pending_arg`, stv(`pending_arg`) == `/remote/junk.txt`)
-check(`file_delete confirm_text`, str_contains(stv(`confirm_text`), `删除远端文件`) == 1)
-var list ln_cfd = vcmd.render()
-check(`file_delete confirm len == rows`, list_size(ln_cfd) == tui.tui_content_rows())
-check(`file_delete confirm shows path`, has_line(ln_cfd, `/remote/junk.txt`))
-check(`file_delete confirm shows [y]`, has_line(ln_cfd, `[y] 确认`))
-vcmd.on_key(`n`)
-check(`file_delete n → browse`, stv(`view`) == `browse`)
-check(`file_delete n msg 已取消`, stv(`msg`) == `已取消`)
-vcmd.on_key(`enter`)
-va.va_set(`inputbuf`, `/remote/junk.txt`)
-vcmd.on_key(`enter`)
-vcmd.on_key(`y`)
-check(`file_delete y → browse`, stv(`view`) == `browse`)
-check(`file_delete y msg 完成`, str_contains(stv(`msg`), `RPC 完成`) == 1)
-var list ln_dlx = vcmd.render()
-check(`file_delete echo`, has_line(ln_dlx, `> file_delete /remote/junk.txt`))
-check(`file_delete [code 0]`, has_line(ln_dlx, `[code 0]`))
-check(`file_delete stdout deleted`, has_line(ln_dlx, `deleted`))
-
-// ==================== 6. p 测延迟已移除（关键回归）====================
-print(`== 6. ping removed ==`)
+// ==================== 5. p 测延迟已移除（关键回归）====================
+print(`== 5. ping removed ==`)
 go_ready()
 ac.agent_mock_take_sent()
 va.va_ensure()
@@ -352,8 +307,8 @@ check(`p render 无 PING`, has_line(ln_np, `PING`) == 0)
 check(`hint 无 p延迟`, str_contains(vcmd.hint(), `p延迟`) == 0)
 check(`hint 无 p 测延迟`, str_contains(vcmd.hint(), `p 测延迟`) == 0)
 
-// ==================== 7. 三态 render 长度 ====================
-print(`== 7. three-state render length ==`)
+// ==================== 6. 两态 render 长度 ====================
+print(`== 6. two-state render length ==`)
 go_ready()
 va.va_ensure()
 va.va_set(`panel`, `rpc`)
@@ -368,20 +323,13 @@ check(`input state`, stv(`view`) == `input`)
 check(`input len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
 vcmd.on_key(`esc`)
 check(`esc → browse`, stv(`view`) == `browse`)
-// confirm 态（file_delete）
-va.va_set(`cursor`, 5)
-vcmd.on_key(`enter`)
-va.va_set(`inputbuf`, `/x.txt`)
-vcmd.on_key(`enter`)
-check(`confirm state`, stv(`view`) == `confirm`)
-check(`confirm len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
 // 缺席态
 ac.agent_mock_enable()
 va.va_set(`view`, `browse`)
 check(`absent len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
 
-// ==================== 8. hint() 随视图态动态生成 ====================
-print(`== 8. dynamic hint ==`)
+// ==================== 7. hint() 随视图态动态生成 ====================
+print(`== 7. dynamic hint ==`)
 // 缺席态：只给 b/r 部署提示，不列 browse 键
 ac.agent_mock_enable()
 va.va_ensure()
@@ -400,19 +348,15 @@ check(`rpc hint ↑↓选`, str_contains(h_rpc, `↑↓选`) == 1)
 check(`rpc hint 无切面板`, str_contains(h_rpc, `切面板`) == 0)
 check(`rpc hint 无 s选目录`, str_contains(h_rpc, `s选目录`) == 0)
 check(`rpc hint 无 p延迟`, str_contains(h_rpc, `p延迟`) == 0)
-// input/confirm 态覆盖 browse 键
+// input 态覆盖 browse 键
 va.va_set(`view`, `input`)
 var string h_in = vcmd.hint()
 check(`input hint 提交`, str_contains(h_in, `提交`) == 1)
 check(`input hint esc取消`, str_contains(h_in, `esc取消`) == 1)
 check(`input hint 无 ⏎执行`, str_contains(h_in, `⏎执行`) == 0)
-va.va_set(`view`, `confirm`)
-var string h_cf = vcmd.hint()
-check(`confirm hint y确认`, str_contains(h_cf, `y确认`) == 1)
-check(`confirm hint 无 ⏎执行`, str_contains(h_cf, `⏎执行`) == 0)
 
-// ==================== 9. caps gate：rpc.* 菜单过滤 ====================
-print(`== 9. caps gate ==`)
+// ==================== 8. caps gate：rpc.* 菜单过滤 ====================
+print(`== 8. caps gate ==`)
 // 精确 rpc.* caps：仅 rpc.sys_info + rpc.mem_usage → 菜单只 2 项
 var list caps_rpc = list_new()
 list_push(caps_rpc, `sync`)
@@ -435,7 +379,7 @@ var list ln_g = vcmd.render()
 check(`gate len == rows`, list_size(ln_g) == tui.tui_content_rows())
 check(`gate menu sys_info`, has_line(ln_g, `sys_info`) == 1)
 check(`gate menu no disk`, has_line(ln_g, `磁盘占用`) == 0)
-// legacy caps（仅 base64/sha256）→ RPC 全命令（fallback 6 项）
+// legacy caps（仅 base64/sha256）→ RPC 全命令（fallback 5 项，file_delete 已移除）
 var list caps_lg = list_new()
 list_push(caps_lg, `base64`)
 list_push(caps_lg, `sha256`)
@@ -443,7 +387,7 @@ go_ready_caps(caps_lg)
 va.va_ensure()
 check(`legacy caps 1`, va.va_caps_legacy() == 1)
 check(`legacy rpc ok`, va.va_family_ok(`rpc`) == 1)
-check(`legacy rpc menu 6`, list_size(va.va_rpc_menu()) == 6)
+check(`legacy rpc menu 5`, list_size(va.va_rpc_menu()) == 5)
 // rpc 族不可用（仅 sync caps，非 legacy）→ 空菜单提示
 var list caps_synconly = list_new()
 list_push(caps_synconly, `sync`)
