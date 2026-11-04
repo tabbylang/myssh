@@ -1,8 +1,8 @@
 // view_files.tb — L2 files tab（docs/02 §6.2）SFTP 远程浏览 + 传输队列，全键位。
 //
-// 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
-//   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_mouse(mp)；
-//   on_focus/on_blur/on_event。
+// 视图协议：render()→list[string]（内容行，tui_clip 已 escape-aware：CSI 序列计 0 宽且截断时透传，
+//   故可安全内嵌 SGR 反显/背景色；光标用 ▸ 标记，modeselect 待查看文件用 ▶ + 整行反显）；
+//   on_key(keyname)；on_mouse(mp)；on_focus/on_blur/on_event。
 // 依赖：tui（尺寸/强制全刷/鼠标解析）、tasks（传输快照/速度格式）、sftp（浏览同步 op + 传输流水线）、
 //   shfs（SFTP 不可用时的 shell 兜底后端：exec ls/cat）、ssh_conn（连接判定）。
 //   懒连接：on_focus 首次且 conn_is_connected==1 时决定后端（试 SFTP，失败回退 shell）。
@@ -1435,7 +1435,9 @@ function on_mouse(mp) :
         vf_move_cursor(3)
         return 1
     }
-    // 左键按下：命中 entry 行 → 目录进入 / 文件切换选中
+    // 左键按下：命中 entry 行 → 两步交互：
+    //   第1次点击（光标不在该项）→ 移动光标 + 切换选中（如同空格）；
+    //   第2次点击（光标已在该项）→ 目录进入 / 文件弹 modeselect。
     if (tui.tui_mouse_is_press(mp) == 1 && cb == 0) {
         var list entries = vf_get(`entries`, list_new())
         var int total = list_size(entries)
@@ -1447,15 +1449,22 @@ function on_mouse(mp) :
         if (idx < 0 || idx >= total) {
             return 0
         }
-        vf_set(`cursor`, idx)
+        var int cur = vf_get(`cursor`, 0)
         var dict e = list_get(entries, idx)
         var string nm = to_string(dict_get(e, `name`))
+        if (idx != cur) {
+            // 第1次点击：选中（光标移动 + 切换选择标记，与空格一致）
+            vf_set(`cursor`, idx)
+            if (nm != `..`) {
+                vf_sel_toggle(nm)
+            }
+            return 1
+        }
+        // 第2次点击（光标已在该项）：激活
         if (dict_get(e, `is_dir`) == 1) {
-            // `..` 也是目录：进入即回到父目录（vf_remote_join 会拼接为 cwd/..，sftp_realpath/shfs_realpath 归一化）
             vf_load_dir(vf_remote_join(to_string(vf_get(`cwd`, ``)), nm))
             return 1
         }
-        // 文件：与 enter 一致——弹查看模式选择（多选仍用空格，避免单击误触选择集）
         if (nm != `..`) {
             vf_open_modeselect(nm)
         }
@@ -1659,10 +1668,11 @@ function render() :
                 if (isdir == 1) {
                     disp = nm + `/`
                 }
-                if (pfile != `` && nm == pfile) {
-                    disp = `[` + disp + `]`
-                }
                 var string line = marker + sm + vf_pad(disp, 22) + vf_pad(vf_fmt_size(dict_get(e, `size`), isdir), 10) + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
+                // modeselect 态高亮：整行反显（白底），tui_clip 已 escape-aware 不计 CSI 宽度
+                if (pfile != `` && nm == pfile) {
+                    line = `\x1b[7m` + line + `\x1b[0m`
+                }
                 list_push(lines, line)
             } else {
                 list_push(lines, ``)

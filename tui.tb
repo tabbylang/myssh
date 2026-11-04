@@ -474,15 +474,17 @@ function tui_display_width(s) :
     return w
 }
 
-// tui_clip：按【显示列宽】截断/补齐到 width 列（CJK 双宽感知）
+// tui_clip：按**可见宽度**截断/补齐到 width 列。
+//   CJK 全角字符计 2 列（tui_char_width），CSI 转义序列（ESC[ ... 终止字节 0x40-0x7E）计 0 列且整段透传。
+//   截断时仍透传剩余 ESC 序列（保证 reset 不丢，避免背景色泄漏到下一行）。
 //   此前按码点数补齐会让含中文的行显示宽度超过 COLS → 终端自动换行 →
 //   末行（提示栏）换行触发整屏上滚，把顶部状态栏（[已连接]）滚出屏幕。
 function tui_clip(s, width) :
 {
     var string t = to_string(s)
     var int n = str_len(t)
-    // 纯 ASCII 快路径：显示宽度 == 码点数
-    if (str_byte_len(t) == n) {
+    // 纯 ASCII 且无 ESC 快路径：显示宽度 == 码点数
+    if (str_byte_len(t) == n && str_find(t, `\x1b`) < 0) {
         if (n > width) {
             return str_sub(t, 0, width)
         }
@@ -491,18 +493,42 @@ function tui_clip(s, width) :
         }
         return t
     }
+    // 通用路径：逐字符计宽，CSI 序列整段透传不计宽
     var string out = ``
     var int w = 0
     var int i = 0
+    var int overflow = 0
     while (i < n) {
-        var string ch = str_char_at(t, i)
-        var int cw = tui_char_width(ord(ch))
-        if (w + cw > width) {
-            i = n
+        if (str_char_at(t, i) == `\x1b` && i + 1 < n && str_char_at(t, i + 1) == `[`) {
+            // CSI：整段透传（不计可见宽度，不受 overflow 影响——保证 reset 不丢）
+            out = out + `\x1b[`
+            i = i + 2
+            var int edone = 0
+            while (i < n && edone == 0) {
+                var string ec = str_char_at(t, i)
+                out = out + ec
+                var int ecv = ord(ec)
+                i = i + 1
+                if (ecv >= 64 && ecv <= 126) {
+                    edone = 1
+                }
+            }
         } else {
-            out = out + ch
-            w = w + cw
-            i = i + 1
+            var string ch = str_char_at(t, i)
+            var int cw = tui_char_width(ord(ch))
+            if (overflow == 1) {
+                // 已超宽：跳过可见字符（ESC 序列仍在上方分支透传）
+                i = i + 1
+            } else {
+                if (w + cw > width) {
+                    overflow = 1
+                    i = i + 1
+                } else {
+                    out = out + ch
+                    w = w + cw
+                    i = i + 1
+                }
+            }
         }
     }
     if (w < width) {
