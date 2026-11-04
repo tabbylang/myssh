@@ -618,3 +618,109 @@ function config_load_named(path, name) :
     }
     return config_build_cfg(host, user, port, identity, to_string(name), list_new(), dfl, path, 0, servers, password, key_passphrase)
 }
+
+// ==================== commands 表读写（Command tab 预设 + 自定义命令）====================
+//
+// ~/.myssh/commands.json：命令控制台保存的命令列表（{name,cmd} 数组）。首次缺失时以内置预设
+// 种子写入（对应原 RPC 白名单的 shell 命令串）；用户可增删并落盘。与 servers 表独立文件、
+// 独立读写，互不影响。执行由 view_command 经 shfs_run 走 SSH exec 通道，不经 agent/RPC。
+
+var string COMMANDS_PATH_OVERRIDE = ``
+
+// config_set_commands_path：覆盖命令列表文件路径（离线单测用；空串恢复默认）
+function config_set_commands_path(path) :
+{
+    COMMANDS_PATH_OVERRIDE = to_string(path)
+    return 0
+}
+
+function config_commands_path() :
+{
+    if (str_byte_len(COMMANDS_PATH_OVERRIDE) > 0) {
+        return COMMANDS_PATH_OVERRIDE
+    }
+    return config_home() + `/.myssh/commands.json`
+}
+
+// config_command_item：构造一条命令 {name,cmd}
+function config_command_item(name, cmd) :
+{
+    var dict d = dict_new()
+    dict_set(d, `name`, to_string(name))
+    dict_set(d, `cmd`, to_string(cmd))
+    return d
+}
+
+// config_commands_default：内置预设种子（name + shell 命令串；对应 agent.sh rpc_sh 白名单）
+function config_commands_default() :
+{
+    var list out = list_new()
+    list_push(out, config_command_item(`系统概览`, `uname -a; echo; uptime`))
+    list_push(out, config_command_item(`磁盘占用`, `df -P`))
+    list_push(out, config_command_item(`内存`, `free -m 2>/dev/null || cat /proc/meminfo`))
+    list_push(out, config_command_item(`监听端口`, `netstat -tlnp 2>/dev/null || ss -tlnp 2>/dev/null || echo no-listener`))
+    list_push(out, config_command_item(`进程 Top`, `ps aux 2>/dev/null | head -n 20 || ps -ef | head -n 20`))
+    return out
+}
+
+// config_commands_save：写出命令列表（pretty 2 空格）→ 1
+function config_commands_save(cmds) :
+{
+    var string path = config_commands_path()
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var list arr = list_new()
+    if (type_of(cmds) == `list`) {
+        var int i = 0
+        while (i < list_size(cmds)) {
+            var any e = list_get(cmds, i)
+            if (type_of(e) == `dict`) {
+                list_push(arr, config_command_item(dict_get(e, `name`), dict_get(e, `cmd`)))
+            }
+            i = i + 1
+        }
+    }
+    var dict root = dict_new()
+    dict_set(root, `commands`, arr)
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_commands_load：读取命令列表 list[{name,cmd}]；文件缺失 → 写种子并返回；
+//   损坏/无 commands → 返回预设（不覆盖既有文件）。
+function config_commands_load() :
+{
+    var string path = config_commands_path()
+    if (file_exists(path) == 0) {
+        var list seed = config_commands_default()
+        config_commands_save(seed)
+        return seed
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return config_commands_default()
+    }
+    var any cv = dict_get(parsed, `commands`)
+    if (type_of(cv) != `list`) {
+        return config_commands_default()
+    }
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(cv)) {
+        var any e = list_get(cv, i)
+        if (type_of(e) == `dict` && dict_has(e, `cmd`)) {
+            var string cmd = to_string(dict_get(e, `cmd`))
+            if (str_byte_len(cmd) > 0) {
+                var string nm = ``
+                if (dict_has(e, `name`)) {
+                    nm = to_string(dict_get(e, `name`))
+                }
+                list_push(out, config_command_item(nm, cmd))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}

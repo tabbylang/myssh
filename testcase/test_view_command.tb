@@ -1,24 +1,21 @@
 // test_view_command.tb — Command tab（view_command.tb）离线单测（docs/02 §6.6）。
 // 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_view_command.tb
 //
-// 由原 test_view_agent.tb 拆分而来：Command（原 RPC 子面板）视图断言归本文件；
-//   agent_ui 纯助手 + Mirror（原同步子面板）视图断言归 test_view_mirror.tb。
-// 覆盖（纯离线；agent_client 走 AGENT_MOCK seam，无连接/无真实 channel/sftp）：
-//   1) 缺席降级页 render（指引 + b/r）+ 长度 == 内容区行 + b 部署 → deploying 页 + 非 b/r 键无副作用
-//   2) RPC 白名单命令菜单 render（label/name/参数提示/光标）+ 表头去「p 测延迟」+ 无「删除文件」+ ↑↓/home/end 导航 + x 执行
-//   3) ⏎ 无参命令（sys_info）直接执行 → mock RPC 响应尾随（echo/code/stdout）
-//   4) disk_usage（可选路径）→ input；空 buf 提交 = 全盘；带路径 echo
-//   5) **p 测延迟已移除**：p 键 no-op（不进 input、不产生 PING msg）；hint/render 均无「p延迟」
-//   6) 两态（browse/input）+ 缺席 render 长度 == 内容区行
-//   7) hint() 随视图态动态生成（browse=⏎执行…；无「切面板」「s选目录」）
-//   8) caps gate：精确 rpc.* caps → 菜单过滤；legacy fallback 全命令（5 项，无 file_delete）；rpc 族不可用 → 空菜单提示
-// 真实 agent 链路属 test_agent_client.tb（mock）+ test_agent_live.tb（真机）。
+// 重构后覆盖（纯离线；执行经 shfs mock seam，命令列表经 config 临时文件，无连接/无 agent）：
+//   1) 首次载入种子预设（5 条）+ 写盘 + render（标题/表头/预设名/光标）+ 长度 == 内容区行
+//   2) ↑↓/home/end 导航
+//   3) 选中命令 → 填入输入区（prefill + pending=run）；⏎ 执行 → shfs mock 输出尾随
+//   4) **每次执行前清空上一次响应缓冲区**（预置 junk → 执行后仅剩本次）
+//   5) 空命令执行：清缓冲 + msg 提示，不跑 shfs
+//   6) a 新增命令 → 输入区（pending=add）→ 保存入列表 + 落盘（重载可见）
+//   7) d 删除选中命令 → 列表移除 + 落盘 + 光标收敛
+//   8) 两态（browse/input）render 长度 == 内容区行；esc 取消回 browse
+//   9) hint() 随视图态动态生成
 
 use view_command as vcmd
 use agent_ui as va
-use agent_client as ac
-use agent_proto as p
-use tasks
+use shfs as hf
+use config
 use tui
 
 var int __pass = 0
@@ -54,150 +51,74 @@ function stv(key) :
     return to_string(va.va_get(key, `x`))
 }
 
-// ==================== mock 驱动辅助（复制自 test_agent_client）====================
-
-function join_lines(lines) :
+// 命令列表里是否存在某展示名
+function has_cmd_name(cmds, nm) :
 {
-    var string s = ``
     var int i = 0
-    while (i < list_size(lines)) {
-        s = s + to_string(list_get(lines, i))
+    while (i < list_size(cmds)) {
+        if (to_string(dict_get(list_get(cmds, i), `name`)) == to_string(nm)) {
+            return 1
+        }
         i = i + 1
     }
-    return s
-}
-
-var int __FID = 500
-
-function next_fid() :
-{
-    __FID = __FID + 1
-    return __FID
-}
-
-function inject_frame(mt, mid, fields) :
-{
-    var stream fr = p.proto_build_frame(mt, mid, fields)
-    var list env = p.proto_encode_envelope(next_fid(), fr)
-    ac.agent_mock_inject(join_lines(env))
     return 0
 }
 
-function inject_agent_hello() :
-{
-    var list caps = list_new()
-    list_push(caps, p.proto_field_str(p.TAG_NAME, `base64`))
-    list_push(caps, p.proto_field_str(p.TAG_NAME, `sha256`))
-    var list hf = list_new()
-    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
-    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
-    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
-    inject_frame(p.MSG_HELLO, 0, hf)
-    return 0
-}
+// 临时命令列表文件（避免污染真实 ~/.myssh/commands.json）
+var string CMDFILE = `testcase/tmp_cmds_vc.json`
 
-function go_ready() :
+// reset_store：删临时文件 → 指向它 → 复位 ST（下次载入重新种子 5 条预设）
+function reset_store() :
 {
-    ac.agent_mock_enable()
-    ac.agent_connect()
-    ac.agent_mock_deploy_done()
-    ac.agent_poll()
-    inject_agent_hello()
-    ac.agent_poll()
-    return 0
-}
-
-// 注入自定义 caps 列表的 HELLO（用于 caps gate 段：功能族 sync/task/rpc + rpc.<name>）
-function inject_hello_caps(names) :
-{
-    var list caps = list_new()
-    var int i = 0
-    while (i < list_size(names)) {
-        list_push(caps, p.proto_field_str(p.TAG_NAME, to_string(list_get(names, i))))
-        i = i + 1
+    if (file_exists(CMDFILE) == 1) {
+        file_delete(CMDFILE)
     }
-    var list hf = list_new()
-    list_push(hf, p.proto_field_u8(p.TAG_PROTO_VER, 1))
-    list_push(hf, p.proto_field_str(p.TAG_AGENT_VER, `9.9.9-test`))
-    list_push(hf, p.proto_field_list(p.TAG_CAPS, caps))
-    inject_frame(p.MSG_HELLO, 0, hf)
+    config.config_set_commands_path(CMDFILE)
+    va.va_ensure()
+    va.va_set(`cmd_loaded`, 0)
+    va.va_set(`cmd_list`, list_new())
+    va.va_set(`rpc_log`, list_new())
+    va.va_set(`panel`, `rpc`)
+    va.va_set(`view`, `browse`)
+    va.va_set(`cursor`, 0)
+    va.va_set(`msg`, ``)
+    va.va_set(`inputbuf`, ``)
+    va.va_set(`inputpos`, 0)
+    va.va_set(`pending_action`, ``)
     return 0
 }
 
-// 以自定义 caps 驱动至 READY（结构同 go_ready，仅 HELLO caps 不同）
-function go_ready_caps(names) :
-{
-    ac.agent_mock_enable()
-    ac.agent_connect()
-    ac.agent_mock_deploy_done()
-    ac.agent_poll()
-    inject_hello_caps(names)
-    ac.agent_poll()
-    return 0
-}
-
-// 固定终端尺寸 80×24 → 内容区 21 行（render 长度断言基准）
+// 固定终端尺寸 80×24 → 内容区行数（render 长度断言基准）
 var dict __sz = dict_new()
 dict_set(__sz, `cols`, 80)
 dict_set(__sz, `rows`, 24)
 tui.tui_resize(__sz)
 
-// ==================== 1. 缺席降级页 ====================
-print(`== 1. absent degrade page ==`)
-ac.agent_mock_enable()
-tasks.tasks_init()
-va.va_ensure()
-va.va_set(`view`, `browse`)
-va.va_set(`msg`, ``)
-var list ln_abs = vcmd.render()
-check(`absent len == rows`, list_size(ln_abs) == tui.tui_content_rows())
-check(`absent title`, has_line(ln_abs, `agent 扩展（缺席）`))
-check(`absent 未就绪`, has_line(ln_abs, `未就绪`))
-check(`absent shell hint`, has_line(ln_abs, `shell`))
-check(`absent files hint`, has_line(ln_abs, `files`))
-check(`absent ports hint`, has_line(ln_abs, `ports`))
-check(`absent Command 提及`, has_line(ln_abs, `白名单命令（Command）`))
-check(`absent b deploy`, has_line(ln_abs, `[b] 一键部署`))
-check(`absent r retry`, has_line(ln_abs, `[r] 重试`))
-vcmd.on_key(`b`)
-check(`b → deploying`, to_string(dict_get(ac.agent_state(), `state`)) == `deploying`)
-var list ln_dep = vcmd.render()
-check(`deploying len == rows`, list_size(ln_dep) == tui.tui_content_rows())
-check(`deploying title`, has_line(ln_dep, `部署中`))
-check(`deploying uploading`, has_line(ln_dep, `上传 agent.sh`))
-// 缺席页只响应 b/r，其余键无副作用（enter/x 不应执行 RPC）
-ac.agent_mock_enable()
-va.va_set(`view`, `browse`)
-va.va_set(`msg`, ``)
-vcmd.on_key(`enter`)
-check(`absent enter no-op view`, stv(`view`) == `browse`)
-check(`absent enter no-op msg`, stv(`msg`) == ``)
-vcmd.on_key(`x`)
-check(`absent x no-op view`, stv(`view`) == `browse`)
+// ==================== 1. 种子预设 + render ====================
+print(`== 1. seed presets + render ==`)
+reset_store()
+var list ln1 = vcmd.render()
+check(`render len == rows`, list_size(ln1) == tui.tui_content_rows())
+check(`载入后写盘`, file_exists(CMDFILE) == 1)
+check(`种子 5 条`, list_size(va.va_cmd_list()) == 5)
+check(`title 命令控制台`, has_line(ln1, `命令控制台`))
+check(`title 5 条命令`, has_line(ln1, `5 条命令`))
+check(`header 命令列表`, has_line(ln1, `命令列表`))
+check(`header a 添加`, has_line(ln1, `a 添加`))
+check(`header d 删除`, has_line(ln1, `d 删除`))
+check(`预设 系统概览`, has_line(ln1, `系统概览`))
+check(`预设 磁盘占用`, has_line(ln1, `磁盘占用`))
+check(`预设 进程 Top`, has_line(ln1, `进程 Top`))
+check(`预设命令串 df -P`, has_line(ln1, `df -P`))
+check(`光标 ▸`, has_line(ln1, `▸`))
+check(`无 RPC 白名单字样`, has_line(ln1, `RPC 白名单`) == 0)
+check(`响应分隔`, has_line(ln1, `-- 响应 --`))
+check(`无输出占位`, has_line(ln1, `（无输出）`))
 
-// ==================== 2. RPC 菜单 render + 导航 ====================
-print(`== 2. rpc menu render + nav ==`)
-go_ready()
-ac.agent_mock_take_sent()
-tasks.tasks_init()
-va.va_ensure()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`rpc_log`, list_new())
-va.va_set(`cursor`, 0)
-var list ln_menu = vcmd.render()
-check(`rpc len == rows`, list_size(ln_menu) == tui.tui_content_rows())
-check(`rpc header 白名单命令`, has_line(ln_menu, `RPC 白名单命令`))
-check(`rpc header ⏎/x 执行`, has_line(ln_menu, `⏎/x 执行`))
-check(`rpc header 无 p 测延迟`, has_line(ln_menu, `p 测延迟`) == 0)
-check(`rpc menu 系统概览`, has_line(ln_menu, `系统概览`))
-check(`rpc menu 磁盘占用`, has_line(ln_menu, `磁盘占用`))
-check(`rpc menu 无 删除文件`, has_line(ln_menu, `删除文件`) == 0)
-check(`rpc menu sys_info`, has_line(ln_menu, `sys_info`))
-check(`rpc menu disk arghint`, has_line(ln_menu, `[路径可选]`))
-check(`rpc menu 无 需路径`, has_line(ln_menu, `[需路径]`) == 0)
-check(`rpc menu cursor ▸`, has_line(ln_menu, `▸`))
-// ↑↓/home/end 导航（legacy caps → 5 条命令，cursor 0..4）
+// ==================== 2. 导航 ====================
+print(`== 2. navigation ==`)
+reset_store()
+vcmd.render()
 vcmd.on_key(`down`)
 check(`down → cursor 1`, va.va_get(`cursor`, -1) == 1)
 vcmd.on_key(`down`)
@@ -208,203 +129,207 @@ vcmd.on_key(`home`)
 check(`home → cursor 0`, va.va_get(`cursor`, -1) == 0)
 vcmd.on_key(`end`)
 check(`end → cursor 4`, va.va_get(`cursor`, -1) == 4)
+vcmd.on_key(`down`)
+check(`end 后 down 不越界`, va.va_get(`cursor`, -1) == 4)
 
-// ==================== 3. ⏎ 无参命令（sys_info）执行 ====================
-print(`== 3. sys_info exec ==`)
-go_ready()
-ac.agent_mock_take_sent()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
+// ==================== 3. 选中 → 输入区 → 执行 ====================
+print(`== 3. select → input → run ==`)
+reset_store()
+hf.shfs_mock_enable()
+hf.shfs_mock_set_stdout(`Linux host 1.2.3`)
+hf.shfs_mock_set_exit(0)
+vcmd.render()
 va.va_set(`cursor`, 0)
-va.va_set(`rpc_log`, list_new())
-var list rf1 = list_new()
-list_push(rf1, p.proto_field_u32(p.TAG_CODE, 0))
-list_push(rf1, p.proto_field_str(p.TAG_STDOUT, base64_encode(`Linux host`)))
-inject_frame(p.MSG_RPC, 1, rf1)
 vcmd.on_key(`enter`)
-check(`sys_info exec → browse`, stv(`view`) == `browse`)
-check(`sys_info msg 完成`, str_contains(stv(`msg`), `RPC 完成`) == 1)
+check(`选中 → input`, stv(`view`) == `input`)
+check(`pending run`, stv(`pending_action`) == `run`)
+check(`inputprompt 执行命令`, str_contains(stv(`inputprompt`), `执行命令`) == 1)
+check(`prefill 命令串`, stv(`inputbuf`) == `uname -a; echo; uptime`)
+check(`光标在末尾`, va.va_get(`inputpos`, -1) == str_len(`uname -a; echo; uptime`))
+var list ln_in = vcmd.render()
+check(`input len == rows`, list_size(ln_in) == tui.tui_content_rows())
+check(`input 行光标 ▉`, has_line(ln_in, `▉`))
+// ⏎ 执行
+vcmd.on_key(`enter`)
+check(`执行后回 browse`, stv(`view`) == `browse`)
+check(`shfs 收到命令`, hf.shfs_mock_lastcmd() == `uname -a; echo; uptime`)
+check(`msg 执行完成`, str_contains(stv(`msg`), `执行完成`) == 1)
 var list ln_ex = vcmd.render()
-check(`sys_info echo`, has_line(ln_ex, `> sys_info`))
-check(`sys_info [code 0]`, has_line(ln_ex, `[code 0]`))
-check(`sys_info stdout`, has_line(ln_ex, `Linux host`))
-// x 键等价执行（无参 mem_usage，cursor 2）
-go_ready()
-ac.agent_mock_take_sent()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`cursor`, 2)
-va.va_set(`rpc_log`, list_new())
-var list rf_x = list_new()
-list_push(rf_x, p.proto_field_u32(p.TAG_CODE, 0))
-list_push(rf_x, p.proto_field_str(p.TAG_STDOUT, base64_encode(`mem 42`)))
-inject_frame(p.MSG_RPC, 1, rf_x)
-vcmd.on_key(`x`)
-check(`x exec → browse`, stv(`view`) == `browse`)
-check(`x exec msg 完成`, str_contains(stv(`msg`), `RPC 完成`) == 1)
-var list ln_x = vcmd.render()
-check(`x echo mem_usage`, has_line(ln_x, `> mem_usage`))
-check(`x stdout mem 42`, has_line(ln_x, `mem 42`))
+check(`echo > 命令`, has_line(ln_ex, `> uname -a`))
+check(`[code 0]`, has_line(ln_ex, `[code 0]`))
+check(`stdout 尾随`, has_line(ln_ex, `Linux host 1.2.3`))
+hf.shfs_mock_disable()
 
-// ==================== 4. disk_usage（可选路径）====================
-print(`== 4. disk_usage optional path ==`)
-go_ready()
-ac.agent_mock_take_sent()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`cursor`, 1)
-va.va_set(`rpc_log`, list_new())
-var list rf2 = list_new()
-list_push(rf2, p.proto_field_u32(p.TAG_CODE, 0))
-list_push(rf2, p.proto_field_str(p.TAG_STDOUT, base64_encode(`df all`)))
-inject_frame(p.MSG_RPC, 1, rf2)
+// 用户补充参数：选中后在输入区尾部追加参数再执行
+reset_store()
+hf.shfs_mock_enable()
+hf.shfs_mock_set_stdout(`df var`)
+hf.shfs_mock_set_exit(0)
+vcmd.render()
+va.va_set(`cursor`, 1)      // 磁盘占用 df -P
 vcmd.on_key(`enter`)
-check(`disk → input`, stv(`view`) == `input`)
-check(`disk pending rpc_disk`, stv(`pending_action`) == `rpc_disk`)
-check(`disk inputprompt 磁盘路径`, str_contains(stv(`inputprompt`), `磁盘路径`) == 1)
-va.va_set(`inputbuf`, ``)
+vcmd.on_key(`end`)
+// 逐字符追加 " /var"（va_input_edit 处理可打印键）
+vcmd.on_key(` `)
+vcmd.on_key(`/`)
+vcmd.on_key(`v`)
+vcmd.on_key(`a`)
+vcmd.on_key(`r`)
+check(`补充参数后 inputbuf`, stv(`inputbuf`) == `df -P /var`)
 vcmd.on_key(`enter`)
-check(`disk empty → browse`, stv(`view`) == `browse`)
-var list ln_dk = vcmd.render()
-check(`disk empty echo`, has_line(ln_dk, `> disk_usage`))
-check(`disk empty stdout`, has_line(ln_dk, `df all`))
-// disk_usage 带路径
-go_ready()
-ac.agent_mock_take_sent()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`cursor`, 1)
-va.va_set(`rpc_log`, list_new())
-var list rf3 = list_new()
-list_push(rf3, p.proto_field_u32(p.TAG_CODE, 0))
-list_push(rf3, p.proto_field_str(p.TAG_STDOUT, base64_encode(`df var`)))
-inject_frame(p.MSG_RPC, 1, rf3)
-vcmd.on_key(`enter`)
-va.va_set(`inputbuf`, `/var`)
-vcmd.on_key(`enter`)
-check(`disk path → browse`, stv(`view`) == `browse`)
-var list ln_dk2 = vcmd.render()
-check(`disk path echo`, has_line(ln_dk2, `> disk_usage /var`))
-check(`disk path stdout`, has_line(ln_dk2, `df var`))
+check(`带参执行 shfs 命令`, hf.shfs_mock_lastcmd() == `df -P /var`)
+var list ln_arg = vcmd.render()
+check(`带参 echo`, has_line(ln_arg, `> df -P /var`))
+check(`带参 stdout`, has_line(ln_arg, `df var`))
+hf.shfs_mock_disable()
 
-// ==================== 5. p 测延迟已移除（关键回归）====================
-print(`== 5. ping removed ==`)
-go_ready()
-ac.agent_mock_take_sent()
-va.va_ensure()
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
+// ==================== 4. 每次执行前清空响应缓冲区 ====================
+print(`== 4. clear buffer before exec ==`)
+reset_store()
+// 预置上一次的响应 junk
+va.va_set(`rpc_log`, list_new())
+va.va_append_rpc(`OLD JUNK LINE 1`)
+va.va_append_rpc(`OLD JUNK LINE 2`)
+check(`预置 junk 存在`, list_size(va.va_get(`rpc_log`, list_new())) == 2)
+hf.shfs_mock_enable()
+hf.shfs_mock_set_stdout(`FRESH OUTPUT`)
+hf.shfs_mock_set_exit(0)
+vcmd.render()
 va.va_set(`cursor`, 0)
+vcmd.on_key(`enter`)
+vcmd.on_key(`enter`)
+var any rl = va.va_get(`rpc_log`, list_new())
+check(`执行后 junk 已清`, has_line(rl, `OLD JUNK`) == 0)
+check(`执行后仅本次输出`, has_line(rl, `FRESH OUTPUT`) == 1)
+check(`执行后含 echo`, has_line(rl, `> uname -a`) == 1)
+hf.shfs_mock_disable()
+
+// ==================== 5. 空命令 ====================
+print(`== 5. empty command ==`)
+reset_store()
+hf.shfs_mock_enable()
+hf.shfs_mock_set_stdout(`SHOULD NOT RUN`)
 va.va_set(`rpc_log`, list_new())
-va.va_set(`msg`, ``)
-// p 键在 browse 态应为 no-op：不进 input、不产生 PING msg、不改 cursor
+va.va_append_rpc(`STALE`)
+va.va_set(`view`, `input`)
+va.va_set(`pending_action`, `run`)
+va.va_set(`inputbuf`, `   `)
+vcmd.on_key(`enter`)
+check(`空命令回 browse`, stv(`view`) == `browse`)
+check(`空命令 msg`, str_contains(stv(`msg`), `空命令`) == 1)
+check(`空命令清了缓冲`, has_line(va.va_get(`rpc_log`, list_new()), `STALE`) == 0)
+check(`空命令未跑 shfs`, hf.shfs_mock_lastcmd() == ``)
+hf.shfs_mock_disable()
+
+// ==================== 6. 新增命令 ====================
+print(`== 6. add command ==`)
+reset_store()
+vcmd.render()
+check(`新增前 5 条`, list_size(va.va_cmd_list()) == 5)
+vcmd.on_key(`a`)
+check(`a → input`, stv(`view`) == `input`)
+check(`a pending add`, stv(`pending_action`) == `add`)
+check(`a inputprompt 新命令`, str_contains(stv(`inputprompt`), `新命令`) == 1)
+check(`a 空 inputbuf`, stv(`inputbuf`) == ``)
+// 输入 `uptime -p`
+vcmd.on_key(`u`)
 vcmd.on_key(`p`)
-check(`p no-op view browse`, stv(`view`) == `browse`)
-check(`p no-op msg (无 PING)`, str_contains(stv(`msg`), `PING`) == 0)
-check(`p no-op cursor 0`, va.va_get(`cursor`, -1) == 0)
-var list ln_np = vcmd.render()
-check(`p render 无 PING`, has_line(ln_np, `PING`) == 0)
-check(`hint 无 p延迟`, str_contains(vcmd.hint(), `p延迟`) == 0)
-check(`hint 无 p 测延迟`, str_contains(vcmd.hint(), `p 测延迟`) == 0)
+vcmd.on_key(`t`)
+vcmd.on_key(`i`)
+vcmd.on_key(`m`)
+vcmd.on_key(`e`)
+vcmd.on_key(` `)
+vcmd.on_key(`-`)
+vcmd.on_key(`p`)
+check(`add inputbuf`, stv(`inputbuf`) == `uptime -p`)
+vcmd.on_key(`enter`)
+check(`add 回 browse`, stv(`view`) == `browse`)
+check(`add 后 6 条`, list_size(va.va_cmd_list()) == 6)
+check(`add 派生名 uptime`, has_cmd_name(va.va_cmd_list(), `uptime`) == 1)
+check(`add msg 已保存`, str_contains(stv(`msg`), `已保存`) == 1)
+check(`add 光标移到新项`, va.va_get(`cursor`, -1) == 5)
+var list ln_add = vcmd.render()
+check(`add render 6 条命令`, has_line(ln_add, `6 条命令`))
+check(`add render 显示 uptime -p`, has_line(ln_add, `uptime -p`))
+// 落盘验证：重载（cmd_loaded=0）后仍在
+va.va_set(`cmd_loaded`, 0)
+va.va_set(`cmd_list`, list_new())
+vcmd.render()
+check(`重载后仍 6 条`, list_size(va.va_cmd_list()) == 6)
+check(`重载后含 uptime`, has_cmd_name(va.va_cmd_list(), `uptime`) == 1)
 
-// ==================== 6. 两态 render 长度 ====================
-print(`== 6. two-state render length ==`)
-go_ready()
-va.va_ensure()
-va.va_set(`panel`, `rpc`)
-va.va_set(`rpc_log`, list_new())
-va.va_set(`view`, `browse`)
-va.va_set(`cursor`, 0)
+// ==================== 7. 删除命令 ====================
+print(`== 7. delete command ==`)
+reset_store()
+vcmd.render()
+va.va_set(`cursor`, 1)      // 磁盘占用
+vcmd.on_key(`d`)
+check(`删除后 4 条`, list_size(va.va_cmd_list()) == 4)
+check(`删除 磁盘占用 已移除`, has_cmd_name(va.va_cmd_list(), `磁盘占用`) == 0)
+check(`删除 msg`, str_contains(stv(`msg`), `已删除`) == 1)
+check(`删除后光标收敛到 1`, va.va_get(`cursor`, -1) == 1)
+// 落盘验证
+va.va_set(`cmd_loaded`, 0)
+va.va_set(`cmd_list`, list_new())
+vcmd.render()
+check(`删除已落盘（重载 4 条）`, list_size(va.va_cmd_list()) == 4)
+// 删到空：光标收敛到 0，render 显示空提示
+reset_store()
+vcmd.render()
+vcmd.on_key(`d`)
+vcmd.on_key(`d`)
+vcmd.on_key(`d`)
+vcmd.on_key(`d`)
+vcmd.on_key(`d`)
+check(`删空后 0 条`, list_size(va.va_cmd_list()) == 0)
+check(`删空后光标 0`, va.va_get(`cursor`, -1) == 0)
+var list ln_empty = vcmd.render()
+check(`空列表提示 a 添加`, has_line(ln_empty, `无保存的命令`) == 1)
+check(`空列表 len == rows`, list_size(ln_empty) == tui.tui_content_rows())
+// 空列表删除 no-op
+vcmd.on_key(`d`)
+check(`空列表 d no-op msg`, str_contains(stv(`msg`), `无命令可删`) == 1)
+
+// ==================== 8. 两态 render 长度 + esc ====================
+print(`== 8. two-state length + esc ==`)
+reset_store()
+vcmd.render()
 check(`browse len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
-// input 态（disk_usage 可选路径）
-va.va_set(`cursor`, 1)
+va.va_set(`cursor`, 0)
 vcmd.on_key(`enter`)
 check(`input state`, stv(`view`) == `input`)
 check(`input len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
 vcmd.on_key(`esc`)
 check(`esc → browse`, stv(`view`) == `browse`)
-// 缺席态
-ac.agent_mock_enable()
-va.va_set(`view`, `browse`)
-check(`absent len == rows`, list_size(vcmd.render()) == tui.tui_content_rows())
+check(`esc msg 已取消`, str_contains(stv(`msg`), `已取消`) == 1)
+// a 输入态 esc 取消
+vcmd.on_key(`a`)
+check(`a → input`, stv(`view`) == `input`)
+vcmd.on_key(`esc`)
+check(`add esc → browse`, stv(`view`) == `browse`)
+check(`add esc 未新增`, list_size(va.va_cmd_list()) == 5)
 
-// ==================== 7. hint() 随视图态动态生成 ====================
-print(`== 7. dynamic hint ==`)
-// 缺席态：只给 b/r 部署提示，不列 browse 键
-ac.agent_mock_enable()
-va.va_ensure()
+// ==================== 9. hint() 动态 ====================
+print(`== 9. dynamic hint ==`)
+reset_store()
 va.va_set(`view`, `browse`)
-var string h_abs = vcmd.hint()
-check(`absent hint 部署`, str_contains(h_abs, `部署`) == 1)
-check(`absent hint 重试`, str_contains(h_abs, `重试`) == 1)
-check(`absent hint 无 ⏎执行`, str_contains(h_abs, `⏎执行`) == 0)
-// 就绪 browse：Command 固定执行键，无「切面板」「s选目录」
-go_ready()
-va.va_ensure()
-va.va_set(`view`, `browse`)
-var string h_rpc = vcmd.hint()
-check(`rpc hint ⏎执行`, str_contains(h_rpc, `⏎执行`) == 1)
-check(`rpc hint ↑↓选`, str_contains(h_rpc, `↑↓选`) == 1)
-check(`rpc hint 无切面板`, str_contains(h_rpc, `切面板`) == 0)
-check(`rpc hint 无 s选目录`, str_contains(h_rpc, `s选目录`) == 0)
-check(`rpc hint 无 p延迟`, str_contains(h_rpc, `p延迟`) == 0)
-// input 态覆盖 browse 键
+var string h_b = vcmd.hint()
+check(`browse hint ⏎/x执行`, str_contains(h_b, `⏎/x执行`) == 1)
+check(`browse hint a添加`, str_contains(h_b, `a添加`) == 1)
+check(`browse hint d删除`, str_contains(h_b, `d删除`) == 1)
+check(`browse hint ↑↓选`, str_contains(h_b, `↑↓选`) == 1)
 va.va_set(`view`, `input`)
-var string h_in = vcmd.hint()
-check(`input hint 提交`, str_contains(h_in, `提交`) == 1)
-check(`input hint esc取消`, str_contains(h_in, `esc取消`) == 1)
-check(`input hint 无 ⏎执行`, str_contains(h_in, `⏎执行`) == 0)
-
-// ==================== 8. caps gate：rpc.* 菜单过滤 ====================
-print(`== 8. caps gate ==`)
-// 精确 rpc.* caps：仅 rpc.sys_info + rpc.mem_usage → 菜单只 2 项
-var list caps_rpc = list_new()
-list_push(caps_rpc, `sync`)
-list_push(caps_rpc, `task`)
-list_push(caps_rpc, `rpc`)
-list_push(caps_rpc, `rpc.sys_info`)
-list_push(caps_rpc, `rpc.mem_usage`)
-go_ready_caps(caps_rpc)
-va.va_ensure()
-check(`gate not legacy`, va.va_caps_legacy() == 0)
-check(`gate rpc ok`, va.va_family_ok(`rpc`) == 1)
-check(`gate rpc menu 2`, list_size(va.va_rpc_menu()) == 2)
-check(`gate rpc supports sys_info`, va.va_rpc_supported(`sys_info`) == 1)
-check(`gate rpc no disk`, va.va_rpc_supported(`disk_usage`) == 0)
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`cursor`, 0)
-va.va_set(`rpc_log`, list_new())
-var list ln_g = vcmd.render()
-check(`gate len == rows`, list_size(ln_g) == tui.tui_content_rows())
-check(`gate menu sys_info`, has_line(ln_g, `sys_info`) == 1)
-check(`gate menu no disk`, has_line(ln_g, `磁盘占用`) == 0)
-// legacy caps（仅 base64/sha256）→ RPC 全命令（fallback 5 项，file_delete 已移除）
-var list caps_lg = list_new()
-list_push(caps_lg, `base64`)
-list_push(caps_lg, `sha256`)
-go_ready_caps(caps_lg)
-va.va_ensure()
-check(`legacy caps 1`, va.va_caps_legacy() == 1)
-check(`legacy rpc ok`, va.va_family_ok(`rpc`) == 1)
-check(`legacy rpc menu 5`, list_size(va.va_rpc_menu()) == 5)
-// rpc 族不可用（仅 sync caps，非 legacy）→ 空菜单提示
-var list caps_synconly = list_new()
-list_push(caps_synconly, `sync`)
-go_ready_caps(caps_synconly)
-va.va_ensure()
-check(`sync-only not legacy`, va.va_caps_legacy() == 0)
-check(`sync-only rpc not ok`, va.va_family_ok(`rpc`) == 0)
-check(`sync-only rpc menu 0`, list_size(va.va_rpc_menu()) == 0)
-va.va_set(`view`, `browse`)
-va.va_set(`panel`, `rpc`)
-va.va_set(`rpc_log`, list_new())
-var list ln_nr = vcmd.render()
-check(`no-rpc len == rows`, list_size(ln_nr) == tui.tui_content_rows())
-check(`no-rpc 未提供提示`, has_line(ln_nr, `agent 未提供 RPC 命令`) == 1)
+var string h_i = vcmd.hint()
+check(`input hint ⏎提交`, str_contains(h_i, `⏎提交`) == 1)
+check(`input hint esc取消`, str_contains(h_i, `esc取消`) == 1)
+check(`input hint 无 ⏎/x执行`, str_contains(h_i, `⏎/x执行`) == 0)
 
 // ==================== 清理 ====================
-ac.agent_mock_disable()
+hf.shfs_mock_disable()
+config.config_set_commands_path(``)
+if (file_exists(CMDFILE) == 1) {
+    file_delete(CMDFILE)
+}
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

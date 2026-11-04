@@ -25,7 +25,7 @@ use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.5-m7`
+const string MYSSH_VERSION = `0.7.7-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 

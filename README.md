@@ -32,9 +32,9 @@ myssh user@server
 - **tasks** — 本地与远端后台任务统一注册表：任务列表、日志尾随查看、终止（本地传输/转发置 stop_flag，远端 agent 任务发 TASK_STOP）；`n` 新建远端命令（经 agent 后台执行，即时入列表）。
 - **ports** — 端口转发规则管理：本地转发（-L）、远程转发（-R）、动态 SOCKS5 转发（-D），实时连接与字节统计。
 - **mirror** — 本地 ⇄ 远端目录镜像/同步：选目录、diff 预览（新增/修改/删除/冲突）、切模式（双向/镜像上传/镜像下载）、确认应用（分块传输 + 断点续传）。
-- **command** — RPC 白名单命令菜单：`↑↓` 选、`⏎`/`x` 执行（系统概览/磁盘/内存/监听/进程），需参命令进行输入收集，响应尾随显示。
+- **command** — 命令控制台：可保存的命令列表（预设 + 用户自定义，存于 `~/.myssh/commands.json`）。`↑↓` 选、`⏎`/`x` 把选中命令填入输入区（可补充参数）、`a` 添加、`d` 删除；回车经 SSH exec 通道（`shfs_run`）同步执行任意 shell 命令，exit code + stdout/stderr 尾随显示，**每次执行前清空上一次响应缓冲区**。不依赖 agent，SSH 已连接即可用。
 
-> **agent 已下沉为底层技术架构（非用户可见功能）**：`agent_client` / `agent_proto` / `agent.sh` 作为基础设施，为 Mirror（目录同步）、Command（RPC）、Tasks `n`（远端命令）三处提供能力；**SSH 连接建立即自动后台部署/连接 agent**（无需打开 Mirror/Command tab），连接延迟（ping）常驻标题栏 `[已连接]` 后、每 5 秒自动刷新。agent 缺席时 Mirror/Command tab 优雅降级为部署指引页（`b` 一键部署 / `r` 重试），其余四 tab 完全不受影响。
+> **agent 已下沉为底层技术架构（非用户可见功能）**：`agent_client` / `agent_proto` / `agent.sh` 作为基础设施，为 Mirror（目录同步）、Tasks `n`（远端后台命令）两处提供能力；**SSH 连接建立即自动后台部署/连接 agent**（无需打开 Mirror tab），连接延迟（ping）常驻标题栏 `[已连接]` 后、每 5 秒自动刷新。agent 缺席时 Mirror tab 优雅降级为部署指引页（`b` 一键部署 / `r` 重试），其余 tab 完全不受影响。**Command tab 自 M7.4 起不再经 agent/RPC**——改为经 SSH exec 通道直接执行命令列表中保存的任意命令，故不随 agent 缺席而降级。
 
 ## 实现边界声明
 
@@ -54,7 +54,7 @@ myssh user@server
 | Linux x86-64 | 构建路径就绪 | 提供 `build.sh`（WSL2）；纯 `.tb` 无平台分支，运行面 = Tabby VM；双平台 live E2E 为 M7 验收目标，待有凭据环境实跑 |
 | macOS | 待工具链就绪 | 加密障碍已随内置原语消失，仅待 Tabby 工具链在 macOS 就绪即可加入（见 [docs/05](docs/05-Tabby需求说明.md) macOS 条目） |
 
-> **agent 扩展协议**要求远端服务器具备 POSIX sh（`agent.sh` 为纯 POSIX sh 哑执行器）。Windows 服务器无 POSIX sh → Mirror / Command tab 优雅降级为部署指引页，其余四 tab 完全可用。
+> **agent 扩展协议**要求远端服务器具备 POSIX sh（`agent.sh` 为纯 POSIX sh 哑执行器）。Windows 服务器无 POSIX sh → Mirror tab 优雅降级为部署指引页；Command tab 经 SSH exec 通道由服务器登录 shell 执行命令（不需部署 agent.sh），其余 tab 完全可用。
 
 ## 构建与安装
 

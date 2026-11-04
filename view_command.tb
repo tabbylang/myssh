@@ -1,101 +1,187 @@
-// view_command.tb — L2 Command tab（docs/02 §6.6）：白名单远程命令控制台。
+// view_command.tb — L2 Command tab（docs/02 §6.6）：远程命令控制台（预设 + 自定义命令）。
 //
-// 由原 agent「RPC」子面板（agent_panel_rpc）升为顶级 tab；agent 下沉为底层技术架构后，
-//   本视图经 agent_client（基础设施）访问 RPC 高层 op，不再经协调器 view_agent。
-// 职责：browse 态即「命令选择菜单」（↑↓ 选、⏎/x 执行）；无参命令选中即执行；可选参数命令进 input
-//   收集参数（disk_usage 可选路径）。响应（code + stdout）尾随到环形日志（agent_ui.va_append_rpc）。
-//   命令菜单表（agent_ui.va_rpc_menu）与 caps 过滤在基座层。
-// 偏离记录（承原 RPC 面板）：①RPC 由「行输入自由命令」改为「白名单选择菜单」（选择比输入更直观、
-//   防 typo）；可选参数命令仍经 input 收集参数；②**移除 p 测延迟**——ping 已上移到标题栏（main.status_text，
-//   每 5 秒自动刷新），不再占用面板按键；③**移除 file_delete「删除文件」命令**（M7.2）——原需 confirm
-//   二次确认的破坏性命令不再经 Command tab 暴露，故 confirm 态一并移除，视图收敛为 browse/input 两态。
+// 由原「RPC 白名单选择菜单」重构为「可保存的命令列表」：命令列表作为预设保存，用户可增删；
+//   选中命令 → 填入输入区（可补充参数）→ ⏎ 自行执行。执行经 shfs_run（SSH exec 通道）同步跑
+//   任意 shell 命令串，回显 exit code + stdout/stderr 到环形响应日志；**每次执行前清空上一次
+//   的响应缓冲区**（rpc_log）。
+// 不再依赖 agent/RPC 白名单：只要 SSH 已连接即可执行任意命令（未连接时 shfs_run 优雅失败并回显错误）。
+//   故 agent_ui 的 va_rpc_menu/caps 过滤一族不再被本视图消费（保留在基座供协议层/回归用）。
+// 命令列表持久化于 ~/.myssh/commands.json（config 层读写；首次缺失以内置预设种子写入），
+//   载入后缓存于 agent_ui.ST.cmd_list（与 rpc_log 同为持久键，不随 va_reset_view 重置）。
 //
 // 视图协议：render()→list[string]（纯文本内容行，无 SGR；光标 ▸ / 输入光标 ▉）；on_key(keyname)；
 //   on_focus/on_blur/on_event；hint()→当前视图态对应的底部按键说明（main.tab_hint 委托）。
 //   两态（browse|input）渲染长度恒等于 tui_content_rows()。
-// 依赖：tui（尺寸/强制全刷）、agent_ui（共享状态 ST + RPC 菜单表/日志助手 + 降级页 + 行编辑）、
-//   agent_client（RPC 高层 op + 会话快照）。
+// 依赖：tui（尺寸/强制全刷）、agent_ui（共享状态 ST + 行编辑 + 响应日志助手 + 光标移动）、
+//   shfs（同步 exec 执行）、config（命令列表持久化）。
 // 状态：与 Mirror tab 共用 agent_ui.ST 单一真源；on_focus 经 va_reset_view(`rpc`) 重置 transient
-//   并固定 panel 身份（使 va_move_cursor 取 rpc_menu 的 total）。持久键 rpc_log 不在重置范围内。
+//   并固定 panel 身份（使 va_move_cursor 取 cmd_list 的 total）。持久键 cmd_list/rpc_log 不在重置范围内。
 
 use tui
 use agent_ui as va
-use agent_client as ac
+use shfs as hf
+use config
 
-// ==================== 动作 ====================
+const int VC_EXEC_TIMEOUT = 20000      // shfs_run 同步执行超时（ms）
 
-// vc_do_rpc_id：按 cmd_id + argv 执行 RPC，响应尾随（`> 显示名` / `[code N]` / stdout）
-function vc_do_rpc_id(cid, argv, echo) :
+// ==================== 命令列表（ST 缓存 + config 持久化）====================
+
+// vc_ensure_cmds：惰性从 config 载入命令列表到 ST（仅首次；此后增删就地更新并落盘）
+function vc_ensure_cmds() :
 {
-    va.va_append_rpc(`> ` + to_string(echo))
-    var any resp = ac.agent_rpc(to_int(cid), argv)
-    if (type_of(resp) == `notfound`) {
-        va.va_append_rpc(`[无响应/超时]`)
-        va.va_set(`msg`, `RPC 无响应`)
+    if (to_int(va.va_get(`cmd_loaded`, 0)) == 1) {
         return 0
     }
-    va.va_append_rpc(`[code ` + to_string(dict_get(resp, `code`)) + `]`)
-    va.va_append_rpc(to_string(dict_get(resp, `stdout`)))
-    va.va_set(`msg`, `RPC 完成：` + to_string(echo))
+    va.va_set(`cmd_list`, config.config_commands_load())
+    va.va_set(`cmd_loaded`, 1)
     return 0
 }
 
-// vc_open_arg_input：需参命令 → 置 input 态收集参数（pending_action 由 vc_input_submit 分派）
-function vc_open_arg_input(action, prompt) :
+// vc_cmds：当前命令列表 list[{name,cmd}]（确保已载入）
+function vc_cmds() :
 {
+    vc_ensure_cmds()
+    return va.va_cmd_list()
+}
+
+// vc_save_cmds：把当前 ST 命令列表落盘
+function vc_save_cmds() :
+{
+    config.config_commands_save(va.va_cmd_list())
+    return 0
+}
+
+// vc_derive_name：由命令串派生展示名（首个空格前 token；过长截断到 24 码点）
+function vc_derive_name(cmd) :
+{
+    var string t = str_trim(to_string(cmd))
+    var list sp = va.va_split_first_space(t)
+    var string head = to_string(list_get(sp, 0))
+    if (str_len(head) > 24) {
+        head = str_sub(head, 0, 24)
+    }
+    return head
+}
+
+// ==================== 动作 ====================
+
+// vc_run_cmd：清空响应缓冲区 → 回显命令 → shfs_run 同步执行 → 尾随 code/stdout/stderr
+function vc_run_cmd(cmdstr) :
+{
+    var string cmd = str_trim(to_string(cmdstr))
+    va.va_set(`rpc_log`, list_new())      // 每次执行前清空上一次的缓冲区
+    if (cmd == ``) {
+        va.va_set(`msg`, `空命令，未执行`)
+        return 0
+    }
+    va.va_append_rpc(`> ` + cmd)
+    var any r = hf.shfs_run(cmd, VC_EXEC_TIMEOUT)
+    if (type_of(r) == `notfound`) {
+        va.va_append_rpc(`[执行失败] ` + hf.shfs_last_error())
+        va.va_set(`msg`, `执行失败`)
+        return 0
+    }
+    if (dict_has(r, `error`)) {
+        va.va_append_rpc(`[超时/中断]`)
+        va.va_set(`msg`, `执行超时`)
+        return 0
+    }
+    var int code = to_int(dict_get(r, `exit_status`))
+    va.va_append_rpc(`[code ` + to_string(code) + `]`)
+    var string out = stream_to_str(dict_get(r, `stdout`))
+    if (str_byte_len(out) > 0) {
+        va.va_append_rpc(out)
+    }
+    if (dict_has(r, `stderr`)) {
+        var string err = stream_to_str(dict_get(r, `stderr`))
+        if (str_byte_len(err) > 0) {
+            va.va_append_rpc(err)
+        }
+    }
+    va.va_set(`msg`, `执行完成：` + cmd)
+    return 0
+}
+
+// vc_select：选中光标处命令 → 填入输入区（可补充参数）→ ⏎ 执行
+function vc_select() :
+{
+    var list cmds = vc_cmds()
+    var int cur = to_int(va.va_get(`cursor`, 0))
+    if (cur < 0 || cur >= list_size(cmds)) {
+        va.va_set(`msg`, `无命令可选`)
+        return 0
+    }
+    var dict item = list_get(cmds, cur)
+    var string cmd = to_string(dict_get(item, `cmd`))
     va.va_set(`view`, `input`)
-    va.va_set(`inputprompt`, to_string(prompt))
-    va.va_set(`inputbuf`, ``)
-    va.va_set(`inputpos`, 0)
-    va.va_set(`pending_action`, to_string(action))
+    va.va_set(`inputprompt`, `执行命令（可补充参数）`)
+    va.va_set(`inputbuf`, cmd)
+    va.va_set(`inputpos`, str_len(cmd))
+    va.va_set(`pending_action`, `run`)
     va.va_set(`msg`, ``)
     return 0
 }
 
-// vc_run_selected：执行光标处命令——无参直接跑；可选参数进 input 收集
-function vc_run_selected() :
+// vc_open_add：新增命令 → 空输入区（⏎ 保存）
+function vc_open_add() :
 {
-    var list menu = va.va_rpc_menu()
-    var int cur = to_int(va.va_get(`cursor`, 0))
-    if (cur < 0 || cur >= list_size(menu)) {
-        va.va_set(`msg`, `无可用 RPC 命令`)
-        return 0
-    }
-    var dict item = list_get(menu, cur)
-    var string name = to_string(dict_get(item, `name`))
-    var int id = to_int(dict_get(item, `id`))
-    var string argmode = to_string(dict_get(item, `argmode`))
-    if (argmode == `optional`) {
-        return vc_open_arg_input(`rpc_disk`, `磁盘路径（回车=全盘 df -P）`)
-    }
-    return vc_do_rpc_id(id, list_new(), name)
+    va.va_set(`view`, `input`)
+    va.va_set(`inputprompt`, `新命令（回车保存）`)
+    va.va_set(`inputbuf`, ``)
+    va.va_set(`inputpos`, 0)
+    va.va_set(`pending_action`, `add`)
+    va.va_set(`msg`, ``)
+    return 0
 }
 
-// vc_do_disk：disk_usage（path 空=全盘）——rpc_disk input 提交时调用
-function vc_do_disk(path) :
+// vc_add_submit：把输入区命令串存为新命令（展示名自动派生）并落盘
+function vc_add_submit(cmd) :
 {
-    var string p = str_trim(to_string(path))
-    var list argv = list_new()
-    var string echo = `disk_usage`
-    if (p != ``) {
-        list_push(argv, p)
-        echo = `disk_usage ` + p
+    var string c = str_trim(to_string(cmd))
+    if (c == ``) {
+        va.va_set(`msg`, `空命令，未保存`)
+        return 0
     }
-    return vc_do_rpc_id(ac.RPC_DISK_USAGE, argv, echo)
+    var list cmds = vc_cmds()
+    var string nm = vc_derive_name(c)
+    list_push(cmds, config.config_command_item(nm, c))
+    va.va_set(`cmd_list`, cmds)
+    vc_save_cmds()
+    va.va_set(`cursor`, list_size(cmds) - 1)
+    va.va_set(`msg`, `已保存：` + nm)
+    return 0
+}
+
+// vc_delete_selected：删除光标处命令并落盘（光标收敛到有效范围）
+function vc_delete_selected() :
+{
+    var list cmds = vc_cmds()
+    var int cur = to_int(va.va_get(`cursor`, 0))
+    if (cur < 0 || cur >= list_size(cmds)) {
+        va.va_set(`msg`, `无命令可删`)
+        return 0
+    }
+    var dict item = list_get(cmds, cur)
+    var string nm = to_string(dict_get(item, `name`))
+    list_remove(cmds, cur)
+    va.va_set(`cmd_list`, cmds)
+    vc_save_cmds()
+    if (cur >= list_size(cmds)) {
+        cur = list_size(cmds) - 1
+    }
+    if (cur < 0) {
+        cur = 0
+    }
+    va.va_set(`cursor`, cur)
+    va.va_set(`msg`, `已删除：` + nm)
+    return 0
 }
 
 // ==================== 键处理 ====================
 
 function vc_key_browse(kn) :
 {
-    var dict ast = ac.agent_state()
-    var string state = to_string(dict_get(ast, `state`))
-    if (state != `ready`) {
-        if (kn == `b` || kn == `r`) {
-            return va.va_force_connect()
-        }
-        return 0
-    }
+    vc_ensure_cmds()
     if (kn == `up`) {
         return va.va_move_cursor(-1)
     }
@@ -107,9 +193,9 @@ function vc_key_browse(kn) :
         return 0
     }
     if (kn == `end`) {
-        var list menu = va.va_rpc_menu()
-        if (list_size(menu) > 0) {
-            va.va_set(`cursor`, list_size(menu) - 1)
+        var list cmds = vc_cmds()
+        if (list_size(cmds) > 0) {
+            va.va_set(`cursor`, list_size(cmds) - 1)
         }
         return 0
     }
@@ -120,22 +206,30 @@ function vc_key_browse(kn) :
         return va.va_move_cursor(va.va_page_rows())
     }
     if (kn == `enter` || kn == `x`) {
-        return vc_run_selected()
+        return vc_select()
+    }
+    if (kn == `a`) {
+        return vc_open_add()
+    }
+    if (kn == `d`) {
+        return vc_delete_selected()
     }
     return 0
 }
 
-// vc_input_submit：行输入 ⏎ 提交 → 按 pending_action 分派
+// vc_input_submit：行输入 ⏎ 提交 → 按 pending_action 分派（run=执行 / add=保存）
 function vc_input_submit() :
 {
     var string action = to_string(va.va_get(`pending_action`, ``))
-    var string buf = str_trim(to_string(va.va_get(`inputbuf`, ``)))
+    var string buf = to_string(va.va_get(`inputbuf`, ``))
     va.va_set(`view`, `browse`)
     va.va_set(`inputbuf`, ``)
     va.va_set(`inputpos`, 0)
-    // rpc_disk：disk_usage 可选路径，空 buf 合法（=全盘）
-    if (action == `rpc_disk`) {
-        return vc_do_disk(buf)
+    if (action == `run`) {
+        return vc_run_cmd(buf)
+    }
+    if (action == `add`) {
+        return vc_add_submit(buf)
     }
     return 0
 }
@@ -144,7 +238,7 @@ function vc_key_input(kn) :
 {
     if (kn == `esc`) {
         va.va_set(`view`, `browse`)
-        va.va_set(`msg`, `已取消输入`)
+        va.va_set(`msg`, `已取消`)
         return 0
     }
     if (kn == `enter`) {
@@ -157,11 +251,11 @@ function vc_key_input(kn) :
 
 function vc_render_body(body, bodyrows) :
 {
-    var list menu = va.va_rpc_menu()
-    var int total = list_size(menu)
-    list_push(body, `RPC 白名单命令（↑↓ 选 · ⏎/x 执行）`)
+    var list cmds = vc_cmds()
+    var int total = list_size(cmds)
+    list_push(body, `命令列表（↑↓ 选 · ⏎/x 执行 · a 添加 · d 删除）`)
     if (total == 0) {
-        list_push(body, `  （agent 未提供 RPC 命令）`)
+        list_push(body, `  （无保存的命令，按 a 添加）`)
     } else {
         var int cur = to_int(va.va_get(`cursor`, 0))
         if (cur >= total) {
@@ -173,19 +267,14 @@ function vc_render_body(body, bodyrows) :
         va.va_set(`cursor`, cur)
         var int i = 0
         while (i < total) {
-            var dict item = list_get(menu, i)
+            var dict item = list_get(cmds, i)
             var string marker = ` `
             if (i == cur) {
                 marker = `▸`
             }
-            var string label = to_string(dict_get(item, `label`))
-            var string name = to_string(dict_get(item, `name`))
-            var string argmode = to_string(dict_get(item, `argmode`))
-            var string arghint = ``
-            if (argmode == `optional`) {
-                arghint = `[路径可选]`
-            }
-            list_push(body, marker + ` ` + va.va_pad(label, 10) + va.va_pad(name, 13) + arghint)
+            var string nm = to_string(dict_get(item, `name`))
+            var string cmd = to_string(dict_get(item, `cmd`))
+            list_push(body, marker + ` ` + va.va_pad(nm, 12) + cmd)
             i = i + 1
         }
     }
@@ -223,14 +312,11 @@ function render() :
 {
     va.va_ensure()
     va.va_set(`panel`, `rpc`)
+    vc_ensure_cmds()
     var int crows = tui.tui_content_rows()
-    var dict ast = ac.agent_state()
-    var string state = to_string(dict_get(ast, `state`))
-    if (state != `ready`) {
-        return va.va_render_notready(ast, crows)
-    }
+    var list cmds = vc_cmds()
     var list lines = list_new()
-    list_push(lines, va.va_title(ast))
+    list_push(lines, `命令控制台（` + to_string(list_size(cmds)) + ` 条命令）`)
     var string view = to_string(va.va_get(`view`, `browse`))
     var int extra = 0
     if (view == `input`) {
@@ -264,19 +350,11 @@ function render() :
 function hint() :
 {
     va.va_ensure()
-    var dict ast = ac.agent_state()
-    var string state = to_string(dict_get(ast, `state`))
-    if (state != `ready`) {
-        if (state == `absent`) {
-            return ` b 一键部署 r 重试`
-        }
-        return ``
-    }
     var string view = to_string(va.va_get(`view`, `browse`))
     if (view == `input`) {
         return ` ⏎提交 esc取消 ←→/home/end 移动 backspace删`
     }
-    return ` ⏎执行 ↑↓选`
+    return ` ⏎/x执行 a添加 d删除 ↑↓选`
 }
 
 function on_key(keyname) :
@@ -290,11 +368,11 @@ function on_key(keyname) :
     return vc_key_browse(keyname)
 }
 
-// on_focus：重置 transient + 固定 panel 身份；惰性触发部署（仅 ABSENT 时）。
+// on_focus：重置 transient + 固定 panel 身份 + 惰性载入命令列表（不再触发 agent 部署：本视图不经 agent）。
 function on_focus() :
 {
     va.va_reset_view(`rpc`)
-    va.va_ensure_connect()
+    vc_ensure_cmds()
     tui.tui_force_full()
     return 1
 }
@@ -304,7 +382,7 @@ function on_blur() :
     return 1
 }
 
-// 会话推进由 main.tick_timers 的 agent_poll 承担；视图每帧拉 agent_state 快照渲染，无需缓存事件。
+// 命令执行为同步阻塞（shfs_run），无异步事件需缓存。
 function on_event(ev) :
 {
     return 0

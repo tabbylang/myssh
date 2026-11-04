@@ -64,6 +64,8 @@ function va_ensure() :
     va_set(`diff_list`, list_new())
     va_set(`diff_ready`, 0)
     va_set(`rpc_log`, list_new())
+    va_set(`cmd_list`, list_new())
+    va_set(`cmd_loaded`, 0)
     return 0
 }
 
@@ -488,7 +490,7 @@ function va_move_cursor(delta) :
         total = list_size(va_diff_list())
     }
     if (panel == `rpc`) {
-        total = list_size(va_rpc_menu())
+        total = list_size(va_cmd_list())
     }
     if (total == 0) {
         return 0
@@ -511,6 +513,17 @@ function va_diff_list() :
         return list_new()
     }
     return dl
+}
+
+// va_cmd_list：Command tab 保存的命令列表 list[{name,cmd}]（由 view_command 惰性从 config 载入并缓存于 ST；
+//   与 rpc_log/cmd_loaded 同为持久键，不在 va_reset_view 重置范围内）。va_move_cursor 的 rpc 分支据此取 total。
+function va_cmd_list() :
+{
+    var any cv = va_get(`cmd_list`, list_new())
+    if (type_of(cv) != `list`) {
+        return list_new()
+    }
+    return cv
 }
 
 function va_profile() :

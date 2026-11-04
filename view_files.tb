@@ -1413,6 +1413,16 @@ function on_mouse(mp) :
         }
         return 0
     }
+    // modeselect 态：任意左键点击 → 取消查看（回到 browse），避免用户必须按 esc 才能退出
+    if (view == `modeselect`) {
+        if (tui.tui_mouse_is_press(mp) == 1) {
+            vf_set(`view`, `browse`)
+            vf_set(`pending_file`, ``)
+            vf_set(`msg`, `已取消查看`)
+            return 1
+        }
+        return 0
+    }
     if (view != `browse`) {
         return 0
     }
@@ -1612,6 +1622,12 @@ function render() :
     vf_set(`top`, top)
     vf_set(`cursor`, cur)
     var dict sel = vf_get(`selected`, dict_new())
+    // modeselect 态：待查看文件名高亮（纯文本，无 SGR——tui_frame 码点计数 clip 不容内嵌转义）；
+    //   标记 ▸ → ▶（更醒目），名字加 [ ] 包裹，确保用户注意到即将打开的是哪个文件。
+    var string pfile = ``
+    if (view == `modeselect`) {
+        pfile = to_string(vf_get(`pending_file`, ``))
+    }
 
     if (total == 0) {
         list_push(lines, `  (空目录或未连接)`)
@@ -1632,6 +1648,9 @@ function render() :
                 if (idx == cur) {
                     marker = `▸`
                 }
+                if (pfile != `` && nm == pfile) {
+                    marker = `▶`
+                }
                 var string sm = ` `
                 if (dict_has(sel, nm)) {
                     sm = `*`
@@ -1639,6 +1658,9 @@ function render() :
                 var string disp = nm
                 if (isdir == 1) {
                     disp = nm + `/`
+                }
+                if (pfile != `` && nm == pfile) {
+                    disp = `[` + disp + `]`
                 }
                 var string line = marker + sm + vf_pad(disp, 22) + vf_pad(vf_fmt_size(dict_get(e, `size`), isdir), 10) + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
                 list_push(lines, line)
