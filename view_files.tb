@@ -6,10 +6,14 @@
 // 依赖：tui（尺寸/强制全刷/鼠标解析）、tasks（传输快照/速度格式）、sftp（浏览同步 op + 传输流水线）、
 //   shfs（SFTP 不可用时的 shell 兜底后端：exec ls/cat）、ssh_conn（连接判定）。
 //   懒连接：on_focus 首次且 conn_is_connected==1 时决定后端（试 SFTP，失败回退 shell）。
-// 状态：ST dict（cwd/entries/cursor/top/selected/view/inputbuf/inputpos/pending_action/msg/loaded/backend）。
-// 鼠标（on_mouse）：滚轮 cb=64/65 → 光标 ±3；左键按下（cb=0, fin=M）命中 entry 行 → 目录进入 / 文件切选中；
+// 状态：ST dict（cwd/entries/cursor/top/selected/view/inputbuf/inputpos/pending_action/msg/loaded/backend/
+//   pending_file/viewer_name/viewer_mode/viewer_path/viewer_lines/viewer_top）。
+// 视图态 view：browse / input / confirm / modeselect / viewer。modeselect：在文件上 enter/左键 → 弹选择菜单（h/t/c）；
+//   viewer：全屏接管，渲染远端 head -n 50 / tail -n 50 / cat 输出（经 shfs_run 走 SSH exec channel，与 SFTP/shell 后端选择无关）。
+// 鼠标（on_mouse）：browse 态——滚轮 cb=64/65 → 光标 ±3；左键按下（cb=0, fin=M）命中 entry 行 → 目录进入 / 文件弹 modeselect（与 enter 一致，多选仍用空格）；
+//   viewer 态——滚轮 → viewer_top ±3（上下翻页）；modeselect/input/confirm 态不响应。
 //   坐标映射：内容区自本地 1-based 行 4 起，第 0 行 cwd、第 1 行表头、第 2+r 行 = entries[top+r]，
-//   故 idx = top + (mrow - 6)，仅 0 ≤ mrow-6 < file_rows 命中。仅在 browse 视图响应（input/confirm 态忽略）。
+//   故 idx = top + (mrow - 6)，仅 0 ≤ mrow-6 < file_rows 命中。
 // 偏离记录：①行输入渲染在内容区底部（非 docs §6.2 说的提示栏——提示栏由 main.tab_hint 拥有）；
 //   ②upload v1 单文件、不支持通配/递归；③download 跳过目录（v1 不递归）；
 //   ④后端可选 sftp/shell：dropbear 等无 SFTP 子系统时自动回退 shell(ls/cat)，此后端不支持暂停/校验。
@@ -65,6 +69,12 @@ function vf_ensure() :
     vf_set(`msg`, ``)
     vf_set(`loaded`, 0)
     vf_set(`backend`, ``)
+    vf_set(`pending_file`, ``)
+    vf_set(`viewer_name`, ``)
+    vf_set(`viewer_mode`, ``)
+    vf_set(`viewer_path`, ``)
+    vf_set(`viewer_lines`, list_new())
+    vf_set(`viewer_top`, 0)
     return 0
 }
 
@@ -879,6 +889,219 @@ function vf_do_rehash() :
     return 0
 }
 
+// ==================== 文件查看（head/tail/cat 三模式）====================
+// 不依赖 SFTP/shell 后端选择——直接走 SSH exec channel（shfs_run 内部 chan_open_session + chan_request_exec），
+// 因而即使当前 backend==`sftp` 也能查看（cat/head/tail 为 POSIX 基本工具，dropbear/openssh 均内置）。
+
+// vf_viewer_cmd（纯）：查看模式 → shell 命令。`--` 防护名字以 `-` 开头的文件；shfs_quote 单引号逸出。
+function vf_viewer_cmd(mode, path) :
+{
+    var string q = hf.shfs_quote(to_string(path))
+    if (mode == `head`) {
+        return `head -n 50 -- ` + q
+    }
+    if (mode == `tail`) {
+        return `tail -n 50 -- ` + q
+    }
+    return `cat -- ` + q
+}
+
+// vf_viewer_title（纯）：查看模式 → 人读标题后缀
+function vf_viewer_title(mode) :
+{
+    if (mode == `head`) {
+        return `前 50 行 (head)`
+    }
+    if (mode == `tail`) {
+        return `后 50 行 (tail)`
+    }
+    return `全部 (cat)`
+}
+
+// vf_viewer_lines_from（纯）：stdout 内容 → 行列表。先 shfs_strip_cr 去尾部换行，再按 \n 切，逐行去尾 \r（CRLF 文件防护）。
+function vf_viewer_lines_from(content) :
+{
+    var string body = hf.shfs_strip_cr(to_string(content))
+    var list raw = str_split(body, `\n`)
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(raw)) {
+        var string ln = to_string(list_get(raw, i))
+        var int n = str_len(ln)
+        if (n > 0 && str_char_at(ln, n - 1) == `\r`) {
+            ln = str_sub(ln, 0, n - 1)
+        }
+        list_push(out, ln)
+        i = i + 1
+    }
+    return out
+}
+
+// vf_open_modeselect：弹查看模式选择（仅记录待查看文件名 + 切视图态，不预取内容）。
+function vf_open_modeselect(name) :
+{
+    vf_set(`pending_file`, to_string(name))
+    vf_set(`view`, `modeselect`)
+    vf_set(`msg`, ``)
+    return 0
+}
+
+// vf_viewer_rows：viewer 全屏接管时内容行数（扣除顶部标题 1 + 底部提示 1）。
+function vf_viewer_rows() :
+{
+    var int n = tui.tui_content_rows() - 2
+    if (n < 1) {
+        n = 1
+    }
+    return n
+}
+
+// vf_do_view：拉取远端内容并切入 viewer 视图。失败（未连接/exec 失败/exit≠0）→ 回 browse + msg 提示。
+function vf_do_view(mode) :
+{
+    var string name = to_string(vf_get(`pending_file`, ``))
+    if (name == ``) {
+        vf_set(`view`, `browse`)
+        vf_set(`msg`, `无待查看文件`)
+        return 0
+    }
+    if (conn.conn_is_connected() != 1) {
+        vf_set(`view`, `browse`)
+        vf_set(`pending_file`, ``)
+        vf_set(`msg`, `未连接，无法查看`)
+        return 0
+    }
+    var string cwd = to_string(vf_get(`cwd`, ``))
+    var string remote = vf_remote_join(cwd, name)
+    var string cmd = vf_viewer_cmd(mode, remote)
+    var any r = hf.shfs_run(cmd, VF_TIMEOUT)
+    if (type_of(r) == `notfound`) {
+        vf_set(`view`, `browse`)
+        vf_set(`pending_file`, ``)
+        vf_set(`msg`, `查看失败：` + hf.shfs_last_error())
+        return 0
+    }
+    if (dict_has(r, `error`)) {
+        vf_set(`view`, `browse`)
+        vf_set(`pending_file`, ``)
+        vf_set(`msg`, `查看超时`)
+        return 0
+    }
+    var int exit = to_int(dict_get(r, `exit_status`))
+    if (exit != 0) {
+        vf_set(`view`, `browse`)
+        vf_set(`pending_file`, ``)
+        vf_set(`msg`, `查看失败(exit ` + to_string(exit) + `)：` + stream_to_str(dict_get(r, `stderr`)))
+        return 0
+    }
+    var string content = stream_to_str(dict_get(r, `stdout`))
+    vf_set(`viewer_lines`, vf_viewer_lines_from(content))
+    vf_set(`viewer_top`, 0)
+    vf_set(`viewer_name`, name)
+    vf_set(`viewer_mode`, mode)
+    vf_set(`viewer_path`, remote)
+    vf_set(`view`, `viewer`)
+    vf_set(`pending_file`, ``)
+    vf_set(`msg`, ``)
+    return 1
+}
+
+function vf_key_modeselect(kn) :
+{
+    if (kn == `esc` || kn == `n` || kn == `q`) {
+        vf_set(`view`, `browse`)
+        vf_set(`pending_file`, ``)
+        vf_set(`msg`, `已取消查看`)
+        return 0
+    }
+    if (kn == `h` || kn == `1`) {
+        return vf_do_view(`head`)
+    }
+    if (kn == `t` || kn == `2`) {
+        return vf_do_view(`tail`)
+    }
+    if (kn == `c` || kn == `3`) {
+        return vf_do_view(`cat`)
+    }
+    return 0
+}
+
+function vf_key_viewer(kn) :
+{
+    if (kn == `q` || kn == `esc`) {
+        vf_set(`view`, `browse`)
+        vf_set(`msg`, ``)
+        return 0
+    }
+    var list lines = vf_get(`viewer_lines`, list_new())
+    var int total = list_size(lines)
+    var int rows = vf_viewer_rows()
+    var int top = vf_get(`viewer_top`, 0)
+    var int delta = 0
+    var int handled = 1
+    if (kn == `up`) {
+        delta = -1
+    } else {
+        if (kn == `down`) {
+            delta = 1
+        } else {
+            if (kn == `pgup`) {
+                delta = 0 - rows
+            } else {
+                if (kn == `pgdn`) {
+                    delta = rows
+                } else {
+                    if (kn == `home`) {
+                        top = 0
+                    } else {
+                        if (kn == `end`) {
+                            top = total - rows
+                        } else {
+                            handled = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (handled == 1) {
+        top = top + delta
+        if (top < 0) {
+            top = 0
+        }
+        if (total <= rows) {
+            top = 0
+        } else {
+            if (top > total - rows) {
+                top = total - rows
+            }
+        }
+        vf_set(`viewer_top`, top)
+    }
+    return 0
+}
+
+// vf_viewer_scroll：滚轮专用（on_mouse 调）——与 vf_key_viewer 共享 top 限幅不变量（不抽公共函数因 keys 分支多）。
+function vf_viewer_scroll(delta) :
+{
+    var list lines = vf_get(`viewer_lines`, list_new())
+    var int total = list_size(lines)
+    var int rows = vf_viewer_rows()
+    var int top = vf_get(`viewer_top`, 0) + delta
+    if (top < 0) {
+        top = 0
+    }
+    if (total <= rows) {
+        top = 0
+    } else {
+        if (top > total - rows) {
+            top = total - rows
+        }
+    }
+    vf_set(`viewer_top`, top)
+    return 0
+}
+
 // ==================== 键处理 ====================
 
 function vf_page_rows() :
@@ -943,7 +1166,8 @@ function vf_key_browse(kn) :
                 vf_load_dir(vf_remote_join(to_string(vf_get(`cwd`, ``)), nm))
                 return 0
             }
-            vf_sel_toggle(nm)
+            // 文件：弹查看模式选择（h/t/c），多选仍用空格
+            vf_open_modeselect(nm)
         }
         return 0
     }
@@ -1144,6 +1368,9 @@ function vf_layout_file_rows() :
     if (view == `input` || view == `confirm`) {
         bottom = bottom + 2
     }
+    if (view == `modeselect`) {
+        bottom = bottom + 2
+    }
     var int file_rows = crows - 2 - xfer_block - bottom
     if (file_rows < 1) {
         file_rows = 1
@@ -1172,11 +1399,23 @@ function on_mouse(mp) :
         return 0
     }
     var string view = to_string(vf_get(`view`, `browse`))
+    var int cb = to_int(dict_get(mp, `cb`))
+    var int mrow = to_int(dict_get(mp, `row`))
+    // viewer 态：全屏接管，仅滚轮翻页（不处理点击，避免误触返回）
+    if (view == `viewer`) {
+        if (cb == 64) {
+            vf_viewer_scroll(-3)
+            return 1
+        }
+        if (cb == 65) {
+            vf_viewer_scroll(3)
+            return 1
+        }
+        return 0
+    }
     if (view != `browse`) {
         return 0
     }
-    var int cb = to_int(dict_get(mp, `cb`))
-    var int mrow = to_int(dict_get(mp, `row`))
     // 滚轮：SGR cb=64 上、cb=65 下（含修饰位时 cb 高位仍为 64；v1 严格匹配基本码）
     if (cb == 64) {
         vf_move_cursor(-3)
@@ -1206,8 +1445,9 @@ function on_mouse(mp) :
             vf_load_dir(vf_remote_join(to_string(vf_get(`cwd`, ``)), nm))
             return 1
         }
+        // 文件：与 enter 一致——弹查看模式选择（多选仍用空格，避免单击误触选择集）
         if (nm != `..`) {
-            vf_sel_toggle(nm)
+            vf_open_modeselect(nm)
         }
         return 1
     }
@@ -1280,11 +1520,50 @@ function render() :
     vf_ensure()
     var list lines = list_new()
     var int crows = tui.tui_content_rows()
+    var string view = to_string(vf_get(`view`, `browse`))
+
+    // viewer 全屏接管：标题 1 + 内容 N + 底部提示 1 = crows（不绘 cwd/entry/xfer/msg，避免与查看内容争行）
+    if (view == `viewer`) {
+        var string vname = to_string(vf_get(`viewer_name`, ``))
+        var string vmode = to_string(vf_get(`viewer_mode`, ``))
+        list_push(lines, `查看 ` + vname + ` — ` + vf_viewer_title(vmode))
+        var list vl = vf_get(`viewer_lines`, list_new())
+        var int vtotal = list_size(vl)
+        var int vrows = vf_viewer_rows()
+        var int vtop = vf_get(`viewer_top`, 0)
+        if (vtop < 0) {
+            vtop = 0
+        }
+        if (vtotal <= vrows) {
+            vtop = 0
+        } else {
+            if (vtop > vtotal - vrows) {
+                vtop = vtotal - vrows
+            }
+        }
+        vf_set(`viewer_top`, vtop)
+        var int vr = 0
+        while (vr < vrows) {
+            var int vidx = vtop + vr
+            if (vidx < vtotal) {
+                list_push(lines, to_string(list_get(vl, vidx)))
+            } else {
+                list_push(lines, ``)
+            }
+            vr = vr + 1
+        }
+        var string pos_hint = `行 ` + to_string(vtop + 1) + `-` + to_string(vtop + vrows) + `/` + to_string(vtotal)
+        if (vtotal == 0) {
+            pos_hint = `行 0/0`
+        }
+        list_push(lines, ` [q/esc]返回  ↑↓/pgup/pgdn/滚轮滚动  ` + pos_hint)
+        return lines
+    }
+
     var string cwd = to_string(vf_get(`cwd`, ``))
     if (cwd == ``) {
         cwd = `(未加载)`
     }
-    var string view = to_string(vf_get(`view`, `browse`))
 
     // 传输快照（仅 download/upload，最多 VF_MAX_XFER 条）
     var list snap = tasks.tasks_snapshot()
@@ -1307,6 +1586,9 @@ function render() :
         bottom = bottom + 2
     }
     if (view == `confirm`) {
+        bottom = bottom + 2
+    }
+    if (view == `modeselect`) {
         bottom = bottom + 2
     }
     var int file_rows = crows - 2 - xfer_block - bottom
@@ -1392,6 +1674,11 @@ function render() :
         list_push(lines, to_string(vf_get(`confirm_text`, ``)))
         list_push(lines, `  [y] 确认    [n]/[esc] 取消`)
     }
+    if (view == `modeselect`) {
+        var string pfname = to_string(vf_get(`pending_file`, ``))
+        list_push(lines, `查看 ` + pfname + `：`)
+        list_push(lines, `  [h] 前 50 行(head)   [t] 后 50 行(tail)   [c] 全部(cat)   [esc]/[n] 取消`)
+    }
     list_push(lines, ` ` + to_string(vf_get(`msg`, ``)))
     return lines
 }
@@ -1405,6 +1692,12 @@ function on_key(keyname) :
     }
     if (view == `confirm`) {
         return vf_key_confirm(keyname)
+    }
+    if (view == `modeselect`) {
+        return vf_key_modeselect(keyname)
+    }
+    if (view == `viewer`) {
+        return vf_key_viewer(keyname)
     }
     return vf_key_browse(keyname)
 }

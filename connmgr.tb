@@ -1,7 +1,8 @@
 // connmgr.tb — 无参数启动时的连接管理器（docs/02 §10 扩展）
 //
 // 会话建立前的独立 TUI 循环：列出 ~/.myssh/config.json 的 servers（已保存连接），支持
-//   ⏎ 选中即连、a 表单新增（名字/IP/端口/账号/密码，名字留空则用 IP）、d 删除确认、q 退出。
+//   ⏎ 选中即连、a 表单新增、e 编辑、c 复制（以选中连接为模板新建）、d 删除确认、q 退出。
+//   名字留空则用 IP；编辑保存后回列表，新增/复制保存并连接。
 // 选中/新增后返回连接名（string）给 main，由 main 经 config.config_load_named 组装 CFG 并连接；
 //   退出返回 notfound。
 // 渲染铁律：内容行必须纯文本（无 SGR/转义）——tui_clip 按显示列宽补齐且原样透传 ESC，
@@ -209,6 +210,8 @@ function cm_init(cfg_path) :
     cm_set(`fpos`, 0)
     cm_set(`fields`, cm_empty_fields())
     cm_set(`confirm_name`, ``)
+    cm_set(`form_mode`, `new`)
+    cm_set(`edit_orig_name`, ``)
     cm_set(`quit`, 0)
     cm_set(`chosen`, ``)
     cm_set(`servers`, list_new())
@@ -309,10 +312,100 @@ function cm_pos_move(delta) :
 function cm_open_form() :
 {
     cm_set(`view`, `form`)
+    cm_set(`form_mode`, `new`)
+    cm_set(`edit_orig_name`, ``)
     cm_set(`fields`, cm_empty_fields())
     cm_set(`fidx`, 0)
     cm_set(`fpos`, 0)
     cm_set(`msg`, ``)
+    return 0
+}
+
+// cm_load_entry：从 config.json 读取指定连接名的原始条目（含 password/key_passphrase 明文）
+function cm_load_entry(name) :
+{
+    var any root = config.config_read_root(cm_get(`cfg_path`, ``))
+    var dict servers = config.config_root_servers(root)
+    if (dict_has(servers, name) == false) {
+        return cm_nf()
+    }
+    return dict_get(servers, name)
+}
+
+// cm_fields_from_entry：将原始条目 dict 填入表单字段 list（名字由调用方决定）
+function cm_fields_from_entry(entry) :
+{
+    var list f = cm_empty_fields()
+    if (dict_has(entry, `host`)) {
+        list_set(f, CM_F_HOST, to_string(dict_get(entry, `host`)))
+    }
+    if (dict_has(entry, `port`)) {
+        list_set(f, CM_F_PORT, to_string(dict_get(entry, `port`)))
+    }
+    if (dict_has(entry, `user`)) {
+        list_set(f, CM_F_USER, to_string(dict_get(entry, `user`)))
+    }
+    if (dict_has(entry, `password`)) {
+        list_set(f, CM_F_PASS, to_string(dict_get(entry, `password`)))
+    }
+    if (dict_has(entry, `identity`)) {
+        list_set(f, CM_F_KEY, to_string(dict_get(entry, `identity`)))
+    }
+    if (dict_has(entry, `key_passphrase`)) {
+        list_set(f, CM_F_KEYPASS, to_string(dict_get(entry, `key_passphrase`)))
+    }
+    return f
+}
+
+// cm_open_edit：编辑选中连接（预填全部字段，保存后回列表）
+function cm_open_edit() :
+{
+    var any e = cm_selected()
+    if (type_of(e) == `notfound`) {
+        cm_set(`msg`, `无连接可编辑`)
+        return 0
+    }
+    var string name = to_string(dict_get(e, `name`))
+    var any entry = cm_load_entry(name)
+    if (type_of(entry) == `notfound`) {
+        cm_set(`msg`, `无法读取连接 ` + name)
+        return 0
+    }
+    var list f = cm_fields_from_entry(entry)
+    list_set(f, CM_F_NAME, name)
+    cm_set(`fields`, f)
+    cm_set(`view`, `form`)
+    cm_set(`form_mode`, `edit`)
+    cm_set(`edit_orig_name`, name)
+    cm_set(`fidx`, 0)
+    cm_set(`fpos`, 0)
+    cm_set(`msg`, ``)
+    return 0
+}
+
+// cm_open_copy：复制选中连接为模板（预填除名字外全部字段，保存并连接）
+function cm_open_copy() :
+{
+    var any e = cm_selected()
+    if (type_of(e) == `notfound`) {
+        cm_set(`msg`, `无连接可复制`)
+        return 0
+    }
+    var string name = to_string(dict_get(e, `name`))
+    var any entry = cm_load_entry(name)
+    if (type_of(entry) == `notfound`) {
+        cm_set(`msg`, `无法读取连接 ` + name)
+        return 0
+    }
+    var list f = cm_fields_from_entry(entry)
+    list_set(f, CM_F_NAME, ``)
+    cm_set(`fields`, f)
+    cm_set(`view`, `form`)
+    cm_set(`form_mode`, `copy`)
+    cm_set(`edit_orig_name`, ``)
+    cm_set(`fidx`, 0)
+    cm_set(`fpos`, 0)
+    cm_set(`msg`, `基于 ` + name + ` 复制，请填写新名字`)
     return 0
 }
 
@@ -346,7 +439,18 @@ function cm_submit_form() :
     if (name == ``) {
         name = host
     }
+    var string mode = to_string(cm_get(`form_mode`, `new`))
     config.config_save_server(cm_get(`cfg_path`, ``), name, host, user, port, pass, identity, kpass)
+    if (mode == `edit`) {
+        var string orig = to_string(cm_get(`edit_orig_name`, ``))
+        if (orig != `` && orig != name) {
+            config.config_delete_server(cm_get(`cfg_path`, ``), orig)
+        }
+        cm_set(`view`, `list`)
+        cm_reload()
+        cm_set(`msg`, `已保存 ` + name)
+        return 0
+    }
     cm_set(`chosen`, name)
     return 1
 }
@@ -419,6 +523,12 @@ function cm_key_list(k) :
     if (k == `a`) {
         return cm_open_form()
     }
+    if (k == `e`) {
+        return cm_open_edit()
+    }
+    if (k == `c`) {
+        return cm_open_copy()
+    }
     if (k == `d` || k == `delete`) {
         return cm_open_delete()
     }
@@ -436,7 +546,12 @@ function cm_key_form(k) :
     }
     if (k == `esc`) {
         cm_set(`view`, `list`)
-        cm_set(`msg`, `已取消新增`)
+        var string esc_mode = to_string(cm_get(`form_mode`, `new`))
+        if (esc_mode == `edit`) {
+            cm_set(`msg`, `已取消编辑`)
+        } else {
+            cm_set(`msg`, `已取消新增`)
+        }
         return 0
     }
     if (k == `enter`) {
@@ -632,7 +747,16 @@ function cm_field_display(idx) :
 function cm_render_form() :
 {
     var list lines = list_new()
-    list_push(lines, `新增连接`)
+    var string fmode = to_string(cm_get(`form_mode`, `new`))
+    if (fmode == `edit`) {
+        list_push(lines, `编辑连接`)
+    } else {
+        if (fmode == `copy`) {
+            list_push(lines, `复制连接（基于模板新建）`)
+        } else {
+            list_push(lines, `新增连接`)
+        }
+    }
     list_push(lines, `  名字留空则用 IP；填私钥路径即用密钥登录（私钥口令仅加密私钥需）；密码/口令明文保存`)
     list_push(lines, ``)
     var int i = 0
@@ -666,10 +790,15 @@ function cm_render() :
 {
     var string view = to_string(cm_get(`view`, `list`))
     var list content = cm_render_list()
-    var string hint = ` ↑↓选择  ⏎连接  a新增  d删除  q退出`
+    var string hint = ` ↑↓选择  ⏎连接  a新增  e编辑  c复制  d删除  q退出`
     if (view == `form`) {
         content = cm_render_form()
-        hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存并连接  Esc取消`
+        var string fmode2 = to_string(cm_get(`form_mode`, `new`))
+        if (fmode2 == `edit`) {
+            hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存  Esc取消`
+        } else {
+            hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存并连接  Esc取消`
+        }
     }
     if (view == `confirm`) {
         content = cm_render_confirm()

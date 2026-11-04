@@ -12,6 +12,7 @@
 //   8) vf_all_digits / vf_is_named_key 行输入键分类
 //   9) 选择集合 vf_sel_* / vf_targets（经 ST）
 //  10) vf_row_to_index 鼠标行号→entries 下标（纯函数）
+//  11) vf_viewer_cmd / vf_viewer_title / vf_viewer_lines_from 文件查看三模式（纯函数）
 // 真实浏览/传输属 test_sftp_live.tb（阶段5）。
 
 use view_files as vf
@@ -236,6 +237,48 @@ check(`row7 rows=1 → miss`, vf.vf_row_to_index(7, 1, 0) == -1)
 // 越界行号（小于 6）均不命中
 check(`row3 → -1`, vf.vf_row_to_index(3, 10, 0) == -1)
 check(`row0 → -1`, vf.vf_row_to_index(0, 10, 0) == -1)
+
+// ==================== 11. 文件查看三模式（纯）====================
+print(`== viewer cmd ==`)
+// 命令拼接：-- 防护名字以 - 开头的文件，shfs_quote 单引号逸出
+check(`head cmd`, vf.vf_viewer_cmd(`head`, `/tmp/a.txt`) == `head -n 50 -- '/tmp/a.txt'`)
+check(`tail cmd`, vf.vf_viewer_cmd(`tail`, `/tmp/a.txt`) == `tail -n 50 -- '/tmp/a.txt'`)
+check(`cat cmd`, vf.vf_viewer_cmd(`cat`, `/tmp/a.txt`) == `cat -- '/tmp/a.txt'`)
+check(`default = cat`, vf.vf_viewer_cmd(`other`, `/tmp/x`) == `cat -- '/tmp/x'`)
+// 内嵌单引号逸出：'\'' 插入
+check(`quote escape`, vf.vf_viewer_cmd(`cat`, `/tmp/a'b`) == `cat -- '/tmp/a'\''b'`)
+// 名字以 - 开头：-- 隔开保证不被当选项
+check(`dash name safe`, vf.vf_viewer_cmd(`head`, `/-evil`) == `head -n 50 -- '/-evil'`)
+
+print(`== viewer title ==`)
+check(`title head`, vf.vf_viewer_title(`head`) == `前 50 行 (head)`)
+check(`title tail`, vf.vf_viewer_title(`tail`) == `后 50 行 (tail)`)
+check(`title cat`, vf.vf_viewer_title(`cat`) == `全部 (cat)`)
+check(`title default = cat`, vf.vf_viewer_title(`xxx`) == `全部 (cat)`)
+
+print(`== viewer lines_from ==`)
+// 基本切行：a\nb\nc → [a,b,c]（尾 \n 被 shfs_strip_cr 去掉，不产生空尾行）
+var list L1 = vf.vf_viewer_lines_from(`a\nb\nc\n`)
+check(`lines count`, list_size(L1) == 3)
+check(`line 0`, to_string(list_get(L1, 0)) == `a`)
+check(`line 1`, to_string(list_get(L1, 1)) == `b`)
+check(`line 2`, to_string(list_get(L1, 2)) == `c`)
+// CRLF：逐行去尾 \r
+var list L2 = vf.vf_viewer_lines_from(`a\r\nb\r\n`)
+check(`crlf count`, list_size(L2) == 2)
+check(`crlf strip r0`, to_string(list_get(L2, 0)) == `a`)
+check(`crlf strip r1`, to_string(list_get(L2, 1)) == `b`)
+// 空内容：strip_cr 后为空串，str_split 仍产生 1 行（空字串）——v1 接受（与 shell 行语义一致）
+var list L3 = vf.vf_viewer_lines_from(``)
+check(`empty count`, list_size(L3) == 1)
+check(`empty line`, to_string(list_get(L3, 0)) == ``)
+// 单行无尾换行：直接一行
+var list L4 = vf.vf_viewer_lines_from(`hello`)
+check(`single line`, list_size(L4) == 1 && to_string(list_get(L4, 0)) == `hello`)
+// 中间空行保留（不被误删）
+var list L5 = vf.vf_viewer_lines_from(`a\n\nb\n`)
+check(`blank mid count`, list_size(L5) == 3)
+check(`blank mid empty`, to_string(list_get(L5, 1)) == ``)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {
