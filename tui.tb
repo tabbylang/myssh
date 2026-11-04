@@ -551,10 +551,10 @@ function tui_render_status(text) :
     return ansi.fg(7) + ansi.bg(4) + tui_clip(text, COLS) + ansi.RESET_SGR
 }
 
-// 提示栏（行 ROWS-1）
+// 提示栏（行 ROWS-1）：青色背景状态提示
 function tui_render_hint(text) :
 {
-    return tui_clip(text, COLS)
+    return ansi.fg(0) + ansi.bg(6) + tui_clip(text, COLS) + ansi.RESET_SGR
 }
 
 // tab 栏（行 1）：[Shell] [Files] [Tasks] [Ports] [Mirror] [Command] … Ctrl+]
