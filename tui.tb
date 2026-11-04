@@ -519,10 +519,10 @@ function tui_sgr1(code) :
     return ansi.sgr(l)
 }
 
-// 状态栏（行 0）：反显整宽
+// 状态栏（行 0）：蓝底白字整宽
 function tui_render_status(text) :
 {
-    return tui_sgr1(7) + tui_clip(text, COLS) + ansi.RESET_SGR
+    return ansi.fg(7) + ansi.bg(4) + tui_clip(text, COLS) + ansi.RESET_SGR
 }
 
 // 提示栏（行 ROWS-1）
@@ -621,10 +621,10 @@ function tui_render_tabs_esc() :
     return styled + str_repeat(` `, pad) + RST
 }
 
-// 分隔线（行 2）：区分菜单与工作区
+// 分隔线（行 2）：绿色分割，区分菜单与工作区
 function tui_render_separator() :
 {
-    return str_repeat(`─`, COLS)
+    return ansi.fg(2) + str_repeat(`─`, COLS) + ansi.RESET_SGR
 }
 
 // tui_frame：组装整帧（ROWS 行）= 状态栏 + tab 栏 + 分隔线 + 内容区 + 提示栏
