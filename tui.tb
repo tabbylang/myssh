@@ -325,6 +325,7 @@ function tui_force_full() :
 {
     PREV = list_new()
     LAST_BARS_HASH = `__invalid__`
+    LAST_COMMIT_MS = 0
     return 1
 }
 

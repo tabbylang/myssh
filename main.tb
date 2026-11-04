@@ -453,6 +453,7 @@ function main_retry() :
     OFFLINE_MSG = `正在重试连接…`
     // 立即渲染重试提示（避免 conn_connect 阻塞期间无反馈）
     var list __rf = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint(), ESC_STATE)
+    tui.tui_force_full()
     tui.tui_commit(__rf)
 
     dict_set(CFG, `cols`, tui.tui_cols())
@@ -729,6 +730,7 @@ function main_enter_session() :
     list_push(__cl, `  正在连接 ` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)) + ` ...`)
     list_push(__cl, ``)
     var list __cf = tui.tui_frame(__cl, 1, ` myssh — 正在连接`, ``, 0)
+    tui.tui_force_full()
     tui.tui_commit(__cf)
 
     var dict res = conn.conn_connect(CFG)
