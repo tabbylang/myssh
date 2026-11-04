@@ -38,6 +38,7 @@ var int RUNNING = 1
 var int OFFLINE = 0
 var string OFFLINE_MSG = ``
 var string FWD_WARN = ``        // 转发规则建立失败提示（状态栏标注，不致命）
+var string SHELL_EXIT_WARN = ``  // 远端 shell 退出但有传输任务时的底部警告
 var int LAST_COLS = 0
 var int LAST_ROWS = 0
 var int PING_MS = -1            // agent 往返延迟 ms（标题栏[已连接]后展示；<0=未就绪/失败，不显示）
@@ -161,6 +162,9 @@ function status_text() :
 
 function tab_hint() :
 {
+    if (SHELL_EXIT_WARN != ``) {
+        return SHELL_EXIT_WARN
+    }
     if (ACTIVE_TAB == 2) {
         return ` ⏎目录进入/文件查看 空格多选 a全/n清 o跳目录 d下载 u上传 r刷新 del删 m改名 x建目录 t队列 p暂停 c取消 g校验`
     }
@@ -178,7 +182,7 @@ function tab_hint() :
         // Command tab：同上（docs/02 §6.0）
         return view_command.hint()
     }
-    return ``
+    return ` 按住Shift按键，使用鼠标进行文本选择`
 }
 
 function offline_hint() :
@@ -242,7 +246,29 @@ function dispatch_event(ev) :
         fwd.fwd_on_global_reply(ev)
         return 1
     }
-    // chan_data / chan_ext / chan_eof / chan_close / exit_status → 交 view_shell（透传/缓冲/日志）
+    // 远端 shell 退出（用户 exit / 远端进程终止）→ 检查活跃传输任务，无则直接退出，有则提示稍后手动退出
+    if (et == `exit_status`) {
+        var list snap = tasks.tasks_snapshot()
+        var int has_xfer = 0
+        var int xi = 0
+        while (xi < list_size(snap)) {
+            var dict tsk = list_get(snap, xi)
+            var string ty = to_string(dict_get(tsk, `type`))
+            var string st = to_string(dict_get(tsk, `state`))
+            if ((ty == `download` || ty == `upload`) && st == `active`) {
+                has_xfer = 1
+            }
+            xi = xi + 1
+        }
+        if (has_xfer == 0) {
+            RUNNING = 0
+        } else {
+            SHELL_EXIT_WARN = ` 远端 shell 已退出，有文件传输任务进行中，完成后按 Ctrl+] q 退出`
+            tui.tui_force_full()
+        }
+        return 1
+    }
+    // chan_data / chan_ext / chan_eof / chan_close → 交 view_shell（透传/缓冲/日志）
     view_shell.on_event(ev)
     return 1
 }

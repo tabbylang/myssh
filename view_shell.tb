@@ -315,6 +315,7 @@ function on_focus() :
     var int rows = tui.tui_rows()
     var int cols = tui.tui_cols()
     tui.io_write(ansi.CLEAR_SCREEN)
+    tui.io_write(ansi.CURSOR_SHOW)
     if (vs_get(`fullscreen`, 0) == 1) {
         tui.io_write(ansi.scroll_region(1, rows))
         conn.conn_window_change(cols, rows)
@@ -336,6 +337,7 @@ function on_focus() :
 function on_blur() :
 {
     dict_set(ST, `direct`, 0)
+    tui.io_write(ansi.CURSOR_HIDE)
     tui.io_write(ansi.scroll_region(1, tui.tui_rows()))
     return 1
 }
