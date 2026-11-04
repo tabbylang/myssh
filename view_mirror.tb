@@ -13,7 +13,9 @@
 //   agent_client（会话快照 + 同步族高层 op）、tasks（字节格式化）。
 // 状态：与 Command tab 共用 agent_ui.ST 单一真源；on_focus 经 va_reset_view(`sync`) 重置 transient
 //   并固定 panel 身份（使 va_move_cursor 取 diff_list 的 total）。持久键 local_dir/remote_dir/
-//   sync_mode/diff_list/diff_ready 不在重置范围内，切 tab 往返预览不丢。
+//   sync_mode/diff_list/diff_ready 不在重置范围内，切 tab 往返预览不丢。此外 local_dir/remote_dir/
+//   sync_mode 按当前主机（main 注入 CFG.host）持久化于 ~/.myssh/mirror.json：on_focus 载入、
+//   改目录/切模式时保存，故跨会话、跨主机各自记住同步配置。
 // 偏离记录：①本地无 mtime/perms（仅 file_size/dir_list）→ diff 降级为 size 比较（hash 留空→
 //   size 相等即 skip，docs/03 §9.3 v1 缺口）；②同步字节面走 SFTP（agent_sync_upload/download），
 //   mock 下返回 nf，故离线「应用」仅计数不真搬字节（live-only）；③CJK 双宽未特判（v1 接受）。
@@ -21,7 +23,51 @@
 use tui
 use agent_ui as va
 use agent_client as ac
+use config
 use tasks
+
+// ==================== 按主机持久化（同步模式 + 目录映射）====================
+//
+// main 连接建立后经 vm_set_conn_host 注入当前主机（CFG.host）。Mirror 把 local_dir/remote_dir/
+//   sync_mode 以主机为键写入 ~/.myssh/mirror.json（config.config_mirror_*）：on_focus 时载入、
+//   改目录/切模式时保存，使各主机各自记住上次的同步配置。未注入主机（如离线单测）时读写均 no-op。
+
+// vm_set_conn_host：main 注入当前连接主机（委托 agent_ui 共享 ST）
+function vm_set_conn_host(host) :
+{
+    return va.va_set_conn_host(host)
+}
+
+// vm_load_host_settings：按当前主机载入已保存的目录映射 + 同步模式（每主机仅首次 on_focus 载入一次）
+function vm_load_host_settings() :
+{
+    var string host = va.va_conn_host()
+    if (host == ``) {
+        return 0
+    }
+    if (to_string(va.va_get(`mirror_host_loaded`, ``)) == host) {
+        return 0
+    }
+    var dict m = config.config_mirror_get(host)
+    if (to_int(dict_get(m, `found`)) == 1) {
+        va.va_set(`local_dir`, to_string(dict_get(m, `local_dir`)))
+        va.va_set(`remote_dir`, to_string(dict_get(m, `remote_dir`)))
+        va.va_set(`sync_mode`, to_int(dict_get(m, `sync_mode`)))
+    }
+    va.va_set(`mirror_host_loaded`, host)
+    return 0
+}
+
+// vm_save_host_settings：把当前目录映射 + 同步模式写回当前主机的持久化条目
+function vm_save_host_settings() :
+{
+    var string host = va.va_conn_host()
+    if (host == ``) {
+        return 0
+    }
+    config.config_mirror_save(host, va.va_get(`local_dir`, ``), va.va_get(`remote_dir`, ``), to_int(va.va_get(`sync_mode`, 0)))
+    return 0
+}
 
 // ==================== 动作 ====================
 
@@ -62,6 +108,7 @@ function vm_apply_dirs(buf) :
     va.va_set(`cursor`, 0)
     va.va_set(`top`, 0)
     va.va_set(`msg`, `目录已设置：` + ld + ` ⇄ ` + rd + `（按 d 预览）`)
+    vm_save_host_settings()
     return 0
 }
 
@@ -181,6 +228,7 @@ function vm_cycle_mode() :
     va.va_set(`sync_mode`, m)
     va.va_set(`diff_ready`, 0)
     va.va_set(`msg`, `同步模式：` + va.va_mode_disp(m) + `（按 d 重新预览）`)
+    vm_save_host_settings()
     return 0
 }
 
@@ -423,10 +471,11 @@ function on_key(keyname) :
     return vm_key_browse(keyname)
 }
 
-// on_focus：重置 transient + 固定 panel 身份；惰性触发部署（仅 ABSENT 时）。
+// on_focus：重置 transient + 固定 panel 身份 + 按主机载入已存同步配置；惰性触发部署（仅 ABSENT 时）。
 function on_focus() :
 {
     va.va_reset_view(`sync`)
+    vm_load_host_settings()
     va.va_ensure_connect()
     tui.tui_force_full()
     return 1

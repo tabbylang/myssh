@@ -25,6 +25,7 @@ use view_mirror as vmir
 use agent_ui as va
 use agent_client as ac
 use agent_proto as p
+use config
 use tasks
 use tui
 
@@ -506,8 +507,68 @@ var list ln_lg = vmir.render()
 check(`legacy mirror len == rows`, list_size(ln_lg) == tui.tui_content_rows())
 check(`legacy mirror 本地`, has_line(ln_lg, `本地`) == 1)
 
+// ==================== 20. 按主机持久化同步模式 + 目录映射 ====================
+print(`== 20. per-host persistence ==`)
+config.config_set_mirror_path(`.__vm_mirror_tmp.json`)
+if (file_exists(`.__vm_mirror_tmp.json`) == 1) {
+    file_delete(`.__vm_mirror_tmp.json`)
+}
+go_ready()
+tasks.tasks_init()
+va.va_ensure()
+// 注入主机 A + 经 s 输入设目录 → 应落盘
+vmir.vm_set_conn_host(`hostA`)
+va.va_set(`view`, `browse`)
+vmir.on_key(`s`)
+va.va_set(`inputbuf`, `/la /ra`)
+vmir.on_key(`enter`)
+var dict mA = config.config_mirror_get(`hostA`)
+check(`mirror hostA found`, to_int(dict_get(mA, `found`)) == 1)
+check(`mirror hostA local`, to_string(dict_get(mA, `local_dir`)) == `/la`)
+check(`mirror hostA remote`, to_string(dict_get(mA, `remote_dir`)) == `/ra`)
+check(`mirror hostA mode0`, to_int(dict_get(mA, `sync_mode`)) == 0)
+// 切模式 m → 保存 sync_mode
+vmir.on_key(`m`)
+var dict mA2 = config.config_mirror_get(`hostA`)
+check(`mirror hostA mode1`, to_int(dict_get(mA2, `sync_mode`)) == 1)
+// 另一主机 B 独立条目
+vmir.vm_set_conn_host(`hostB`)
+va.va_set(`view`, `browse`)
+vmir.on_key(`s`)
+va.va_set(`inputbuf`, `/lb`)
+vmir.on_key(`enter`)
+var dict mB = config.config_mirror_get(`hostB`)
+check(`mirror hostB found`, to_int(dict_get(mB, `found`)) == 1)
+check(`mirror hostB local`, to_string(dict_get(mB, `local_dir`)) == `/lb`)
+// hostA 未被 hostB 覆盖
+var dict mA3 = config.config_mirror_get(`hostA`)
+check(`mirror hostA still /la`, to_string(dict_get(mA3, `local_dir`)) == `/la`)
+// on_focus 按主机载入：切回 hostA、污染 ST 后 on_focus 应恢复磁盘值
+vmir.vm_set_conn_host(`hostA`)
+va.va_set(`local_dir`, `/junk`)
+va.va_set(`remote_dir`, `/junk`)
+va.va_set(`sync_mode`, 0)
+vmir.on_focus()
+check(`focus reload local /la`, stv(`local_dir`) == `/la`)
+check(`focus reload remote /ra`, stv(`remote_dir`) == `/ra`)
+check(`focus reload mode1`, va.va_get(`sync_mode`, -1) == 1)
+// 未注入主机（空串）→ 写 no-op，不落盘
+config.config_set_mirror_path(`.__vm_mirror_tmp2.json`)
+va.va_set_conn_host(``)
+va.va_set(`view`, `browse`)
+va.va_set(`local_dir`, `/x`)
+vmir.vm_save_host_settings()
+check(`no-host no file`, file_exists(`.__vm_mirror_tmp2.json`) == 0)
+config.config_set_mirror_path(``)
+
 // ==================== 清理 ====================
 ac.agent_mock_disable()
+if (file_exists(`.__vm_mirror_tmp.json`) == 1) {
+    file_delete(`.__vm_mirror_tmp.json`)
+}
+if (file_exists(`.__vm_mirror_tmp2.json`) == 1) {
+    file_delete(`.__vm_mirror_tmp2.json`)
+}
 if (file_exists(ac.agent_sync_state_file(`default`)) == 1) {
     file_delete(ac.agent_sync_state_file(`default`))
 }

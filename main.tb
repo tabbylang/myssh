@@ -674,6 +674,8 @@ function selftest() :
 function main_enter_session() :
 {
     tui.tui_set_escape(dict_get(CFG, `escape_byte`), dict_get(CFG, `escape_key`))
+    // 注入当前主机标识：Mirror tab 据此按主机持久化同步模式 + 目录映射（~/.myssh/mirror.json）
+    view_mirror.vm_set_conn_host(dict_get(CFG, `host`))
     // 5. tasks.init + shell 视图任务
     tasks.tasks_init()
     view_shell.view_shell_init()

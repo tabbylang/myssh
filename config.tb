@@ -724,3 +724,104 @@ function config_commands_load() :
     }
     return out
 }
+
+// ==================== mirror 表读写（Mirror tab 按主机持久化同步模式 + 目录映射）====================
+//
+// ~/.myssh/mirror.json：{"mirror":{"<host>":{local_dir,remote_dir,sync_mode}}}。与 servers/commands
+// 独立文件、独立读写，互不影响。key 为连接主机地址（main 注入的 CFG.host），使不同主机各自记住
+// 上次的本地/远端目录与同步方向模式。首次缺失返回空表（不写种子，避免污染）。
+
+var string MIRROR_PATH_OVERRIDE = ``
+
+// config_set_mirror_path：覆盖 mirror 文件路径（离线单测用；空串恢复默认）
+function config_set_mirror_path(path) :
+{
+    MIRROR_PATH_OVERRIDE = to_string(path)
+    return 0
+}
+
+function config_mirror_path() :
+{
+    if (str_byte_len(MIRROR_PATH_OVERRIDE) > 0) {
+        return MIRROR_PATH_OVERRIDE
+    }
+    return config_home() + `/.myssh/mirror.json`
+}
+
+// config_mirror_load_all：读取全量 host→设置 map（dict 引用）；缺失/损坏 → 空 dict（不写盘）
+function config_mirror_load_all() :
+{
+    var string path = config_mirror_path()
+    if (file_exists(path) == 0) {
+        return dict_new()
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return dict_new()
+    }
+    var any mv = dict_get(parsed, `mirror`)
+    if (type_of(mv) != `dict`) {
+        return dict_new()
+    }
+    return mv
+}
+
+// config_mirror_save：写入/覆盖某 host 的同步设置（local_dir/remote_dir/sync_mode）并落盘 → 1。
+//   保留文件中其它 host 条目与未知顶层键（读改写）。
+function config_mirror_save(host, local_dir, remote_dir, sync_mode) :
+{
+    var string path = config_mirror_path()
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var dict root = dict_new()
+    if (file_exists(path) == 1) {
+        var any parsed = json_parse(file_read(path))
+        if (type_of(parsed) == `dict`) {
+            root = parsed
+        }
+    }
+    var dict mirror = dict_new()
+    if (dict_has(root, `mirror`) && type_of(dict_get(root, `mirror`)) == `dict`) {
+        mirror = dict_get(root, `mirror`)
+    }
+    var dict e = dict_new()
+    dict_set(e, `local_dir`, to_string(local_dir))
+    dict_set(e, `remote_dir`, to_string(remote_dir))
+    dict_set(e, `sync_mode`, to_int(sync_mode))
+    dict_set(mirror, to_string(host), e)
+    dict_set(root, `mirror`, mirror)
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_mirror_get(host) → dict{found,local_dir,remote_dir,sync_mode}；未找到 → found=0 + 空默认。
+function config_mirror_get(host) :
+{
+    var dict out = dict_new()
+    dict_set(out, `found`, 0)
+    dict_set(out, `local_dir`, ``)
+    dict_set(out, `remote_dir`, ``)
+    dict_set(out, `sync_mode`, 0)
+    var dict mirror = config_mirror_load_all()
+    var string h = to_string(host)
+    if (dict_has(mirror, h) == false) {
+        return out
+    }
+    var any ev = dict_get(mirror, h)
+    if (type_of(ev) != `dict`) {
+        return out
+    }
+    dict_set(out, `found`, 1)
+    if (dict_has(ev, `local_dir`)) {
+        dict_set(out, `local_dir`, to_string(dict_get(ev, `local_dir`)))
+    }
+    if (dict_has(ev, `remote_dir`)) {
+        dict_set(out, `remote_dir`, to_string(dict_get(ev, `remote_dir`)))
+    }
+    if (dict_has(ev, `sync_mode`)) {
+        dict_set(out, `sync_mode`, to_int(dict_get(ev, `sync_mode`)))
+    }
+    return out
+}

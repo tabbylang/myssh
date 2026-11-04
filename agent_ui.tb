@@ -531,6 +531,23 @@ function va_profile() :
     return `default`
 }
 
+// va_set_conn_host：main 连接建立后注入当前主机标识（CFG.host）。Mirror tab 据此按主机持久化
+//   同步模式与目录映射（config mirror.json）。conn_host/mirror_host_loaded 为连接级持久键，
+//   不在 va_reset_view 重置范围；主机变更时清 mirror_host_loaded 以强制下次 on_focus 重新载入。
+function va_set_conn_host(host) :
+{
+    va_ensure()
+    va_set(`conn_host`, to_string(host))
+    va_set(`mirror_host_loaded`, ``)
+    return 0
+}
+
+// va_conn_host：当前连接主机标识（未注入 → 空串）
+function va_conn_host() :
+{
+    return to_string(va_get(`conn_host`, ``))
+}
+
 // va_load_last：上次同步的续传状态条目（§9.4；无 → 空表，diff 三方裁决退化为两端比较）
 function va_load_last() :
 {
