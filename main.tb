@@ -162,7 +162,7 @@ function status_text() :
 function tab_hint() :
 {
     if (ACTIVE_TAB == 2) {
-        return ` ⏎目录进入/文件查看 空格多选 a全/n清 o跳目录 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验 滚轮/点击可用`
+        return ` ⏎目录进入/文件查看 空格多选 a全/n清 o跳目录 d下载 u上传 r刷新 del删 m改名 x建目录 t队列 p暂停 c取消 g校验`
     }
     if (ACTIVE_TAB == 3) {
         return ` ↑↓选 n新建 l/L日志 k终止 r刷新`

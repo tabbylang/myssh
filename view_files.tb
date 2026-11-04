@@ -75,6 +75,7 @@ function vf_ensure() :
     vf_set(`viewer_path`, ``)
     vf_set(`viewer_lines`, list_new())
     vf_set(`viewer_top`, 0)
+    vf_set(`xfer_expanded`, 0)
     return 0
 }
 
@@ -1243,6 +1244,14 @@ function vf_key_browse(kn) :
     if (kn == `g`) {
         return vf_do_rehash()
     }
+    if (kn == `t`) {
+        if (vf_get(`xfer_expanded`, 0) == 1) {
+            vf_set(`xfer_expanded`, 0)
+        } else {
+            vf_set(`xfer_expanded`, 1)
+        }
+        return 0
+    }
     return 0
 }
 
@@ -1362,7 +1371,11 @@ function vf_layout_file_rows() :
     }
     var int xfer_block = 0
     if (xfer_n > 0) {
-        xfer_block = 1 + xfer_n
+        if (vf_get(`xfer_expanded`, 0) == 1) {
+            xfer_block = 1 + xfer_n
+        } else {
+            xfer_block = 1
+        }
     }
     var int bottom = 1
     if (view == `input` || view == `confirm`) {
@@ -1598,7 +1611,11 @@ function render() :
     }
     var int xfer_block = 0
     if (list_size(xfer) > 0) {
-        xfer_block = 1 + list_size(xfer)
+        if (vf_get(`xfer_expanded`, 0) == 1) {
+            xfer_block = 1 + list_size(xfer)
+        } else {
+            xfer_block = 1
+        }
     }
     var int bottom = 1
     if (view == `input`) {
@@ -1682,11 +1699,15 @@ function render() :
     }
 
     if (list_size(xfer) > 0) {
-        list_push(lines, `传输队列 (` + to_string(list_size(xfer)) + `)`)
-        var int xi = 0
-        while (xi < list_size(xfer)) {
-            list_push(lines, to_string(list_get(xfer, xi)))
-            xi = xi + 1
+        if (vf_get(`xfer_expanded`, 0) == 1) {
+            list_push(lines, `传输队列 (` + to_string(list_size(xfer)) + `)  [t]收起`)
+            var int xi = 0
+            while (xi < list_size(xfer)) {
+                list_push(lines, to_string(list_get(xfer, xi)))
+                xi = xi + 1
+            }
+        } else {
+            list_push(lines, `传输队列 (` + to_string(list_size(xfer)) + `)  [t]展开`)
         }
     }
 
