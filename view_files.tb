@@ -1,11 +1,15 @@
 // view_files.tb — L2 files tab（docs/02 §6.2）SFTP 远程浏览 + 传输队列，全键位。
 //
 // 视图协议：render()→list[string]（纯文本内容行，无 SGR——tui_frame 用码点计数 clip，
-//   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_focus/on_blur/on_event。
-// 依赖：tui（尺寸/强制全刷）、tasks（传输快照/速度格式）、sftp（浏览同步 op + 传输流水线）、
+//   内嵌转义会破坏宽度计算，故光标用 ▸ 标记而非反显）；on_key(keyname)；on_mouse(mp)；
+//   on_focus/on_blur/on_event。
+// 依赖：tui（尺寸/强制全刷/鼠标解析）、tasks（传输快照/速度格式）、sftp（浏览同步 op + 传输流水线）、
 //   shfs（SFTP 不可用时的 shell 兜底后端：exec ls/cat）、ssh_conn（连接判定）。
 //   懒连接：on_focus 首次且 conn_is_connected==1 时决定后端（试 SFTP，失败回退 shell）。
 // 状态：ST dict（cwd/entries/cursor/top/selected/view/inputbuf/inputpos/pending_action/msg/loaded/backend）。
+// 鼠标（on_mouse）：滚轮 cb=64/65 → 光标 ±3；左键按下（cb=0, fin=M）命中 entry 行 → 目录进入 / 文件切选中；
+//   坐标映射：内容区自本地 1-based 行 4 起，第 0 行 cwd、第 1 行表头、第 2+r 行 = entries[top+r]，
+//   故 idx = top + (mrow - 6)，仅 0 ≤ mrow-6 < file_rows 命中。仅在 browse 视图响应（input/confirm 态忽略）。
 // 偏离记录：①行输入渲染在内容区底部（非 docs §6.2 说的提示栏——提示栏由 main.tab_hint 拥有）；
 //   ②upload v1 单文件、不支持通配/递归；③download 跳过目录（v1 不递归）；
 //   ④后端可选 sftp/shell：dropbear 等无 SFTP 子系统时自动回退 shell(ls/cat)，此后端不支持暂停/校验。
@@ -991,6 +995,10 @@ function vf_key_browse(kn) :
         vf_open_input(`新建目录名`, ``, `mkdir`)
         return 0
     }
+    if (kn == `o`) {
+        vf_open_input(`跳转到目录`, to_string(vf_get(`cwd`, ``)), `goto`)
+        return 0
+    }
     if (kn == `delete`) {
         var list t = vf_targets()
         if (list_size(t) == 0) {
@@ -1098,6 +1106,110 @@ function vf_input_submit() :
     }
     if (action == `mkdir`) {
         return vf_do_mkdir(buf)
+    }
+    if (action == `goto`) {
+        if (vf_load_dir(buf) == 0) {
+            // vf_load_dir 已在失败路径写入 msg（未连接/打开失败等）；成功路径清空 msg
+            return 0
+        }
+        return 0
+    }
+    return 0
+}
+
+// ==================== 鼠标（滚轮 + 点击）====================
+
+// vf_layout_file_rows：按 render() 同一公式重算当前视图下 entry 区可用行数（离线可测：不依赖鼠标/tui 事件循环）。
+//   与 render 保持一致：crows - 2（cwd + 表头）- xfer_block（1+N，N≤VF_MAX_XFER）- bottom（1 msg，input/confirm +2）。
+function vf_layout_file_rows() :
+{
+    var int crows = tui.tui_content_rows()
+    var string view = to_string(vf_get(`view`, `browse`))
+    var list snap = tasks.tasks_snapshot()
+    var int xfer_n = 0
+    var int ti = 0
+    while (ti < list_size(snap) && xfer_n < VF_MAX_XFER) {
+        var dict task = list_get(snap, ti)
+        var string ty = to_string(dict_get(task, `type`))
+        if (ty == `download` || ty == `upload`) {
+            xfer_n = xfer_n + 1
+        }
+        ti = ti + 1
+    }
+    var int xfer_block = 0
+    if (xfer_n > 0) {
+        xfer_block = 1 + xfer_n
+    }
+    var int bottom = 1
+    if (view == `input` || view == `confirm`) {
+        bottom = bottom + 2
+    }
+    var int file_rows = crows - 2 - xfer_block - bottom
+    if (file_rows < 1) {
+        file_rows = 1
+    }
+    return file_rows
+}
+
+// vf_row_to_index（纯）：本地 1-based 视口行号 → entries 下标；不在 entry 区 → -1。
+//   内容区首行 = 本地行 4；表头占 2 行（cwd + 列名）；entry 首行 = 本地行 6 = entries[top]。
+function vf_row_to_index(mrow, file_rows, top) :
+{
+    var int r = mrow - 6
+    if (r < 0 || r >= file_rows) {
+        return -1
+    }
+    return top + r
+}
+
+// on_mouse：main.handle_key 在框架 tab（非 shell 透传）解析出 SGR 报告后转来。仅 browse 视图响应；
+//   滚轮 cb=64/65 → 光标 ∓3（视滚轮上=向列表头方向）；左键按下（is_press 且 cb==0）命中 entry → 目录 load / 文件 sel_toggle。
+//   mp：tui_mouse_parse 输出 {cb,col,row,fin}。返回 1 表示已消费（当前 v1 无差别，main 不据此路由）。
+function on_mouse(mp) :
+{
+    vf_ensure()
+    if (type_of(mp) != `dict`) {
+        return 0
+    }
+    var string view = to_string(vf_get(`view`, `browse`))
+    if (view != `browse`) {
+        return 0
+    }
+    var int cb = to_int(dict_get(mp, `cb`))
+    var int mrow = to_int(dict_get(mp, `row`))
+    // 滚轮：SGR cb=64 上、cb=65 下（含修饰位时 cb 高位仍为 64；v1 严格匹配基本码）
+    if (cb == 64) {
+        vf_move_cursor(-3)
+        return 1
+    }
+    if (cb == 65) {
+        vf_move_cursor(3)
+        return 1
+    }
+    // 左键按下：命中 entry 行 → 目录进入 / 文件切换选中
+    if (tui.tui_mouse_is_press(mp) == 1 && cb == 0) {
+        var list entries = vf_get(`entries`, list_new())
+        var int total = list_size(entries)
+        if (total == 0) {
+            return 0
+        }
+        var int file_rows = vf_layout_file_rows()
+        var int idx = vf_row_to_index(mrow, file_rows, vf_get(`top`, 0))
+        if (idx < 0 || idx >= total) {
+            return 0
+        }
+        vf_set(`cursor`, idx)
+        var dict e = list_get(entries, idx)
+        var string nm = to_string(dict_get(e, `name`))
+        if (dict_get(e, `is_dir`) == 1) {
+            // `..` 也是目录：进入即回到父目录（vf_remote_join 会拼接为 cwd/..，sftp_realpath/shfs_realpath 归一化）
+            vf_load_dir(vf_remote_join(to_string(vf_get(`cwd`, ``)), nm))
+            return 1
+        }
+        if (nm != `..`) {
+            vf_sel_toggle(nm)
+        }
+        return 1
     }
     return 0
 }

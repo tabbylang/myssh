@@ -11,6 +11,7 @@
 //   7) vf_window 滚动窗口
 //   8) vf_all_digits / vf_is_named_key 行输入键分类
 //   9) 选择集合 vf_sel_* / vf_targets（经 ST）
+//  10) vf_row_to_index 鼠标行号→entries 下标（纯函数）
 // 真实浏览/传输属 test_sftp_live.tb（阶段5）。
 
 use view_files as vf
@@ -215,6 +216,26 @@ check(`sel clear`, vf.vf_sel_count() == 0)
 vf.vf_set(`cursor`, 0)
 var list t2 = vf.vf_targets()
 check(`targets .. empty`, list_size(t2) == 0)
+
+// ==================== 10. 鼠标行号→entry 下标（纯）====================
+print(`== mouse row_to_index ==`)
+// file_rows=10, top=0：本地行 6..15 → idx 0..9
+check(`row6 → idx0`, vf.vf_row_to_index(6, 10, 0) == 0)
+check(`row15 → idx9`, vf.vf_row_to_index(15, 10, 0) == 9)
+// 表头/cwd 区不命中
+check(`row4 cwd → -1`, vf.vf_row_to_index(4, 10, 0) == -1)
+check(`row5 header → -1`, vf.vf_row_to_index(5, 10, 0) == -1)
+// entry 区下方（xfer/提示）不命中
+check(`row16 below → -1`, vf.vf_row_to_index(16, 10, 0) == -1)
+// 滚动后：top=5 → row6 → idx5
+check(`row6 top=5 → idx5`, vf.vf_row_to_index(6, 10, 5) == 5)
+check(`row10 top=5 → idx9`, vf.vf_row_to_index(10, 10, 5) == 9)
+// file_rows=1：只一行命中
+check(`row6 rows=1 → hit`, vf.vf_row_to_index(6, 1, 0) == 0)
+check(`row7 rows=1 → miss`, vf.vf_row_to_index(7, 1, 0) == -1)
+// 越界行号（小于 6）均不命中
+check(`row3 → -1`, vf.vf_row_to_index(3, 10, 0) == -1)
+check(`row0 → -1`, vf.vf_row_to_index(0, 10, 0) == -1)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

@@ -25,7 +25,7 @@ use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.3-m7`
+const string MYSSH_VERSION = `0.7.4-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -126,6 +126,16 @@ function view_on_blur(tab) :
     return view_shell.on_blur()
 }
 
+// view_on_mouse：框架 tab 的鼠标分发（mp = tui_mouse_parse 输出）。v1 仅 view_files 实现（滚轮+点击选/进），
+//   其余 tab 无鼠标交互需求 → 返回 0。shell 透传不走这里（main.handle_key 直接调 view_shell_mouse_key）。
+function view_on_mouse(tab, mp) :
+{
+    if (tab == 2) {
+        return view_files.on_mouse(mp)
+    }
+    return 0
+}
+
 // ==================== 栏文本 ====================
 
 function status_text() :
@@ -152,7 +162,7 @@ function status_text() :
 function tab_hint() :
 {
     if (ACTIVE_TAB == 2) {
-        return ` ⏎进入/选 空格多选 a全/n清 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验`
+        return ` ⏎进入/选 空格多选 a全/n清 o跳目录 d下载 u上传 r刷新 del删 m改名 x建目录 p暂停 c取消 g校验 滚轮/点击可用`
     }
     if (ACTIVE_TAB == 3) {
         return ` ↑↓选 n新建 l/L日志 k终止 r刷新`
@@ -368,9 +378,12 @@ function handle_key(raw) :
                 }
                 return 1
             }
-            // 内容区/其它栏：shell 透传交 view_shell（仅远端请求鼠标时转发，否则丢弃）；框架 tab 丢弃
+            // 内容区/其它栏：shell 透传交 view_shell（仅远端请求鼠标时转发，否则丢弃）；
+            //   框架 tab（如 files）交给对应视图处理（滚轮/点击选中/进目录），无处理者自然丢弃。
             if (mode == `passthrough`) {
                 view_shell.view_shell_mouse_key(raw)
+            } else {
+                view_on_mouse(ACTIVE_TAB, mp)
             }
             return 1
         }
