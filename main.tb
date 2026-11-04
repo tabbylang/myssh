@@ -451,6 +451,10 @@ function handle_key(raw) :
 function main_retry() :
 {
     OFFLINE_MSG = `正在重试连接…`
+    // 立即渲染重试提示（避免 conn_connect 阻塞期间无反馈）
+    var list __rf = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint(), ESC_STATE)
+    tui.tui_commit(__rf)
+
     dict_set(CFG, `cols`, tui.tui_cols())
     dict_set(CFG, `rows`, tui.tui_rows() - 4)
     var dict res = conn.conn_connect(CFG)
@@ -458,6 +462,7 @@ function main_retry() :
         OFFLINE = 0
         OFFLINE_MSG = ``
         ACTIVE_TAB = 1
+        tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
         tui.tui_force_full()
         view_shell.on_focus()
         agent_client.agent_connect()
@@ -717,11 +722,24 @@ function main_enter_session() :
     // 6/7/8. 连接 + pty + shell（失败 → 离线页）
     dict_set(CFG, `cols`, tui.tui_cols())
     dict_set(CFG, `rows`, tui.tui_rows() - 4)
+
+    // 渲染“正在连接”提示帧（避免慢网络下黑屏无反馈）
+    var list __cl = list_new()
+    list_push(__cl, ``)
+    list_push(__cl, `  正在连接 ` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)) + ` ...`)
+    list_push(__cl, ``)
+    var list __cf = tui.tui_frame(__cl, 1, ` myssh — 正在连接`, ``, 0)
+    tui.tui_commit(__cf)
+
     var dict res = conn.conn_connect(CFG)
     if (dict_get(res, `ok`) != 1) {
         OFFLINE = 1
         OFFLINE_MSG = `连接失败：` + to_string(dict_get(res, `error`))
+        tui.tui_force_full()
     } else {
+        // 清除连接提示帧，让 shell 透传从干净画面开始
+        tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
+        tui.tui_force_full()
         ACTIVE_TAB = 1
         view_shell.on_focus()
         main_apply_forwards()
