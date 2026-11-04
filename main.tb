@@ -165,6 +165,9 @@ function tab_hint() :
     if (SHELL_EXIT_WARN != ``) {
         return SHELL_EXIT_WARN
     }
+    if (ACTIVE_TAB == 1 && view_shell.vs_in_scrollback() == 1) {
+        return ` ↑↓滚轮滚动历史 按任意键回到实时输出`
+    }
     if (ACTIVE_TAB == 2) {
         return ` ⏎目录进入/文件查看 空格多选 a全/n清 o跳目录 d下载 u上传 r刷新 del删 m改名 x建目录 t队列 p暂停 c取消 g校验`
     }
@@ -230,6 +233,7 @@ function dispatch_event(ev) :
         OFFLINE = 1
         OFFLINE_MSG = `连接断开：` + to_string(dict_get(ev, `reason`))
         agent_client.agent_on_disconnect()
+        tui.io_write(ansi.CURSOR_HIDE)
         tui.tui_force_full()
         return 1
     }
@@ -237,6 +241,7 @@ function dispatch_event(ev) :
         if (to_string(dict_get(ev, `state`)) == `closed`) {
             OFFLINE = 1
             agent_client.agent_on_disconnect()
+            tui.io_write(ansi.CURSOR_HIDE)
             tui.tui_force_full()
         }
         return 1
@@ -264,6 +269,7 @@ function dispatch_event(ev) :
             RUNNING = 0
         } else {
             SHELL_EXIT_WARN = ` 远端 shell 已退出，有文件传输任务进行中，完成后按 Ctrl+] q 退出`
+            tui.io_write(ansi.CURSOR_HIDE)
             tui.tui_force_full()
         }
         return 1
@@ -413,6 +419,10 @@ function handle_key(raw) :
             }
             return 1
         }
+    }
+    // 回滚模式下任意非鼠标按键退出回滚，恢复实时透传（按键继续正常路由）
+    if (mode == `passthrough` && view_shell.vs_in_scrollback() == 1) {
+        view_shell.vs_exit_scrollback()
     }
     var dict r = tui.tui_route_key(raw, mode, ESC_STATE)
     ESC_STATE = dict_get(r, `state`)

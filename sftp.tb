@@ -15,7 +15,7 @@
 // 包格式（docs/01 §12.1）：u32 length（type 起到包尾，不含 length 自身）+ byte type + u32 id
 //   （INIT/VERSION 除外）+ op 字段。响应与请求之间允许乱序完成，必须按 request id 匹配。
 //
-// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块体另起一行、无 else if、
+// 遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : 换行 {、块体另起一行、
 //   无 ! 运算符、无 [] 下标、无 list 字面量、notfound 经 type_of 判定、注释仅 //）。
 
 use ssh_wire as w
