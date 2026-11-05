@@ -2,7 +2,7 @@
 
 > **当前状态：M0–M7 全部里程碑已交付；agent 已下沉为底层技术架构（Mirror / Command / Tasks n 重构）。** 客户端全部以 `.tb` 源码编写，经 `cl.exe → mk.exe → vm.exe` 三段式工具链构建为**单 `.t` 产物**（零 C 代码、零插件、零 extern、零二进制附件）。离线单测 20 套 2026 项全绿；真机 E2E 需在有凭据环境跑 `testcase/test_*_live.tb`。
 
-myssh 是一个全屏 TUI SSH 客户端，命令行形态：
+myssh 是一个全屏 TUI SSH 客户端，命令行形态 myssh user@server。连接后在终端内呈现六 tab 界面（Ctrl+] 逃逸切换）：shell PTY 透传，完整支持 vim/htop 与窗口 resize；files SFTP 远程浏览与上传下载（流水线传输、进度、sha256 校验）；tasks 本地/远端后台任务统一管理；支持无sftp无scp的ssh服务器（如精简版的dropbear）；ports 端口转发（-L/-R/-D SOCKS5）；mirror 本地⇄远端目录镜像同步；command 可保存命令控制台。SSH 协议栈、加密与 TUI 全部自研实现，构建为单 .t 产物，跨平台一致、零第三方依赖。
 
 ```
 myssh user@server
