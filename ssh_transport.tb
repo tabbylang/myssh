@@ -30,6 +30,13 @@ var dict __TP_NF_SRC = dict_new()     // notfound 哨兵来源
 var int MX_TX = mutex_create()
 var int MX_RX = mutex_create()
 
+// 连接代次与 reader join 信号（docs/01 §11.3 同进程二次连接缺陷修复）：
+//   gen        —— 每次 connect/close 自增；reader 只认自己启动时的那一代，代次一变即退出。
+//   reader_gen —— 当前在世 reader 所服务的代次，-1 表示无 reader 在跑（transport_join_reader 的依据）。
+dict_set(CONN, `gen`, 0)
+dict_set(CONN, `reader_gen`, -1)
+dict_set(CONN, `alive`, 0)
+
 function transport_nf() :
 {
     return dict_get(__TP_NF_SRC, `__tp_missing__`)
@@ -656,26 +663,53 @@ function transport_pump_frames() :
     }
 }
 
-// 单读者读泵（常驻 emit 任务，独占 socket 收）
-event transport_reader() :
+// transport_join_reader：阻塞等待当前 reader 任务真正退出（reader_gen 回到 -1）。
+//   reader 的 recv 超时为 1000ms，故上限 2500ms 足够覆盖「代次失效 + 唤醒 + 退出」；
+//   超时仍不返回也不再等（极端调度下的兜底），正常路径远快于此。
+function transport_join_reader() :
+{
+    var int waited = 0
+    while (dict_get(CONN, `reader_gen`) != -1 && waited < 2500) {
+        sleep(10)
+        waited = waited + 10
+    }
+    return 0
+}
+
+// 单读者读泵（常驻 emit 任务，独占 socket 收）。
+//   mygen/sock 由 emit 传参固定：reader 只服务「自己这一代」的那个 fd。代次一旦变化
+//   （transport_close / 下一次 transport_connect 自增 gen），本 reader 立即退出，绝不再触碰
+//   共享的 alive/rxbuf——避免旧 fd 被新连接复用后旧 reader 仍在读、撕碎新连接字节流，
+//   或误清/复活共享 alive（docs/01 §11.3 同进程二次连接缺陷根因）。
+event transport_reader(mygen, sock) :
 body:
 {
-    var int sock = dict_get(CONN, `sock`)
-    while (dict_get(CONN, `alive`) == 1) {
+    while (dict_get(CONN, `gen`) == mygen) {
         event_timeout_reset()
         var any chunk = tcp_recv_bytes(sock, 1000)
+        // 代次已变 → 本 reader 已被取代：立即退出，不改任何共享状态
+        if (dict_get(CONN, `gen`) != mygen) {
+            break
+        }
         if (type_of(chunk) == `notfound`) {
             dict_set(CONN, `alive`, 0)
             dict_set(CONN, `error_code`, `peer_closed`)
-        } else {
-            var stream s = chunk
-            if (stream_size(s) > 0) {
-                mutex_lock(MX_RX)
+            break
+        }
+        var stream s = chunk
+        if (stream_size(s) > 0) {
+            mutex_lock(MX_RX)
+            // 锁内二次确认仍持有当代，避免把旧字节塞进新一代的 rxbuf
+            if (dict_get(CONN, `gen`) == mygen) {
                 list_extend(dict_get(CONN, `rxbuf`), s)
                 transport_pump_frames()
-                mutex_unlock(MX_RX)
             }
+            mutex_unlock(MX_RX)
         }
+    }
+    // 仅当自己仍是登记在册的那一代 reader 时才清 join 信号（防止误清新一代 reader）
+    if (dict_get(CONN, `reader_gen`) == mygen) {
+        dict_set(CONN, `reader_gen`, -1)
     }
 }
 
@@ -687,6 +721,11 @@ function transport_connect(host, port, timeout_ms) :
     // 先探测内置加密能力：CAPS 为空时 crypto_*_proposals() 会返回空 name-list，
     // 导致协商必然失败（单测显式 probe 掩盖了此依赖）。
     c.crypto_probe()
+    // 代次自增 + join 旧 reader：确保上一条连接残留的读泵已退出，其 fd 不会在本次
+    // tcp_connect 复用时仍被旧 reader 持有（docs/01 §11.3）。首次连接 reader_gen=-1，join 立即返回。
+    var int gen = dict_get(CONN, `gen`) + 1
+    dict_set(CONN, `gen`, gen)
+    transport_join_reader()
     dict_set(CONN, `state`, `CONNECTING`)
     dict_set(CONN, `alive`, 1)
     dict_set(CONN, `rxbuf`, list_new())
@@ -700,6 +739,14 @@ function transport_connect(host, port, timeout_ms) :
     dict_set(CONN, `error_msg`, ``)
 
     var int sock = tcp_connect(host, port, timeout_ms)
+    // 建连阻塞期间被取消（transport_abort 已自增 gen）→ 静默关闭新 fd，不污染共享 CONN，抛取消标记。
+    //   tcp_connect 是原子阻塞系统调用，无法从 Tabby 代码中途打断，只能在其返回后据 gen 判定是否已被取消。
+    if (dict_get(CONN, `gen`) != gen) {
+        if (sock > 0) {
+            tcp_close(sock)
+        }
+        throw `transport_cancelled`
+    }
     if (sock <= 0) {
         transport_fail(`connect_failed`, `tcp_connect 返回 ` + to_string(sock))
     }
@@ -713,16 +760,37 @@ function transport_connect(host, port, timeout_ms) :
     }
 
     transport_handshake()
-    emit transport_reader()
+    // 登记本代 reader 后再 emit：reader 以 (gen, sock) 传参，只服务这一代这一个 fd
+    dict_set(CONN, `reader_gen`, gen)
+    emit transport_reader(gen, sock)
     return CONN
+}
+
+// transport_abort：连接建立过程中途取消（docs/02 §11.5）。
+//   bump gen（令 reader 守卫失效、transport_connect 后续 gen 检查判定为已取消）+ 关 socket
+//   （令阻塞中的握手 tcp_recv 立即返回 notfound、认证/信道 transport_recv_msg 因 alive==0 立即 notfound）。
+//   与 transport_close 区别：不 join reader——取消时 reader 多半尚未 emit；即便已 emit，gen 自增后其守卫自行退出。
+//   仅适用于「连接尚在建立中」的中断；已成型连接的正常断开仍走 transport_close。
+function transport_abort() :
+{
+    dict_set(CONN, `gen`, dict_get(CONN, `gen`) + 1)
+    dict_set(CONN, `alive`, 0)
+    if (dict_has(CONN, `sock`)) {
+        tcp_close(dict_get(CONN, `sock`))
+    }
+    return 0
 }
 
 // 断开
 function transport_close() :
 {
+    // 代次自增：让当前 reader 的守卫失效（其收 notfound 也不会误清、不会被复活）
+    dict_set(CONN, `gen`, dict_get(CONN, `gen`) + 1)
     dict_set(CONN, `alive`, 0)
     if (dict_has(CONN, `sock`)) {
         tcp_close(dict_get(CONN, `sock`))
     }
+    // join：等旧 reader 真正退出再返回，杜绝 fd 被下一次 tcp_connect 复用时旧 reader 仍在读
+    transport_join_reader()
     return 0
 }

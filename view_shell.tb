@@ -44,6 +44,9 @@ function view_shell_init() :
     dict_set(ST, `scroll_mode`, 0)
     dict_set(ST, `scroll_pos`, 0)
     dict_set(ST, `scroll_carry`, ``)
+    // 复位 task_id：main 在 tasks_init（重置 REG）后重调本函数时（如取消连接后回列表重选），
+    //   需重新向新 REG 登记 shell 任务，避免沿用已被清除的旧 id。
+    dict_set(ST, `task_id`, 0)
     if (vs_get(`task_id`, 0) == 0) {
         dict_set(ST, `task_id`, tasks.tasks_register(`remote`, `shell`))
     }

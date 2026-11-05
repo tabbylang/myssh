@@ -25,7 +25,7 @@ use view_command
 use agent_proto
 use agent_client
 
-const string MYSSH_VERSION = `0.7.7-m7`
+const string MYSSH_VERSION = `0.7.8-m7`
 const int MIN_COLS = 80
 const int MIN_ROWS = 24
 
@@ -44,6 +44,7 @@ var int LAST_ROWS = 0
 var int PING_MS = -1            // agent 往返延迟 ms（标题栏[已连接]后展示；<0=未就绪/失败，不显示）
 var int LAST_PING_MS = 0        // 上次周期 ping 的时间戳（timestamp_ms），每 5s 刷新一次
 var int MAIN_MOUSE = -1         // 上次经 term_mouse 应用的鼠标模式（去重；-1=未初始化）
+var dict CONNECT_JOB = dict_new()  // 异步连接任务共享态：done/cancelled/res（worker 写、主线程轮询）
 
 // ==================== 视图分派（Tabby 无函数指针，if 链集中）====================
 
@@ -200,7 +201,7 @@ function offline_content() :
     list_push(c, ``)
     list_push(c, `  ` + OFFLINE_MSG)
     list_push(c, ``)
-    list_push(c, `  按 r 尽力重试（同进程二次连接受已知缺陷限制，docs/01 §11.3），`)
+    list_push(c, `  按 r 重试（同进程二次连接缺陷已修复，docs/01 §11.3），`)
     list_push(c, `  或按 q 退出。正常退出建议用 ` + to_string(dict_get(CFG, `escape_key`)) + ` 后 q。`)
     return c
 }
@@ -458,18 +459,94 @@ function handle_key(raw) :
     return 1
 }
 
+// ==================== 可中断连接（后台 worker + 主线程轮询取消，docs/02 §11.5）====================
+
+// main_render_connecting：渲染连接中提示帧。cancelling=1 时改提示“正在取消…”。
+function main_render_connecting(label, cancelling) :
+{
+    var list cl = list_new()
+    list_push(cl, ``)
+    if (cancelling == 1) {
+        list_push(cl, `  正在取消 ` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)) + ` ...`)
+        list_push(cl, ``)
+        list_push(cl, `  已请求中断，等待连接任务收尾…`)
+    } else {
+        list_push(cl, `  ` + to_string(label) + ` ` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)) + ` ...`)
+        list_push(cl, ``)
+        list_push(cl, `  按 Esc 取消`)
+    }
+    list_push(cl, ``)
+    var list cf = tui.tui_frame(cl, 1, ` myssh — ` + to_string(label), ``, 0)
+    tui.tui_force_full()
+    tui.tui_commit(cf)
+    return 1
+}
+
+// main_connect_worker：后台执行阻塞式 conn_connect，完成后把结果写回 CONNECT_JOB。
+//   建连阻塞期间不持有解释器锁，主线程得以在 main_connect_async 中照常轮询按键。
+event main_connect_worker() :
+body:
+{
+    var dict res = conn.conn_connect(CFG)
+    dict_set(CONNECT_JOB, `res`, res)
+    dict_set(CONNECT_JOB, `done`, 1)
+}
+
+// main_connect_async：把阻塞式连接放到后台任务，主线程轮询按键以支持 Esc 取消。
+//   label：提示文案（`正在连接` / `正在重试连接`）。→ dict {status:`connected`|`failed`|`cancelled`, error?:msg}
+//   取消语义：Esc → conn_abort（关 socket + bump gen）→ 继续等 worker 收尾（join）→ cancelled。
+//   并发铁律：返回前 worker 必已 done，杜绝并发连接。
+//   边界：tcp_connect 是原子阻塞系统调用，取消落在建连阶段时无法即时中断，须待其返回/超时；
+//         落在握手/认证/信道阶段时，关 socket 令阻塞 recv 立即返回，取消近乎即时。
+function main_connect_async(label) :
+{
+    var dict out = dict_new()
+    dict_set(CONNECT_JOB, `done`, 0)
+    dict_set(CONNECT_JOB, `cancelled`, 0)
+
+    main_render_connecting(label, 0)
+    emit main_connect_worker()
+
+    while (dict_get(CONNECT_JOB, `done`) == 0) {
+        var any raw = tui.io_key_poll(30)
+        if (type_of(raw) != `notfound`) {
+            if (str_byte_len(raw) > 0) {
+                var any kn = tui.io_key_decode(raw)
+                if (type_of(kn) != `notfound`) {
+                    if (to_string(kn) == `esc`) {
+                        // done 再確認：worker が既に接続完了した瞬間の Esc で確立済みの接続を無駄に abort しない
+                        if (dict_get(CONNECT_JOB, `done`) == 0 && dict_get(CONNECT_JOB, `cancelled`) == 0) {
+                            dict_set(CONNECT_JOB, `cancelled`, 1)
+                            conn.conn_abort()
+                            main_render_connecting(label, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (dict_get(CONNECT_JOB, `cancelled`) == 1) {
+        dict_set(out, `status`, `cancelled`)
+        return out
+    }
+    var dict res = dict_get(CONNECT_JOB, `res`)
+    if (dict_get(res, `ok`) == 1) {
+        dict_set(out, `status`, `connected`)
+    } else {
+        dict_set(out, `status`, `failed`)
+        dict_set(out, `error`, to_string(dict_get(res, `error`)))
+    }
+    return out
+}
+
 function main_retry() :
 {
-    OFFLINE_MSG = `正在重试连接…`
-    // 立即渲染重试提示（避免 conn_connect 阻塞期间无反馈）
-    var list __rf = tui.tui_frame(offline_content(), ACTIVE_TAB, status_text(), offline_hint(), ESC_STATE)
-    tui.tui_force_full()
-    tui.tui_commit(__rf)
-
     dict_set(CFG, `cols`, tui.tui_cols())
     dict_set(CFG, `rows`, tui.tui_rows() - 4)
-    var dict res = conn.conn_connect(CFG)
-    if (dict_get(res, `ok`) == 1) {
+    var dict cres = main_connect_async(`正在重试连接`)
+    var string cstat = to_string(dict_get(cres, `status`))
+    if (cstat == `connected`) {
         OFFLINE = 0
         OFFLINE_MSG = ``
         ACTIVE_TAB = 1
@@ -477,9 +554,13 @@ function main_retry() :
         tui.tui_force_full()
         view_shell.on_focus()
         agent_client.agent_connect()
+    } else if (cstat == `cancelled`) {
+        OFFLINE = 1
+        OFFLINE_MSG = `已取消重试`
+        tui.tui_force_full()
     } else {
         OFFLINE = 1
-        OFFLINE_MSG = `重试失败：` + to_string(dict_get(res, `error`))
+        OFFLINE_MSG = `重试失败：` + to_string(dict_get(cres, `error`))
         tui.tui_force_full()
     }
     return 1
@@ -713,7 +794,10 @@ function selftest() :
 
 // main_enter_session：tui 已初始化后的会话启动（direct 与 connmgr 两入口共用）。
 //   前置：CFG 就绪、raw 已启用、tui_init 已调用、LAST_COLS/ROWS 已设。
-function main_enter_session() :
+//   allow_list=1（connmgr 路径）：连接被 Esc 取消 → 返回 `cancelled`，交调用方回列表重选；
+//   allow_list=0（direct 路径，无列表可回）：取消降级为离线页。
+//   → 0（会话结束/进程正常退出）| `cancelled`（仅 connmgr 路径）
+function main_enter_session(allow_list) :
 {
     tui.tui_set_escape(dict_get(CFG, `escape_byte`), dict_get(CFG, `escape_key`))
     // 注入当前主机标识：Mirror tab 据此按主机持久化同步模式 + 目录映射（~/.myssh/mirror.json）
@@ -730,23 +814,25 @@ function main_enter_session() :
         }
     }
 
-    // 6/7/8. 连接 + pty + shell（失败 → 离线页）
+    // 6/7/8. 连接 + pty + shell（后台任务执行，可 Esc 中途取消；失败/取消 → 离线页或回列表）
     dict_set(CFG, `cols`, tui.tui_cols())
     dict_set(CFG, `rows`, tui.tui_rows() - 4)
 
-    // 渲染“正在连接”提示帧（避免慢网络下黑屏无反馈）
-    var list __cl = list_new()
-    list_push(__cl, ``)
-    list_push(__cl, `  正在连接 ` + to_string(dict_get(CFG, `host`)) + `:` + to_string(dict_get(CFG, `port`)) + ` ...`)
-    list_push(__cl, ``)
-    var list __cf = tui.tui_frame(__cl, 1, ` myssh — 正在连接`, ``, 0)
-    tui.tui_force_full()
-    tui.tui_commit(__cf)
-
-    var dict res = conn.conn_connect(CFG)
-    if (dict_get(res, `ok`) != 1) {
+    var dict cres = main_connect_async(`正在连接`)
+    var string cstat = to_string(dict_get(cres, `status`))
+    if (cstat == `cancelled`) {
+        if (allow_list == 1) {
+            // 回连接管理器列表：清连接提示帧，交调用方重绘列表（终端仍在 alt 屏 raw 模式）
+            tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
+            tui.tui_force_full()
+            return `cancelled`
+        }
         OFFLINE = 1
-        OFFLINE_MSG = `连接失败：` + to_string(dict_get(res, `error`))
+        OFFLINE_MSG = `已取消连接`
+        tui.tui_force_full()
+    } else if (cstat == `failed`) {
+        OFFLINE = 1
+        OFFLINE_MSG = `连接失败：` + to_string(dict_get(cres, `error`))
         tui.tui_force_full()
     } else {
         // 清除连接提示帧，让 shell 透传从干净画面开始
@@ -791,42 +877,51 @@ function run_connmgr(cli0) :
     LAST_COLS = dict_get(sz, `cols`)
     LAST_ROWS = dict_get(sz, `rows`)
 
-    // 连接管理器循环 → 选定连接名 | notfound（退出）
-    var any chosen = connmgr.connmgr_run(cfg_path)
-    if (type_of(chosen) == `notfound`) {
-        main_term_reset()
+    // 连接管理器主循环：选连接 → 组装 CFG → 进会话；会话中 Esc 取消连接则回列表重选；q 退出。
+    while (1) {
+        // 连接管理器循环 → 选定连接名 | notfound（退出）
+        var any chosen = connmgr.connmgr_run(cfg_path)
+        if (type_of(chosen) == `notfound`) {
+            main_term_reset()
+            return 0
+        }
+        var string name = to_string(chosen)
+
+        // 由选定连接组装 CFG（含已保存口令；缺 host 等致命错误 throw）
+        try {
+            CFG = config.config_load_named(cfg_path, name)
+        } catch (e) {
+            main_term_reset()
+            print(`myssh: ` + to_string(e))
+            return 1
+        }
+
+        // agent 心跳间隔
+        var any hbs = dict_get(CFG, `agent_heartbeat_sec`)
+        if (type_of(hbs) != `notfound`) {
+            agent_client.agent_set_heartbeat(hbs)
+        }
+
+        // 无私钥且无已保存口令 → 交互提示（临时退出 alt 屏做无回显读取，再回 alt 屏）
+        if (file_exists(to_string(dict_get(CFG, `identity`))) == 0) {
+            if (dict_has(CFG, `password`) == false) {
+                tui.io_write(ansi.ALT_OFF + ansi.CURSOR_SHOW + ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
+                var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
+                var string pw = prompt_password(lbl)
+                dict_set(CFG, `password`, pw)
+                tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME + ansi.ALT_ON + ansi.CURSOR_HIDE)
+                tui.tui_force_full()
+            }
+        }
+
+        var any rr = main_enter_session(1)
+        if (to_string(rr) == `cancelled`) {
+            // 连接被 Esc 取消 → 回列表重选（终端仍在 alt 屏 raw 模式，connmgr_run 会重绘）
+            continue
+        }
+        // 会话正常结束（main_loop → main_cleanup 已复位终端）
         return 0
     }
-    var string name = to_string(chosen)
-
-    // 由选定连接组装 CFG（含已保存口令；缺 host 等致命错误 throw）
-    try {
-        CFG = config.config_load_named(cfg_path, name)
-    } catch (e) {
-        main_term_reset()
-        print(`myssh: ` + to_string(e))
-        return 1
-    }
-
-    // agent 心跳间隔
-    var any hbs = dict_get(CFG, `agent_heartbeat_sec`)
-    if (type_of(hbs) != `notfound`) {
-        agent_client.agent_set_heartbeat(hbs)
-    }
-
-    // 无私钥且无已保存口令 → 交互提示（临时退出 alt 屏做无回显读取，再回 alt 屏）
-    if (file_exists(to_string(dict_get(CFG, `identity`))) == 0) {
-        if (dict_has(CFG, `password`) == false) {
-            tui.io_write(ansi.ALT_OFF + ansi.CURSOR_SHOW + ansi.CLEAR_SCREEN + ansi.CURSOR_HOME)
-            var string lbl = `myssh: ` + to_string(dict_get(CFG, `user`)) + `@` + to_string(dict_get(CFG, `host`)) + ` 口令: `
-            var string pw = prompt_password(lbl)
-            dict_set(CFG, `password`, pw)
-            tui.io_write(ansi.CLEAR_SCREEN + ansi.CURSOR_HOME + ansi.ALT_ON + ansi.CURSOR_HIDE)
-            tui.tui_force_full()
-        }
-    }
-
-    return main_enter_session()
 }
 
 // ==================== 入口 ====================
@@ -904,8 +999,9 @@ function run(argv) :
     LAST_COLS = dict_get(sz, `cols`)
     LAST_ROWS = dict_get(sz, `rows`)
 
-    // 5+ 会话启动收敛点（escape/tasks/shell init → 连接 → 主循环 → 清理）
-    return main_enter_session()
+    // 5+ 会话启动收敛点（escape/tasks/shell init → 连接（可 Esc 取消）→ 主循环 → 清理）
+    //   direct 路径无连接管理器列表可回（allow_list=0），取消降级为离线页。
+    return main_enter_session(0)
 }
 
 var list argv = args()

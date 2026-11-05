@@ -136,6 +136,17 @@ function conn_connect(cfg) :
     return res
 }
 
+// conn_abort：连接建立过程中途取消（docs/02 §11.5）。
+//   仅关传输层 socket + bump gen，令阻塞中的握手/认证/信道等待立即返回（worker 侧 conn_connect 随即抛错并返回 ok=0）。
+//   不发 DISCONNECT（连接尚未成型）；复位 C 的 shell 态。并发安全：调用方须保证同一时刻仅一条连接在建立。
+function conn_abort() :
+{
+    t.transport_abort()
+    dict_set(C, `connected`, 0)
+    dict_set(C, `shell_id`, -1)
+    return 1
+}
+
 // ==================== 事件抽取（主循环唯一 rxq 消费方）====================
 
 // conn_collect_channel_events：把 shell channel 已派发的事件翻译为 conn 级事件（§11.3）
