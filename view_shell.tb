@@ -43,6 +43,7 @@ function view_shell_init() :
     dict_set(ST, `scrollback`, list_new())
     dict_set(ST, `scroll_mode`, 0)
     dict_set(ST, `scroll_pos`, 0)
+    dict_set(ST, `scroll_carry`, ``)
     if (vs_get(`task_id`, 0) == 0) {
         dict_set(ST, `task_id`, tasks.tasks_register(`remote`, `shell`))
     }
@@ -268,18 +269,48 @@ function vs_strip_esc(s) :
     return str_replace_all(out, `\r`, ``)
 }
 
-// vs_feed_scrollback：从 shell 输出 chunk 提取文本行追加到 scrollback 缓冲
+// vs_clean_line：把一行原始输出净化为可存储的纯文本
+//   ① \r 表示回到行首覆盖（进度条/bash 重绘）→ 取最后一个非空段近似终端最终显示
+//   ② 再经 vs_strip_esc 剥离 ANSI 转义与残留 CR
+function vs_clean_line(raw) :
+{
+    var string s = to_string(raw)
+    if (str_find(s, `\r`) >= 0) {
+        var list segs = str_split(s, `\r`)
+        var string best = ``
+        var int j = 0
+        while (j < list_size(segs)) {
+            var string sg = to_string(list_get(segs, j))
+            if (str_len(sg) > 0) {
+                best = sg
+            }
+            j = j + 1
+        }
+        s = best
+    }
+    return vs_strip_esc(s)
+}
+
+// vs_feed_scrollback：从 shell 输出 chunk 提取完整文本行追加到 scrollback 缓冲
+//   ① 全屏应用（vim/htop）整屏绝对定位重绘，其输出作为滚动行无意义 → 跳过（并清 carry 防残拼）
+//   ② 跨 chunk 行拼接：carry 保存上个 chunk 末尾未完成行，仅完整行（\n 终止）入缓冲，避免碎片/空行虚增
 function vs_feed_scrollback(data) :
 {
-    var string text = stream_to_str(data)
-    var list lines = str_split(text, `\n`)
+    if (vs_get(`fullscreen`, 0) == 1) {
+        dict_set(ST, `scroll_carry`, ``)
+        return 0
+    }
+    var string buf = to_string(vs_get(`scroll_carry`, ``)) + stream_to_str(data)
+    var list lines = str_split(buf, `\n`)
     var list sb = vs_get(`scrollback`, list_new())
+    var int n = list_size(lines)
     var int i = 0
-    while (i < list_size(lines)) {
-        var string ln = vs_strip_esc(to_string(list_get(lines, i)))
-        list_push(sb, ln)
+    // 前 n-1 个为完整行；最后一个为未完成行 → 存回 carry 待下个 chunk 续接
+    while (i < n - 1) {
+        list_push(sb, vs_clean_line(to_string(list_get(lines, i))))
         i = i + 1
     }
+    dict_set(ST, `scroll_carry`, to_string(list_get(lines, n - 1)))
     // 批量裁剪：超 2x cap 时一次性削到 cap（避免每次 push 都 list_slice）
     if (list_size(sb) > SCROLLBACK_CAP * 2) {
         sb = list_slice(sb, list_size(sb) - SCROLLBACK_CAP, SCROLLBACK_CAP)
@@ -552,8 +583,8 @@ function on_event(ev) :
             // 始终缓冲，保证切回 shell 时可回放重建屏幕
             view_shell_buffer_pending(cleaned)
             view_shell_log_chunk(cleaned)
-            vs_feed_scrollback(cleaned)
-            vs_scan_alt(data)                     // 在原始 data 上探测 alt-screen（自有 carry 处理跨 chunk）
+            vs_scan_alt(data)                     // 先探测 alt-screen 更新 fullscreen 态（自有 carry 处理跨 chunk）
+            vs_feed_scrollback(cleaned)           // 再据 fullscreen 态决定是否入 scrollback（全屏应用跳过）
         }
         return 1
     }
