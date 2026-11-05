@@ -2,8 +2,8 @@
 //
 // 会话建立前的独立 TUI 循环：列出 ~/.myssh/config.json 的 servers（已保存连接），支持
 //   ⏎ 选中即连、a 表单新增、e 编辑、c 复制（以选中连接为模板新建）、d 删除确认、q 退出。
-//   名字留空则用 IP；编辑保存后回列表，新增/复制保存并连接。
-// 选中/新增后返回连接名（string）给 main，由 main 经 config.config_load_named 组装 CFG 并连接；
+//   名字留空则用 IP；新增/编辑/复制均保存后回列表（不直接连接，连接由列表 ⏎ 触发）。
+// 选中（列表 ⏎）后返回连接名（string）给 main，由 main 经 config.config_load_named 组装 CFG 并连接；
 //   退出返回 notfound。
 // 渲染铁律：内容行必须纯文本（无 SGR/转义）——tui_clip 按显示列宽补齐且原样透传 ESC，
 //   故光标用 ▸ / ▉ 标记而非反显（同 view_ports/view_files 约定）。状态/提示栏复用 tui 渲染器。
@@ -409,7 +409,7 @@ function cm_open_copy() :
     return 0
 }
 
-// cm_submit_form：校验 → 名字留空用 IP → 保存 → 置 chosen 并结束循环（1）；校验失败留在表单（0）
+// cm_submit_form：校验 → 名字留空用 IP → 保存 → 回列表（0）；校验失败留在表单（0）。连接不由表单触发。
 function cm_submit_form() :
 {
     var list f = cm_get(`fields`, cm_empty_fields())
@@ -446,13 +446,12 @@ function cm_submit_form() :
         if (orig != `` && orig != name) {
             config.config_delete_server(cm_get(`cfg_path`, ``), orig)
         }
-        cm_set(`view`, `list`)
-        cm_reload()
-        cm_set(`msg`, `已保存 ` + name)
-        return 0
     }
-    cm_set(`chosen`, name)
-    return 1
+    // 新增/编辑/复制一律保存后回列表（不直接连接；连接由列表 ⏎ 触发）
+    cm_set(`view`, `list`)
+    cm_reload()
+    cm_set(`msg`, `已保存 ` + name)
+    return 0
 }
 
 function cm_open_delete() :
@@ -793,12 +792,7 @@ function cm_render() :
     var string hint = ` ↑↓选择  ⏎连接  a新增  e编辑  c复制  d删除  q退出`
     if (view == `form`) {
         content = cm_render_form()
-        var string fmode2 = to_string(cm_get(`form_mode`, `new`))
-        if (fmode2 == `edit`) {
-            hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存  Esc取消`
-        } else {
-            hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存并连接  Esc取消`
-        }
+        hint = ` ↑↓/Tab切字段  输入编辑  ←→移光标  ⏎保存  Esc取消`
     }
     if (view == `confirm`) {
         content = cm_render_confirm()

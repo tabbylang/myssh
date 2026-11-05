@@ -401,13 +401,16 @@ function vs_exit_scrollback() :
     dict_set(ST, `scroll_pos`, 0)
     dict_set(ST, `direct`, 1)
     tui.io_write(ansi.CURSOR_SHOW)
-    // 重建内容区：清屏 + 设滚动区 + 回放最新 pending
+    // 重建内容区：清屏 + 设滚动区 + 触发远端重绘 + 回放最新 pending（与 on_focus 同一机制）
     var int rows = tui.tui_rows()
     var int cols = tui.tui_cols()
     tui.io_write(ansi.CLEAR_SCREEN)
     if (rows >= 6) {
         tui.io_write(ansi.scroll_region(4, rows - 1))
     }
+    // window_change 触发远端 SIGWINCH 重绘当前行：既恢复提示符光标/颜色，其重绘输出又回填 pending，
+    // 避免 idle 下 pending 被上次回放清空后、再次退出回滚时 CLEAR_SCREEN+replay(空) 整屏空白
+    conn.conn_window_change(cols, rows - 4)
     tui.io_write(ansi.cursor_to(3, 0))
     view_shell_replay_pending()
     tui.tui_bars_invalidate()
