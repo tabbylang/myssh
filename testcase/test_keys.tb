@@ -2,7 +2,7 @@
 // 运行：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_keys.tb
 //
 // 覆盖：openssh-key-v1 序列化↔解析往返（ed25519/ecdsa，cipher=none 与有口令）、口令正/误/空、
-//       从文件加载、公钥 blob 解析、SHA256 指纹、签名↔验签往返、known_hosts 匹配/撤销/TOFU。
+//       从文件加载、公钥 blob 解析、SHA256 指纹、签名↔验签往返、known_hosts 匹配/撤销/TOFU/hashed |1| 行。
 // 会在 testcase/ 下写两个临时文件（每次运行覆盖）。
 
 use ssh_wire as w
@@ -179,6 +179,48 @@ check(`TOFU 前 absent`, to_string(dict_get(before, `status`)) == `absent`)
 k.keys_known_hosts_add(khpath, `newhost`, 22, `ssh-ed25519`, blob1)
 var dict after = k.keys_known_hosts_lookup(khpath, `newhost`, 22, `ssh-ed25519`, blob1)
 check(`TOFU 追加后 match`, to_string(dict_get(after, `status`)) == `match`)
+
+// ==================== 6. hashed known_hosts（|1|salt|hash，VM hmac_sha1 修复后恢复）====================
+print(`== hashed known_hosts ==`)
+var stream hsalt = crypto_random_bytes(20)
+var string hsalt64 = base64_encode(hsalt)
+
+// hash 字段 = base64(HMAC-SHA1(salt, hostpattern))；载体 list/stream 双态归一
+function hmac_b64(salt, host) :
+{
+    var any hm = hmac_sha1_bytes(salt, str_to_bytes(host))
+    var stream hms = stream_new()
+    if (type_of(hm) == `stream`) {
+        hms = hm
+    } else {
+        hms = list_to_stream(hm)
+    }
+    return base64_encode(hms)
+}
+
+var string hhash = hmac_b64(hsalt, `hhost`)
+check(`hashed_host_match 命中`, k.keys_hashed_host_match(`|1|` + hsalt64 + `|` + hhash, `hhost`) == 1)
+check(`hashed_host_match 异主机不命中`, k.keys_hashed_host_match(`|1|` + hsalt64 + `|` + hhash, `other`) == 0)
+check(`hashed_host_match 畸形行不命中`, k.keys_hashed_host_match(`|1|xx`, `hhost`) == 0)
+
+// 追加哈希行：正常 / 非 22 端口 / @revoked / blob 不等（复用同一 tmp_known_hosts）
+var string b64_2 = base64_encode(dict_get(g2, `blob`))
+file_append(khpath, `|1|` + hsalt64 + `|` + hhash + ` ssh-ed25519 ` + b64_1 + nl)
+file_append(khpath, `|1|` + hsalt64 + `|` + hmac_b64(hsalt, `[hhost]:2222`) + ` ssh-ed25519 ` + b64_1 + nl)
+file_append(khpath, `@revoked |1|` + hsalt64 + `|` + hmac_b64(hsalt, `rhost`) + ` ssh-ed25519 ` + b64_1 + nl)
+file_append(khpath, `|1|` + hsalt64 + `|` + hmac_b64(hsalt, `whost`) + ` ssh-ed25519 ` + b64_2 + nl)
+
+var dict hm1 = k.keys_known_hosts_lookup(khpath, `hhost`, 22, `ssh-ed25519`, blob1)
+check(`hashed 行命中 match`, to_string(dict_get(hm1, `status`)) == `match`)
+check(`hashed_seen 置位`, dict_get(hm1, `hashed_seen`) == 1)
+var dict hm2 = k.keys_known_hosts_lookup(khpath, `hhost`, 2222, `ssh-ed25519`, blob1)
+check(`hashed [host]:port 命中`, to_string(dict_get(hm2, `status`)) == `match`)
+var dict hm3 = k.keys_known_hosts_lookup(khpath, `rhost`, 22, `ssh-ed25519`, blob1)
+check(`hashed @revoked → revoked`, to_string(dict_get(hm3, `status`)) == `revoked`)
+var dict hm4 = k.keys_known_hosts_lookup(khpath, `whost`, 22, `ssh-ed25519`, blob1)
+check(`hashed blob 不等 → mismatch`, to_string(dict_get(hm4, `status`)) == `mismatch`)
+var dict hm5 = k.keys_known_hosts_lookup(khpath, `nothere2`, 22, `ssh-ed25519`, blob1)
+check(`hashed 未命中 → absent`, to_string(dict_get(hm5, `status`)) == `absent`)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

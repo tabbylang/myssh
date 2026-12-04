@@ -30,6 +30,11 @@
 > **第 7 条部分解决**（RSA-SHA2 已内置；但 `hmac_sha1` 实测为 VM 缺陷、实算 HMAC-SHA-512，hashed known_hosts 不支持 → 存明文 + TOFU，见第 7 条顶部实测复核横幅），
 > **第 6 条（struct）由 Tabby 侧决定不做、直接用 dict**，第 12 / 13 条（macOS）是唯一仍待官方的事项。上报队列相应收口（见 §21）。
 >
+> **状态更新（2026-12-04）**：VM 侧已修复 `hmac_sha1` / `hmac_sha1_bytes` 缺陷（RFC 2202 四向量实测全过，hex API 恢复 40 字符）。
+> **第 7 条 hmac-sha1 子项解决**：myssh 已移除对应 workaround——MAC 提议恢复 `hmac-sha1-etm@openssh.com` / `hmac-sha1`（置 sha2-256 之后，
+> 能力探测按 RFC 2202 验值），hashed known_hosts `|1|` 行恢复正常匹配（`ssh_keys.keys_hashed_host_match`）；
+> 互通验收：本地 paramiko 服务端强制 `aes256-ctr + hmac-sha1` 全链路认证成功。DH-group14 / nistp384/521 仍无，第 7 条整体仍为部分解决。
+>
 > 相关文档：[00](00-总览与架构.md) §3（可行性矩阵缺口行逐条指向本文）、§9（风险登记表——与本文条目互链，映射见第 21 节）；
 > [01](01-SSH协议层设计.md) §3.1（算法协商）、§14.4（线程预算与读泵轮询）；
 > [04](04-插件规格.md)（系统库适配层设计，**已整卷归档**：crypto_shim 层废除、零 extern）§2.2（crypto_shim 函数表）、§2.8（测试向量与版本矩阵）、§4（M0 extern 验证点 V1–V11）、§5.3（已知限制）。
@@ -44,7 +49,7 @@
 | 4 | emit 跨线程参数传递语义未定义 | P0 | 语言核心 | ✅ 已解决（语义完整定义：标量/string 按值、集合共享引用；残余面关闭） | 共享 dict + mutex 纪律保留其并发安全部分 |
 | 5 | 加密原语（AES-GCM/CTR / ECDH / ECDSA / RSA-SHA2 / X25519 / Ed25519 / CSPRNG / SHA-512） | P0 | 内置库 | ✅ 已解决（2026-10-31：含 RSA-SHA2，`rsa_sign` / `rsa_verify` / `rsa_import_pkcs8`） | crypto_shim 整体退役，myssh 零 extern |
 | 6 | 用户自定义类型（struct）缺失 | P2 | 语言核心 | ⛔ 不做（Tabby 侧决定：直接用 dict） | dict 工厂函数即正式方案，不再是绕行 |
-| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | ⚠ 部分解决（RSA-SHA2 已内置；**`hmac_sha1` 实测为 VM 缺陷（实算 HMAC-SHA-512，RFC 2202 向量不过）**；DH-group14、nistp384/521 仍无） | RSA 主机/用户密钥可用；**hashed known_hosts 不支持**（存明文 + TOFU）、hmac-sha1 MAC 禁用 |
+| 7 | RSA/ECDSA/DH-group14/hmac-sha1 老算法 | P2 | 内置库 + bigint | ⚠ 部分解决（RSA-SHA2 已内置；**`hmac_sha1` VM 缺陷已修复（2026-12-04，RFC 2202 全过）**；DH-group14、nistp384/521 仍无） | RSA 主机/用户密钥可用；**hmac-sha1(-etm) MAC 与 hashed known_hosts 已恢复**；known_hosts 写入仍为明文 + TOFU |
 | 8 | zlib@openssh.com 压缩 | P2 | 内置库 | ✅ 能力已解决（流式 `deflate_stream_*` / `inflate_stream_*`，2026-10-31） | v1 仅提议 `none`（压缩路径留待后续里程碑） |
 | 9 | 终端控制能力（raw mode/非阻塞按键/尺寸/原始输出） | P0 | 内置库 | ✅ 已解决（9 个内置 `term_*`） | 改用内置 `term_*`（`term_io.tb` 退役） |
 | 10 | emit 并发线程上限 16（`MAX_ASYNC_THREADS`） | P1 | VM | ✅ 已解决（升至 1024，`--max-events` 可调） | 线程预算放宽 |
@@ -252,7 +257,16 @@ emit worker_step(id)                      // 3. 只传 int id
 
 ## 7. RSA / ECDSA / DH-group14 / hmac-sha1 老算法（P2 · 内置库 + bigint · v1 明确不做）
 
-> **❌ 前提推翻 @ 2026-10-31（实测复核）**：下方「部分解决」横幅声称 `hmac_sha1` 已内置且 RFC 2202 向量全过——**经实测证伪**。在 Tabby v1.0.0 VM 上，`hmac_sha1(key, msg)` 返回 **128 个 hex 字符**、`hmac_sha1_bytes(key, msg)` 返回 **64 字节**（均为 SHA-512 摘要尺寸，而非 SHA-1 的 40 hex / 20 字节）；RFC 2202 case 1（key=20×0x0b, data=`Hi There`）期望 `b617318655057264e28bc0b6fb378c8ef146be00`，实测返回 SHA-512 尺寸值且不匹配——**内置 `hmac_sha1` 实为 HMAC-SHA-512，系 VM 缺陷**。
+> **✅ hmac-sha1 子项已解决 @ 2026-12-04（VM 修复，实测复核）**：Tabby VM 已修复 `hmac_sha1` / `hmac_sha1_bytes` 实算 HMAC-SHA-512 的缺陷——
+> RFC 2202 case 1–4 向量全过、hex API 恢复 40 字符（`testcase/probe.tb` 与 `ssh_crypto.crypto_probe` 均按向量验值，防回归）。
+> myssh 对应 workaround 已移除：① MAC 提议恢复 `hmac-sha1-etm@openssh.com` / `hmac-sha1`（置 sha2-256 系之后，KDF E/F 密钥随之取 20B，
+> seal/open/whole_packet_len 改按方向状态 `mac_len` 变长分帧）；② hashed known_hosts `|1|salt|hash` 行恢复正常匹配
+> （`ssh_keys.keys_hashed_host_match`，含 `@revoked` / 非 22 端口形态；写入侧仍为明文 + TOFU）。
+> 互通验收：本地 paramiko 服务端强制 `aes256-ctr + hmac-sha1`（非 etm）KEX + password 认证全链路通过；
+> sha1-etm 路径由单测往返覆盖（paramiko 无 sha1-etm 服务端能力）。兼容下限由 OpenSSH 5.9 放宽至 5.7/5.8（ecdh-sha2-nistp256 + hmac-sha1 组合可协商）。
+> **DH-group14 / nistp384/521 仍无**，本条整体维持部分解决。下方原横幅与四段式保留作历史记录。
+>
+> **❌ 前提推翻 @ 2026-10-31（实测复核）【hmac_sha1 缺陷已于 2026-12-04 由 VM 侧修复，本横幅保留作历史】**：下方「部分解决」横幅声称 `hmac_sha1` 已内置且 RFC 2202 向量全过——**经实测证伪**。在 Tabby v1.0.0 VM 上，`hmac_sha1(key, msg)` 返回 **128 个 hex 字符**、`hmac_sha1_bytes(key, msg)` 返回 **64 字节**（均为 SHA-512 摘要尺寸，而非 SHA-1 的 40 hex / 20 字节）；RFC 2202 case 1（key=20×0x0b, data=`Hi There`）期望 `b617318655057264e28bc0b6fb378c8ef146be00`，实测返回 SHA-512 尺寸值且不匹配——**内置 `hmac_sha1` 实为 HMAC-SHA-512，系 VM 缺陷**。
 >
 > **设计后果**：① MAC 提议**禁用 `hmac-sha1`**（仅用 `hmac-sha2-256`，[01](01-SSH协议层设计.md) §3.1）；② OpenSSH **hashed known_hosts（`|1|salt|hash`，需真 HMAC-SHA1）不支持**，myssh 存**明文主机名 + TOFU**，读到 `|1|` 行跳过并警告一次（[01](01-SSH协议层设计.md) §8.3、[00](00-总览与架构.md) R6/D10）。RSA-SHA2 / DH-group14 / 其它曲线结论不变（RSA-SHA2 已内置，DH/p384/p521 仍无）。下方原横幅与四段式保留作历史记录。
 >

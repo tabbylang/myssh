@@ -169,7 +169,8 @@ function crypto_probe() :
     //   hkdf_sha256、ec_p256_keygen/ecdh/sign/verify、x25519_keygen/ecdh、ed25519_keygen/sign/verify、
     //   rsa_verify、bcrypt_pbkdf、zlib_compress/uncompress、crypto_random_bytes
     // 必备项检查：无任一 cipher（aes256-gcm、aes256-ctr）→ 拒绝启动并给指引。
-    // 注意：hmac_sha1/hmac_sha1_bytes 实测为 HMAC-SHA-512（VM 缺陷），禁用 hmac-sha1。
+    // 注意：hmac_sha1/hmac_sha1_bytes 曾实测为 HMAC-SHA-512（VM 缺陷），2026-12-04 已修复；
+    //       探测按 RFC 2202 case 1 向量验值（仅验长度不足以甄别算法错算），不过则 hmac-sha1 自动缺席。
 }
 ```
 
@@ -180,7 +181,7 @@ function crypto_probe() :
 | kex | `curve25519-sha256`（，`curve25519-sha256@libssh.org` 别名作服务端匹配兜底），`ecdh-sha2-nistp256` | ∩ CAPS |
 | host key | `ssh-ed25519`，`ecdsa-sha2-nistp256`，`rsa-sha2-256`，`ssh-rsa`（遗留 SHA-1，置末位仅为兼容老服务器如 dropbear < 2020.79） | ∩ CAPS |
 | cipher | `aes256-gcm@openssh.com`，`aes256-ctr` | ∩ CAPS |
-| mac | `hmac-sha2-256-etm@openssh.com`，`hmac-sha2-256` | 恒两项（内置 hmac_sha256；**禁用 hmac-sha1**，因 VM 缺陷） |
+| mac | `hmac-sha2-256-etm@openssh.com`，`hmac-sha2-256`，`hmac-sha1-etm@openssh.com`，`hmac-sha1` | sha2-256 系优先；sha1 系置后仅为兼容老服务器（OpenSSH < 5.9），∩ CAPS（hmac_sha1 经 RFC 2202 验值；2026-12-04 VM 修复后恢复） |
 | compression | `none`（v1 仅提议 `none`；zlib 能力已内置，`zlib@openssh.com` 压缩路径留待后续里程碑） | 恒 `none` |
 
 ```tabby
@@ -190,7 +191,7 @@ function crypto_probe() :
 function crypto_cipher_proposals() : { ... }        // → list[string]（恒两项 ∩ CAPS）
 function crypto_kex_proposals() : { ... }           // 恒两项：curve25519-sha256, ecdh-sha2-nistp256（∩ CAPS）
 function crypto_hostkey_proposals() : { ... }       // 恒四项：ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256, ssh-rsa（遗留 SHA-1 置末，∩ CAPS）
-function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_sha256，禁用 hmac-sha1）
+function crypto_mac_proposals() : { ... }           // sha2-256 系两项 + sha1 系两项（∩ CAPS，sha1 经 RFC 2202 验值）
 ```
 
 ### 3.2 内置原语一览（全部计算路径）
@@ -213,7 +214,7 @@ function crypto_mac_proposals() : { ... }           // 恒两项（内置 hmac_s
 | bcrypt_pbkdf（有口令私钥 KDF） | 内置 `bcrypt_pbkdf` | openssh-key-v1 有口令私钥解密，见 §8.2 |
 | zlib 压缩（能力备用） | 内置 `zlib_compress` / `zlib_uncompress` | 能力已具备；v1 仅提议 `none`，`zlib@openssh.com` 压缩路径留待后续里程碑（§4.5 KEXINIT compression 字段） |
 
-> **禁用**：内置 `hmac_sha1`/`hmac_sha1_bytes` 实测为 HMAC-**SHA-512**（VM 缺陷，64B/RFC2202 不匹配），不得用于 `hmac-sha1` MAC 或 hashed known_hosts。
+> **hmac_sha1 已恢复（2026-12-04）**：内置 `hmac_sha1`/`hmac_sha1_bytes` 曾实测为 HMAC-**SHA-512**（VM 缺陷），现已修复（RFC 2202 向量全过）；`hmac-sha1(-etm)` MAC 与 hashed known_hosts 均已启用，能力探测按向量验值防回归（[05](05-Tabby需求说明.md) 第 7 条顶部横幅）。
 
 ### 3.3 KEX 数学
 
@@ -622,14 +623,14 @@ K3    = HASH(K || H || K2)（依需）
 | B | IV（S→C） | 同上 |
 | C | cipher key（C→S） | gcm/ctr：32B |
 | D | cipher key（S→C） | 同上 |
-| E | MAC key（C→S） | 32B（仅 ctr 后端使用；AEAD 不取） |
-| F | MAC key（S→C） | 32B（同上） |
+| E | MAC key（C→S） | hmac-sha2-256 系：32B；hmac-sha1 系：20B（仅 ctr 后端使用；AEAD 不取） |
+| F | MAC key（S→C） | 同上 |
 
 ```tabby
-function kdf_derive(k_mpint, h, session_id, cipher_name) :
+function kdf_derive(k_mpint, h, session_id, cipher_name, mac_name) :
 {
-    // → dict {iv_c2s, iv_s2c, key_c2s, key_s2c, mac_c2s, mac_s2c}
-    // 按表取 K1/K2 拼接截取
+    // → dict {iv_c2s, iv_s2c, key_c2s, key_s2c, mac_c2s, mac_s2c, mac_len}
+    // 按表取 K1/K2 拼接截取；mac_name 决定 E/F 长度（gcm 传 `` 忽略）
 }
 ```
 
@@ -734,7 +735,7 @@ v1 处理规则（明确的降级矩阵，见 [00](00-总览与架构.md) R6）�
 | 普通行、其他 keytype | 不匹配（白名单外算法；我方协商不会产生） |
 | `@revoked` 行命中 | **拒绝连接**，报「主机密钥已被撤销」 |
 | `@cert-authority` 行 | 忽略（v1 不支持证书主机密钥） |
-| hashed `|1|` 行 | 跳过并警告一次（验证需真 HMAC-SHA1，但内置 `hmac_sha1` 实测为 HMAC-SHA-512（VM 缺陷）；[05](05-Tabby需求说明.md) 第 7 条关联） |
+| hashed `|1|` 行 | 正常匹配：`base64_encode(hmac_sha1_bytes(base64_decode(salt), hostpattern)) == hash` 命中后走与普通行相同的 keytype/blob 比对（含 `@revoked` / `[host]:port` 形态）。2026-12-04 起支持——VM `hmac_sha1` 缺陷已修复（RFC 2202 验值，[05](05-Tabby需求说明.md) 第 7 条顶部横幅）；此前为「跳过并警告一次」 |
 
 TOFU（Trust On First Use）流程：
 
@@ -751,7 +752,7 @@ TOFU（Trust On First Use）流程：
    no  → 放弃连接
 ```
 
-known_hosts 路径：`~/.ssh/known_hosts`（读取）+ 追加写入；测试环境用 `~/.myssh/known_hosts.test`（[00](00-总览与架构.md) §8.5）。
+known_hosts 路径：`~/.ssh/known_hosts`（读取）+ 追加写入；测试环境用 `~/.myssh/known_hosts.test`（[00](00-总览与架构.md) §8.5）。读取侧明文与 hashed 行均支持；**写入侧（TOFU 追加）恒为明文主机名**，不做哈希化（与 OpenSSH `HashKnownHosts yes` 的产物互读兼容）。
 
 ### 8.4 公钥 blob 解析（检查串格式）
 

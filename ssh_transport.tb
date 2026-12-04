@@ -526,8 +526,9 @@ function transport_handshake() :
 
     // 8. 装密钥（NEWKEYS 之后启用加密）
     var string cipher_name = to_string(dict_get(CONN, `cipher_c2s`))
-    var dict kdf = c.crypto_kdf_derive(K, H, c.crypto_session_id(), cipher_name)
-    c.crypto_install_keys(kdf, to_string(dict_get(CONN, `mac_c2s`)))
+    var string mac_name = to_string(dict_get(CONN, `mac_c2s`))
+    var dict kdf = c.crypto_kdf_derive(K, H, c.crypto_session_id(), cipher_name, mac_name)
+    c.crypto_install_keys(kdf, mac_name)
     dict_set(CONN, `state`, `ESTABLISHED`)
     return 0
 }

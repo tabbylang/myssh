@@ -5,9 +5,6 @@
 //
 // 代码遵守 Tabby 真实语法（反引号字符串、var 声明、function f(a, b) : { ... }、
 // 无三元、注释仅 //、块必须跨行、无 [] 下标）。
-//
-// ⚠ VM 缺陷：内置 hmac_sha1 / hmac_sha1_bytes 实测计算 HMAC-SHA-512（见 docs/05 第 7 条），
-//   本模块禁用 hmac-sha1：MAC 提议只给 hmac-sha2-256(-etm)，hashed known_hosts 不支持。
 
 use ssh_wire as w
 
@@ -214,6 +211,19 @@ function crypto_probe() :
     } catch (e) {
         crypto_cap_set(`hmac_sha256`, false)
     }
+    // HMAC-SHA-1（RFC 2202 case 1 向量验值：历史 VM 缺陷曾实算 HMAC-SHA-512，
+    // 仅验长度不足以甄别，必须比对标准摘要；不过 → 不提议 hmac-sha1，自动降级 sha2-256）
+    try {
+        var list k1 = list_new()
+        var int i1 = 0
+        while (i1 < 20) {
+            list_push(k1, 11)
+            i1 = i1 + 1
+        }
+        crypto_cap_set(`hmac_sha1`, crypto_hexof(hmac_sha1_bytes(k1, str_to_bytes(`Hi There`))) == `b617318655057264e28bc0b6fb378c8ef146be00`)
+    } catch (e) {
+        crypto_cap_set(`hmac_sha1`, false)
+    }
     // bcrypt_pbkdf（有口令私钥 KDF；能力备用）
     try {
         crypto_cap_set(`bcrypt_pbkdf`, stream_size(bcrypt_pbkdf(`p`, str_to_bytes(`salt`), 4, 48)) == 48)
@@ -288,13 +298,18 @@ function crypto_cipher_proposals() :
     return out
 }
 
-// 恒两项（内置 hmac_sha256；禁用 hmac-sha1，因 VM 缺陷）
+// sha2-256 优先；hmac-sha1(-etm) 置后仅为兼容老服务器（OpenSSH < 5.9 无 hmac-sha2-256）。
+// hmac_sha1 能力经 RFC 2202 向量验值（见 crypto_probe），不过则自动缺席。
 function crypto_mac_proposals() :
 {
     var list out = list_new()
     if (dict_has(CAPS, `hmac_sha256`)) {
         list_push(out, `hmac-sha2-256-etm@openssh.com`)
         list_push(out, `hmac-sha2-256`)
+    }
+    if (dict_has(CAPS, `hmac_sha1`)) {
+        list_push(out, `hmac-sha1-etm@openssh.com`)
+        list_push(out, `hmac-sha1`)
     }
     return out
 }
@@ -469,9 +484,10 @@ function crypto_kdf_material(kmpint, h, sid, letter, need) :
     return stream_slice(acc, 0, need)
 }
 
-// → dict {iv_c2s, iv_s2c, key_c2s, key_s2c[, mac_c2s, mac_s2c], cipher}
-// k_raw：32B 原始共享密钥；h：exchange hash(32B)；sid：session_id(32B)；cipher_name：协商到的 cipher
-function crypto_kdf_derive(k_raw, h, sid, cipher_name) :
+// → dict {iv_c2s, iv_s2c, key_c2s, key_s2c[, mac_c2s, mac_s2c], cipher, mac_len}
+// k_raw：32B 原始共享密钥；h：exchange hash(32B)；sid：session_id(32B)；cipher_name：协商到的 cipher；
+// mac_name：协商到的 MAC（决定 E/F 密钥长度：hmac-sha1 系 20B，hmac-sha2-256 系 32B；gcm 传 `` 忽略）
+function crypto_kdf_derive(k_raw, h, sid, cipher_name, mac_name) :
 {
     var stream kmpint = crypto_mpint_bytes(k_raw)
     var bool gcm = false
@@ -490,9 +506,10 @@ function crypto_kdf_derive(k_raw, h, sid, cipher_name) :
         // AEAD 无独立 MAC（RFC 5647 §3）：不取 E/F
         dict_set(d, `mac_len`, 16)
     } else {
-        dict_set(d, `mac_c2s`, crypto_kdf_material(kmpint, h, sid, `E`, 32))
-        dict_set(d, `mac_s2c`, crypto_kdf_material(kmpint, h, sid, `F`, 32))
-        dict_set(d, `mac_len`, 32)
+        var int mlen = crypto_mac_len(mac_name)
+        dict_set(d, `mac_c2s`, crypto_kdf_material(kmpint, h, sid, `E`, mlen))
+        dict_set(d, `mac_s2c`, crypto_kdf_material(kmpint, h, sid, `F`, mlen))
+        dict_set(d, `mac_len`, mlen)
     }
     return d
 }
@@ -517,8 +534,9 @@ function crypto_session_id() :
 //       本模块负责按方向、按后端加解密与 MAC/tag。seal/open 均针对「整包」。
 //   body = padding_length(1) || payload || padding（长度 = packet_length）
 //   gcm  ：wire = be32(packet_length) || AES-GCM(key,nonce,aad=be32(pl))(body) || tag(16)
-//   ctr+etm：wire = be32(pl) || CTR(body) || HMAC(32)
-//   ctr+非etm：wire = CTR(be32(pl) || body) || HMAC(32)（length 一并加密；整包 4+pl 为 16 的倍数）
+//   ctr+etm：wire = be32(pl) || CTR(body) || HMAC(mac_len)
+//   ctr+非etm：wire = CTR(be32(pl) || body) || HMAC(mac_len)（length 一并加密；整包 4+pl 为 16 的倍数）
+//   mac_len 随协商 MAC：hmac-sha2-256 系 32 / hmac-sha1 系 20（crypto_init_dir 置入方向状态）
 
 function crypto_backend_of(cipher_name) :
 {
@@ -536,7 +554,40 @@ function crypto_etm_of(mac_name) :
     if (mac_name == `hmac-sha2-256-etm@openssh.com`) {
         return true
     }
+    if (mac_name == `hmac-sha1-etm@openssh.com`) {
+        return true
+    }
     return false
+}
+
+function crypto_mac_is_sha1(mac_name) :
+{
+    if (mac_name == `hmac-sha1`) {
+        return true
+    }
+    if (mac_name == `hmac-sha1-etm@openssh.com`) {
+        return true
+    }
+    return false
+}
+
+// MAC 摘要长度（RFC 4253 §6.4：hmac-sha1 20B / hmac-sha2-256 32B）
+function crypto_mac_len(mac_name) :
+{
+    if (crypto_mac_is_sha1(mac_name)) {
+        return 20
+    }
+    return 32
+}
+
+// 按方向状态选 HMAC 原语（macin 为 list；返回载体 list/stream 随内置 API，
+// 下游 stream_concat 与 crypto_hexof 均双态兼容）
+function crypto_mac_compute(ds, macin) :
+{
+    if (to_bool(dict_get(ds, `mac_sha1`))) {
+        return hmac_sha1_bytes(dict_get(ds, `mac_key`), macin)
+    }
+    return hmac_sha256_bytes(dict_get(ds, `mac_key`), macin)
 }
 
 // 块大小（AES 恒 16），供 transport 计算 padding
@@ -568,6 +619,8 @@ function crypto_init_dir(ds, cipher_name, mac_name, iv, key, mackey) :
         var bool etm = crypto_etm_of(mac_name)
         dict_set(ds, `etm`, etm)
         dict_set(ds, `mac_key`, mackey)
+        dict_set(ds, `mac_len`, crypto_mac_len(mac_name))
+        dict_set(ds, `mac_sha1`, crypto_mac_is_sha1(mac_name))
         if (etm) {
             // etm：length 明文，body 非块对齐 → 用流式句柄跨包延续密钥流（crypto.md AES-CTR 一节）
             dict_set(ds, `handle`, aes_ctr_new(key, iv))
@@ -620,7 +673,7 @@ function crypto_seal(dir, seq, packet_length, body) :
         list_extend(macin, crypto_be32(seq))
         list_extend(macin, pl4)
         list_extend(macin, enc)
-        var list mac = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin)
+        var any mac = crypto_mac_compute(ds, macin)
         var stream wire = stream_concat(pl4, enc)
         return stream_concat(wire, mac)
     }
@@ -632,7 +685,7 @@ function crypto_seal(dir, seq, packet_length, body) :
     var list macin2 = list_new()
     list_extend(macin2, crypto_be32(seq))
     list_extend(macin2, plain_full)
-    var list mac2 = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin2)
+    var any mac2 = crypto_mac_compute(ds, macin2)
     return stream_concat(enc2, mac2)
 }
 
@@ -656,29 +709,30 @@ function crypto_open(dir, seq, packet_length, wire) :
     }
     // aes256-ctr
     var bool etm = to_bool(dict_get(ds, `etm`))
+    var int mlen = dict_get(ds, `mac_len`)
     if (etm) {
-        // wire = be32(pl) || enc || mac(32)
-        var stream enc = stream_slice(wire, 4, wlen - 4 - 32)
-        var stream macgot = stream_slice(wire, wlen - 32, 32)
+        // wire = be32(pl) || enc || mac(mlen)
+        var stream enc = stream_slice(wire, 4, wlen - 4 - mlen)
+        var stream macgot = stream_slice(wire, wlen - mlen, mlen)
         var list macin = list_new()
         list_extend(macin, crypto_be32(seq))
         list_extend(macin, crypto_be32(packet_length))
         list_extend(macin, enc)
-        var list macexp = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin)
+        var any macexp = crypto_mac_compute(ds, macin)
         if (crypto_hexof(macexp) != crypto_hexof(macgot)) {
             return crypto_nf()
         }
         return aes_ctr_update(dict_get(ds, `handle`), enc)
     }
-    // 非 etm：wire = enc(4+pl) || mac(32)
-    var stream enc2 = stream_slice(wire, 0, wlen - 32)
-    var stream macgot2 = stream_slice(wire, wlen - 32, 32)
+    // 非 etm：wire = enc(4+pl) || mac(mlen)
+    var stream enc2 = stream_slice(wire, 0, wlen - mlen)
+    var stream macgot2 = stream_slice(wire, wlen - mlen, mlen)
     var stream ctr = dict_get(ds, `ctr`)
     var stream plain_full = aes_ctr_crypt(dict_get(ds, `key`), ctr, enc2)
     var list macin2 = list_new()
     list_extend(macin2, crypto_be32(seq))
     list_extend(macin2, plain_full)
-    var list macexp2 = hmac_sha256_bytes(dict_get(ds, `mac_key`), macin2)
+    var any macexp2 = crypto_mac_compute(ds, macin2)
     if (crypto_hexof(macexp2) != crypto_hexof(macgot2)) {
         return crypto_nf()
     }
@@ -725,6 +779,6 @@ function crypto_whole_packet_len(dir, packet_length) :
     if (backend == `aes256gcm`) {
         return 4 + packet_length + 16
     }
-    // ctr：4 + body(pl) + mac(32)；非 etm 的 pl 已含被加密的 4 字节口径由 transport 统一
-    return 4 + packet_length + 32
+    // ctr：4 + body(pl) + mac(mac_len)；非 etm 的 pl 已含被加密的 4 字节口径由 transport 统一
+    return 4 + packet_length + dict_get(ds, `mac_len`)
 }

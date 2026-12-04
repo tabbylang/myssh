@@ -82,8 +82,9 @@ function c_hmac512() :
 function c_hmacsha1() :
 {
     try {
-        var stream m = hmac_sha1_bytes(str_to_bytes(`key`), str_to_bytes(`msg`))
-        report(`hmac_sha1_bytes`, stream_size(m) == 20)
+        // RFC 2202 case 2 验值（历史 VM 缺陷实算 HMAC-SHA-512，仅验长度不足以甄别）
+        var stream m = hmac_sha1_bytes(str_to_bytes(`Jefe`), str_to_bytes(`what do ya want for nothing?`))
+        report(`hmac_sha1_bytes`, stream_size(m) == 20 && stream_to_hexstr(m) == `effcdf6ae5eb2fa2d27416d5f184df9c259a7c79`)
     } catch (e) {
         report(`hmac_sha1_bytes :: ` + to_string(e), false)
     }
