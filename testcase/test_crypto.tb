@@ -1,7 +1,8 @@
 // test_crypto.tb — ssh_crypto 单元测试（M1 可测部分）
 // 运行（项目根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\Shell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_crypto.tb
 //
-// 覆盖：能力探测 / 提议构造 / KEX 数学往返 / exchange hash / 密钥推导 / 三后端整包加解密往返。
+// 覆盖：能力探测 / 提议构造 / KEX 数学往返 / exchange hash / 密钥推导 / 三后端整包加解密往返 /
+//       RSA 主机密钥验签（rsa-sha2-256 与遗留 ssh-rsa，摘要取 sig blob algo）。
 
 use ssh_wire as w
 use ssh_crypto as c
@@ -258,6 +259,52 @@ roundtrip_ctr_nonetm(`hmac-sha2-256`, `ctr+非etm`)
 roundtrip_ctr_etm(`hmac-sha1-etm@openssh.com`, `ctr+sha1-etm`)
 roundtrip_ctr_nonetm(`hmac-sha1`, `ctr+sha1-非etm`)
 roundtrip_tamper()
+
+// ==================== 7. RSA 主机密钥验签（RFC 8332：摘要取 sig blob algo）====================
+// 回归：RSA 公钥 blob 的 algo 恒为 ssh-rsa（密钥类型），协商 rsa-sha2-256 时摘要算法
+// 必须取 sig blob 的 algo——曾误取公钥 blob algo 恒走 SHA-1，paramiko RSA 主机密钥必失败。
+print(`== hostkey verify rsa ==`)
+// 固定 1024-bit RSA 夹具（cryptography 生成，n 高位置 1 → wire mpint 带前导 00）
+var stream rsa_n = hexstr_to_stream(`9dcebef8928f0f387829edf4ef9538651f7b72e4a536bb6314213401fc99030460fc9578a83252500c28a39e93d07c83e1c36483b5c591efa6e50c74cbe9bba21333987d1adb7c304ef3c7d68f94fc7998023c4fe53d53e6aeb9a41ab63d8ad3499e19bd4bb140645dc59ef87a136245390e87918327f38ac2ac6012b21d3ffd`)
+var stream rsa_d = hexstr_to_stream(`354e73601051d6f8624ef79cb7999675424f371e5958c5afd04aef0084cd4321a5896d0c56f4b8ad658e0cc7327348bc5bf4deed46e7b8465600255706d2ab98aa4b4745cce6eec665b65fdc8540fa962f0305853a2408fe51b8092c94f8e95dd959c975e9afe8e188490b4bda2584f63a51662eca7a9cb9bd80a0ef606efe01`)
+var stream rsa_e = hexstr_to_stream(`010001`)
+var dict rsa_priv = dict_new()
+dict_set(rsa_priv, `n`, rsa_n)
+dict_set(rsa_priv, `d`, rsa_d)
+
+// 公钥 blob：string(ssh-rsa) ‖ string(e mpint) ‖ string(n mpint，前导 00)
+var list hkb_buf = list_new()
+w.wire_put_string(hkb_buf, `ssh-rsa`)
+w.wire_put_string(hkb_buf, rsa_e)
+w.wire_put_string(hkb_buf, hexstr_to_stream(`00` + stream_to_hexstr(rsa_n)))
+var dict hk_rsa = w.wire_read_hostkey_blob(list_to_stream(hkb_buf))
+check(`rsa hostkey blob 解析无错`, dict_has(hk_rsa, `error`) == false)
+check(`rsa hostkey blob algo=ssh-rsa`, to_string(dict_get(hk_rsa, `algo`)) == `ssh-rsa`)
+
+var stream hmsg = crypto_random_bytes(32)
+var any sig256 = rsa_sign(rsa_priv, hmsg, `sha256`)
+var any sig1 = rsa_sign(rsa_priv, hmsg, `sha1`)
+
+function rsa_sigblob(algo_name, sig) :
+{
+    var list sb = list_new()
+    w.wire_put_string(sb, algo_name)
+    w.wire_put_string(sb, sig)
+    return w.wire_read_sig_blob(list_to_stream(sb))
+}
+
+check(`rsa-sha2-256 签名 + ssh-rsa 公钥 blob → 验签通过`, c.crypto_hostkey_verify(hk_rsa, hmsg, rsa_sigblob(`rsa-sha2-256`, sig256)) == true)
+check(`ssh-rsa(SHA-1) 遗留签名 → 验签通过`, c.crypto_hostkey_verify(hk_rsa, hmsg, rsa_sigblob(`ssh-rsa`, sig1)) == true)
+var stream hmsg_bad = crypto_random_bytes(32)
+check(`rsa-sha2-256 篡改 H → 验签失败`, c.crypto_hostkey_verify(hk_rsa, hmsg_bad, rsa_sigblob(`rsa-sha2-256`, sig256)) == false)
+check(`SHA-1 签名误标 rsa-sha2-256 → 验签失败`, c.crypto_hostkey_verify(hk_rsa, hmsg, rsa_sigblob(`rsa-sha2-256`, sig1)) == false)
+var bool rsa_threw = false
+try {
+    c.crypto_hostkey_verify(hk_rsa, hmsg, rsa_sigblob(`rsa-sha2-512`, sig256))
+} catch (e_rsa) {
+    rsa_threw = true
+}
+check(`白名单外 RSA 签名算法 → 抛错`, rsa_threw)
 
 print(`== pass=` + to_string(__pass) + `  fail=` + to_string(__fail) + ` ==`)
 if (__fail != 0) {

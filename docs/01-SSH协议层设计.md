@@ -239,8 +239,8 @@ function hostkey_verify(algo, pub, msg, sig) : { ... }
     // → bool：按协商主机密钥算法分派验签
     //   ecdsa-sha2-nistp256：内置 ec_p256_verify(Q65, msg=H, sig64)   // sig64 = r(32)‖s(32) raw；语义 ECDSA(SHA-256(H))（RFC 5656 §6.2.1/§4）；wire mpint32↔raw64 见 §2.3
     //   ssh-ed25519：内置 ed25519_verify(pub32, msg, sig64)
-    //   rsa-sha2-256：内置 rsa_verify(key, msg, sig, `sha256`)
-    //   ssh-rsa（遗留）：内置 rsa_verify(key, msg, sig, `sha1`)；blob 布局同 rsa-sha2-256
+    //   rsa：K_S algo 恒为 ssh-rsa（密钥类型）；摘要按 sig blob algo 分派——
+    //     rsa-sha2-256 → rsa_verify(key, msg, sig, `sha256`)；ssh-rsa（遗留）→ `sha1`
 ```
 
 ### 3.4 按包加解密门面（两后端）
@@ -589,13 +589,16 @@ K_S 与 H_sig 均为「string(algo) || string(算法相关负载)」结构，alg
 |---|---|---|---|
 | `ecdsa-sha2-nistp256` | string(`nistp256`) ‖ string(Q 65B 非压缩点) | string(r mpint) ‖ string(s mpint)（RFC 5656 §3.1.2，无 DER 包裹） | 内置 `ec_p256_verify(Q65, msg=H, sig64)`（跨平台纯 C；语义 ECDSA(SHA-256(H))，RFC 5656 §6.2.1/§4；wire 侧 raw 64B r‖s ↔ mpint 转换见 §2.3） |
 | `ssh-ed25519` | pub 32B | sig 64B = r‖s（RFC 8709） | 内置 `ed25519_verify(pub32, msg=H, sig64)`（跨平台纯 C） |
-| `rsa-sha2-256` | string(e mpint) ‖ string(n mpint)（RFC 4253 §6.6 ssh-rsa 布局） | PKCS#1 v1.5 签名（RFC 8332 §3，SHA-256） | 内置 `rsa_verify(key, msg=H, sig, `sha256`)`（跨平台纯 C） |
+| `rsa-sha2-256` | string(e mpint) ‖ string(n mpint)（RFC 4253 §6.6 ssh-rsa 布局；**K_S 内 algo 恒为 `ssh-rsa`**，RFC 8332 §3.1） | PKCS#1 v1.5 签名（RFC 8332 §3，SHA-256） | 内置 `rsa_verify(key, msg=H, sig, `sha256`)`（跨平台纯 C）；**摘要算法取 H_sig 的 algo，不取 K_S 的 algo** |
 | `ssh-rsa`（遗留） | 同 `rsa-sha2-256`（RFC 4253 §6.6） | PKCS#1 v1.5 签名，摘要为 **SHA-1**（RFC 4253） | 内置 `rsa_verify(key, msg=H, sig, `sha1`)`（跨平台纯 C）；仅为兼容 dropbear < 2020.79 等只提供 ssh-rsa 的老服务器，提议时置末位 |
 
 统一流程：
 
 ```
 1) 解析 K_S → algo；algo ∉ 白名单 → 防御性断开（协商本不该到这）
+1b) H_sig 的 algo 必须等于协商的主机密钥算法（RFC 8332 §3），不符 → hostkey_algo_mismatch 断开
+    （RSA 公钥 blob 的 algo 恒为 ssh-rsa，故只能拿 sig blob 的 algo 与协商值比对；
+     2026-12-04 修复：曾误以 K_S algo 分派 RSA 摘要，协商 rsa-sha2-256 时恒走 SHA-1 致验签必败）
 2) 验签失败 → 断开并报「主机签名验证失败」（中间人篡改或实现错误的分界留给调试日志）
 3) 验签通过后进入 known_hosts 校验（§8.3），两步独立：先验签、后验信任
 ```

@@ -507,6 +507,13 @@ function transport_handshake() :
     if (dict_has(sigb, `error`)) {
         transport_fail(`bad_sig_blob`, to_string(dict_get(sigb, `error`)))
     }
+    // RFC 8332 §3：签名算法必须与协商的主机密钥算法一致（防降级/混淆；RSA 公钥 blob
+    // 的 algo 恒为 ssh-rsa，故只能拿 sig blob 的 algo 与协商值比对）。
+    var string neg_hk = to_string(dict_get(CONN, `hostkey_algo`))
+    var string sig_algo = to_string(dict_get(sigb, `algo`))
+    if (sig_algo != neg_hk) {
+        transport_fail(`hostkey_algo_mismatch`, `签名算法与协商不符：` + sig_algo + ` != ` + neg_hk)
+    }
     if (c.crypto_hostkey_verify(hkb, H, sigb) == false) {
         transport_fail(`hostkey_verify_failed`, `主机签名验证失败`)
     }

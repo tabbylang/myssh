@@ -395,19 +395,21 @@ function crypto_hostkey_verify(hk, msg, sigblob) :
     if (algo == `ssh-ed25519`) {
         return ed25519_verify(dict_get(hk, `pub`), msg, sig)
     }
-    if (algo == `rsa-sha2-256`) {
+    // RSA：公钥 blob 的 algo 恒为 `ssh-rsa`（密钥类型，RFC 4253 §6.6），即便协商的是
+    // rsa-sha2-256（RFC 8332 §3.1）——摘要算法必须取 sig blob 的 algo，不能取公钥 blob 的。
+    if (algo == `ssh-rsa` || algo == `rsa-sha2-256`) {
         var dict key = dict_new()
         dict_set(key, `n`, dict_get(hk, `n`))
         dict_set(key, `e`, dict_get(hk, `e`))
-        return rsa_verify(key, msg, sig, `sha256`)
-    }
-    if (algo == `ssh-rsa`) {
-        // 遗留 RSA-SHA1 主机密钥（RFC 4253 §6.6）：blob 布局与 rsa-sha2-256 同（e‖n），
-        // 仅签名摘要为 SHA-1。兼容 dropbear < 2020.79 等只提供 ssh-rsa 的老服务器。
-        var dict key1 = dict_new()
-        dict_set(key1, `n`, dict_get(hk, `n`))
-        dict_set(key1, `e`, dict_get(hk, `e`))
-        return rsa_verify(key1, msg, sig, `sha1`)
+        var string sig_algo = to_string(dict_get(sigblob, `algo`))
+        if (sig_algo == `rsa-sha2-256`) {
+            return rsa_verify(key, msg, sig, `sha256`)
+        }
+        if (sig_algo == `ssh-rsa`) {
+            // 遗留 RSA-SHA1 签名（RFC 4253 §6.6）：兼容 dropbear < 2020.79 等老服务器。
+            return rsa_verify(key, msg, sig, `sha1`)
+        }
+        throw `crypto_hostkey_verify: 白名单外 RSA 签名算法 ` + sig_algo
     }
     throw `crypto_hostkey_verify: 白名单外主机密钥算法 ` + algo
 }
