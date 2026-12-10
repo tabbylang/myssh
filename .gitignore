@@ -14,3 +14,4 @@ __*.bin
 
 # 工具缓存
 .claude/
+.qoder/
